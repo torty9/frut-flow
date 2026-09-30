@@ -185,6 +185,7 @@ class CaptureLifecycleTests(unittest.TestCase):
         class Recorder:
             def __init__(self):
                 self.recording = False
+                self.wedged = False
                 self.opened = threading.Event()
                 self.release = threading.Event()
 
@@ -266,6 +267,7 @@ class CaptureLifecycleTests(unittest.TestCase):
         class Recorder:
             def __init__(self):
                 self.recording = False
+                self.wedged = False
                 self.starts = 0
 
             def start(self):
@@ -862,6 +864,121 @@ class HotkeyCaptureGuardTests(unittest.TestCase):
         self.assertTrue(flow._valid_hotkey("vk:49"))
         self.assertEqual(flow._normalize_config({"hotkey": "vk:49"})["hotkey"],
                          "vk:49")
+
+
+class RecorderStopDeadlockTests(unittest.TestCase):
+    """A PortAudio stop that never returns must not wedge the capture worker."""
+
+    @staticmethod
+    def _recording(stream):
+        rec = flow.Recorder.__new__(flow.Recorder)
+        rec._lock = threading.Lock()
+        rec._frames_lock = threading.Lock()
+        rec._audio_flowing = threading.Event()
+        rec._audio_flowing.set()
+        rec._frames = [flow.np.zeros((160, 1), dtype=flow.np.float32)]
+        rec._stream = stream
+        rec._abandoned = []
+        rec.recording = True
+        rec.wedged = False
+        return rec
+
+    def test_hung_stop_returns_audio_and_marks_recorder_wedged(self):
+        hang = threading.Event()
+
+        class HungStream:
+            def stop(self):
+                hang.wait(5.0)
+
+            def close(self):
+                pass
+
+        rec = self._recording(HungStream())
+        rec.STOP_TIMEOUT = 0.05
+        try:
+            audio = rec.stop()
+        finally:
+            hang.set()
+        self.assertTrue(rec.wedged)
+        self.assertFalse(rec.recording)
+        self.assertIsNone(rec._stream)
+        self.assertEqual(len(audio), 160)
+        self.assertEqual(len(rec._abandoned), 1)
+
+    def test_normal_stop_closes_and_stays_healthy(self):
+        calls = []
+
+        class Stream:
+            def stop(self):
+                calls.append("stop")
+
+            def close(self):
+                calls.append("close")
+
+        rec = self._recording(Stream())
+        audio = rec.stop()
+        self.assertEqual(calls, ["stop", "close"])
+        self.assertFalse(rec.wedged)
+        self.assertEqual(len(audio), 160)
+        self.assertEqual(rec._abandoned, [])
+
+    def test_stop_waits_for_first_buffer_of_a_just_started_stream(self):
+        calls = []
+
+        class Stream:
+            def stop(self):
+                calls.append(("stop", rec._audio_flowing.is_set()))
+
+            def close(self):
+                pass
+
+        rec = self._recording(Stream())
+        rec._audio_flowing.clear()
+        threading.Timer(0.05, rec._audio_flowing.set).start()
+        rec.stop()
+        self.assertEqual(calls, [("stop", True)])
+
+    def test_wedged_recorder_refuses_to_start_and_queues_restart(self):
+        app = flow.FlowApp.__new__(flow.FlowApp)
+        app.cfg = {"min_seconds": 0.0}
+        app._state_lock = threading.RLock()
+        app._capture_generation = 1
+        app._capture_requested = True
+        app.recorder = types.SimpleNamespace(recording=False, wedged=True,
+                                             start=mock.Mock())
+        with mock.patch.object(flow, "play"), redirect_stdout(io.StringIO()):
+            app._begin(generation=1)
+        app.recorder.start.assert_not_called()
+        self.assertFalse(app._capture_requested)
+
+    def test_wedged_stop_queues_the_clip_before_scheduling_restart(self):
+        app = flow.FlowApp.__new__(flow.FlowApp)
+        app.cfg = {"min_seconds": 0.0}
+        app._state_lock = threading.RLock()
+        app._capture_generation = 1
+        app._capture_requested = False
+        app._locked = False
+        app._work_q = queue.Queue(maxsize=5)
+        app._processing_started = None
+
+        class Recorder:
+            recording = True
+            wedged = False
+
+            def stop(self):
+                self.recording = False
+                self.wedged = True
+                return flow.np.zeros(1600, dtype=flow.np.float32)
+
+        app.recorder = Recorder()
+        seen = []
+        app._restart_after_audio_wedge = lambda: seen.append(app._work_q.qsize())
+        app._refresh_audio_if_pending = mock.Mock()
+        app._set_status = lambda *a: None
+        with mock.patch.object(flow, "play"), redirect_stdout(io.StringIO()):
+            app._end(generation=1)
+        self.assertEqual(seen, [1])
+        app._refresh_audio_if_pending.assert_not_called()
 
 
 class RecorderTimingTests(unittest.TestCase):

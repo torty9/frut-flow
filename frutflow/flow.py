@@ -789,6 +789,11 @@ def write_default_config() -> None:
 class Recorder:
     """Records mono 16 kHz float32 audio between start() and stop()."""
 
+    # How long stop() waits for the first audio buffer of a just-started stream,
+    # and for PortAudio's stop/close to return, before calling CoreAudio wedged.
+    FIRST_BUFFER_WAIT = 0.5
+    STOP_TIMEOUT = 3.0
+
     def __init__(self, sample_rate: int = SAMPLE_RATE):
         import sounddevice as sd  # imported lazily so --setup works without it
         self._sd = sd
@@ -797,10 +802,16 @@ class Recorder:
         self._stream = None
         self._lock = threading.Lock()
         self._frames_lock = threading.Lock()
+        self._audio_flowing = threading.Event()
         self.recording = False
+        # Set once a stream's stop/close never returned (a CoreAudio deadlock).
+        # The process can't use the mic again after that; FlowApp restarts.
+        self.wedged = False
+        self._abandoned = []   # wedged streams, kept alive so GC never closes them
 
     def _callback(self, indata, frames, time_info, status):  # noqa: ARG002
         # status carries xrun warnings; we just keep grabbing audio.
+        self._audio_flowing.set()
         with self._frames_lock:
             if self.recording:
                 self._frames.append(indata.copy())
@@ -855,6 +866,7 @@ class Recorder:
                 return
             with self._frames_lock:
                 self._frames = []
+            self._audio_flowing.clear()
             try:
                 self._stream = self._open_stream()
             except Exception:  # noqa: BLE001
@@ -868,17 +880,52 @@ class Recorder:
                 self._stream = self._open_stream()   # raises to caller if still bad
             self.recording = True
 
+    def _stop_stream(self, stream) -> bool:
+        """Stop and close ``stream``; False if PortAudio never returned.
+
+        Stopping a stream whose IO thread is still delivering CoreAudio's
+        "started" notification deadlocks inside PortAudio (FinishStoppingStream
+        holds the AudioUnit lock and waits for the HAL IO context; the IO thread
+        holds that and waits for the AudioUnit lock in startStopCallback). A
+        quick tap of the hotkey hit it on 2026-09-30 and left the app
+        "listening" forever. The first audio buffer means the IO thread is past
+        that notification, so wait for it; and stop on a helper thread so a
+        deadlock that still happens can't take the capture worker with it.
+        """
+        self._audio_flowing.wait(self.FIRST_BUFFER_WAIT)
+
+        def stop_and_close():
+            try:
+                stream.stop()
+            finally:
+                stream.close()
+
+        errors = []
+
+        def run():
+            try:
+                stop_and_close()
+            except Exception as e:  # noqa: BLE001  re-raised on the caller
+                errors.append(e)
+
+        worker = threading.Thread(target=run, name="audio-stop", daemon=True)
+        worker.start()
+        worker.join(self.STOP_TIMEOUT)
+        if worker.is_alive():
+            self._abandoned.append(stream)
+            return False
+        if errors:
+            raise errors[0]
+        return True
+
     def stop(self) -> np.ndarray | None:
         with self._lock:
             if not self.recording:
                 return None
             stream = self._stream
             try:
-                if stream is not None:
-                    try:
-                        stream.stop()
-                    finally:
-                        stream.close()
+                if stream is not None and not self._stop_stream(stream):
+                    self.wedged = True
             finally:
                 self._stream = None
                 self.recording = False
@@ -10759,6 +10806,17 @@ class FlowApp:
         with self._state_lock:
             if self.recorder.recording:
                 return
+        if self.recorder.wedged:
+            # Opening another stream would block on the same stuck CoreAudio
+            # lock; the restart scheduled in _end brings the mic back.
+            with self._state_lock:
+                if (generation is None
+                        or generation == self._capture_generation):
+                    self._capture_requested = False
+            print("[flow] the microphone is stuck — früt Flow is restarting.",
+                  flush=True)
+            play("Basso", self.cfg)
+            return
         # CoreAudio may block while devices settle after wake. The capture worker
         # already serializes start/stop, so do not hold the app-state lock that the
         # Quartz callback needs merely to enqueue the matching key-up.
@@ -10837,7 +10895,17 @@ class FlowApp:
         audio = self.recorder.stop()
         with self._state_lock:
             self._record_started = 0.0
+        if self.recorder.wedged:
+            # Queue the clip first, so the restart waits for its paste.
+            try:
+                self._finish_capture(audio)
+            finally:
+                self._restart_after_audio_wedge()
+            return
         self._refresh_audio_if_pending()
+        self._finish_capture(audio)
+
+    def _finish_capture(self, audio) -> None:
         play("Pop", self.cfg)
         if audio is None or len(audio) / SAMPLE_RATE < self.cfg["min_seconds"]:
             print("[flow] (too short, ignored)")
@@ -10860,6 +10928,39 @@ class FlowApp:
             print(f"[flow] queued — {depth} clips waiting to transcribe.")
             # Distinct cue so you know earlier text is still on its way.
             play("Morse", self.cfg, volume=self.cfg.get("ding_volume", 0.25))
+
+    def _restart_after_audio_wedge(self) -> None:
+        """Relaunch once the clip that was recording is transcribed and pasted.
+
+        A CoreAudio deadlock can't be undone from inside the process, and a
+        normal quit would hang in PortAudio's exit handler on the same lock, so
+        this schedules a fresh launch and then leaves with os._exit.
+        """
+        if getattr(self, "_wedge_restart_started", False):
+            return
+        self._wedge_restart_started = True
+        print("[flow] CoreAudio deadlocked while stopping the microphone — "
+              "restarting früt Flow once this clip is pasted.", flush=True)
+
+        def wait_then_restart():
+            deadline = time.monotonic() + self._max_processing
+            while time.monotonic() < deadline:
+                with self._state_lock:
+                    busy = self._processing_started is not None
+                if not busy and self._work_q.empty():
+                    break
+                time.sleep(0.2)
+            time.sleep(0.5)   # let the paste land before the process goes
+            try:
+                _relaunch_app_detached()
+            except Exception as e:  # noqa: BLE001
+                print(f"[flow] couldn't schedule the relaunch ({e}).", flush=True)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)
+
+        threading.Thread(target=wait_then_restart, name="wedge-restart",
+                         daemon=True).start()
 
     def _preload_pipeline(self) -> None:
         """Pay the one-time costs of the text pipeline now, on the worker, rather
