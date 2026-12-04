@@ -6409,7 +6409,7 @@ def _transcribe_controller_class():
     from Cocoa import (
         NSObject, NSView, NSWindow, NSScrollView, NSTextView,
         NSTextField, NSImageView, NSProgressIndicator, NSBezierPath,
-        NSOpenPanel, NSSavePanel, NSApplication, NSColor,
+        NSOpenPanel, NSSavePanel, NSApplication, NSColor, NSAlert, NSTimer,
         NSApplicationActivationPolicyRegular,
         NSMakeRect, NSMakeSize, NSMakePoint, NSInsetRect, NSOperationQueue,
         NSWindowStyleMaskTitled, NSWindowStyleMaskClosable,
@@ -6435,6 +6435,60 @@ def _transcribe_controller_class():
     def _symbol(name, point_size):
         """The template glyph for an SF Symbol name at a point size, or None."""
         return _phosphor_sf(name, point=point_size)
+
+    # What a file drag carries: Finder's file URLs, and the file PROMISES that
+    # Voice Memos (and Mail, Photos…) drag instead of a file that exists yet.
+    try:
+        from Cocoa import NSFilePromiseReceiver
+        PROMISE_TYPES = [str(t) for t in
+                         (NSFilePromiseReceiver.readableDraggedTypes() or [])]
+    except Exception:  # noqa: BLE001
+        NSFilePromiseReceiver, PROMISE_TYPES = None, []
+    FILE_DRAG_TYPES = frozenset(["public.file-url", "NSFilenamesPboardType",
+                                 "Apple URL pasteboard type"] + PROMISE_TYPES)
+
+    def _is_file_drag(sender):
+        try:
+            types = sender.draggingPasteboard().types() or []
+        except Exception:  # noqa: BLE001
+            return False
+        return any(str(t) in FILE_DRAG_TYPES for t in types)
+
+    def _is_audio_uti(uti):
+        """True when a promised file's type is audio (or a movie, whose sound
+        track afconvert reads too)."""
+        try:
+            from Cocoa import NSWorkspace
+            ws = NSWorkspace.sharedWorkspace()
+            return bool(ws.type_conformsToType_(uti, "public.audio")
+                        or ws.type_conformsToType_(uti, "public.movie"))
+        except Exception:  # noqa: BLE001
+            u = str(uti).lower()
+            return "audio" in u or "movie" in u or "mpeg-4" in u
+
+    # The finished transcript is editable, and a stock NSTextView takes any drop
+    # it can read: a file dropped on it typed the file's PATH into the
+    # transcript. Text drags (moving a selection) still work; files and file
+    # promises are refused here — a new file goes through "Transcribe another".
+    class _TranscriptView(NSTextView):
+        def acceptableDragTypes(self):
+            types = objc.super(_TranscriptView, self).acceptableDragTypes() or []
+            return [t for t in types if str(t) not in FILE_DRAG_TYPES]
+
+        def draggingEntered_(self, sender):
+            if _is_file_drag(sender):
+                return NSDragOperationNone
+            return objc.super(_TranscriptView, self).draggingEntered_(sender)
+
+        def draggingUpdated_(self, sender):
+            if _is_file_drag(sender):
+                return NSDragOperationNone
+            return objc.super(_TranscriptView, self).draggingUpdated_(sender)
+
+        def performDragOperation_(self, sender):
+            if _is_file_drag(sender):
+                return False
+            return objc.super(_TranscriptView, self).performDragOperation_(sender)
 
     # The empty state's drop target. Drawn in drawRect_ (a CALayer border cannot
     # be dashed), so the dashes follow the view through a live resize.
@@ -6514,6 +6568,9 @@ def _transcribe_controller_class():
             self._app = app
             self._path = None
             self._busy = False
+            self._cancel = threading.Event()   # replaced per run; set = stop
+            self._tmp_dir = None      # where a dropped file promise was received
+            self._promise_reader = None
             self._build()
             return self
 
@@ -6681,16 +6738,16 @@ def _transcribe_controller_class():
             lh = loading.frame().size.height
             lcx = lw / 2.0
 
-            # spinner · 14 · title · 3 · subtitle, one centred column again. It
-            # sits 16pt above the middle, so the title lands about where the
-            # empty state's title was when a file is dropped.
+            # spinner · 14 · title · 3 · subtitle · 16 · Cancel, one centred
+            # column again. Its title lands about where the empty state's title
+            # was when a file is dropped.
             lcol = NSView.alloc().initWithFrame_(
-                NSMakeRect(0, lh / 2.0 - 28, lw, 88))
+                NSMakeRect(0, lh / 2.0 - 72, lw, 132))
             lcol.setAutoresizingMask_(NSViewWidthSizable | centered_y)
             loading.addSubview_(lcol)
 
             spinner = NSProgressIndicator.alloc().initWithFrame_(
-                NSMakeRect(lcx - 16, 56, 32, 32))
+                NSMakeRect(lcx - 16, 100, 32, 32))
             spinner.setStyle_(1)          # NSProgressIndicatorStyleSpinning
             spinner.setIndeterminate_(True)
             spinner.setDisplayedWhenStopped_(False)
@@ -6699,7 +6756,7 @@ def _transcribe_controller_class():
             self._spinner = spinner
 
             ltitle = NSTextField.labelWithString_("Transcribing…")
-            ltitle.setFrame_(NSMakeRect(0, 22, lw, G.LINE_H[G.TITLE]))
+            ltitle.setFrame_(NSMakeRect(0, 66, lw, G.LINE_H[G.TITLE]))
             ltitle.setAlignment_(NSTextAlignmentCenter)
             ltitle.setFont_(G.font(G.TITLE, G.SEMIBOLD))
             ltitle.setTextColor_(D.white(0.85))
@@ -6711,14 +6768,24 @@ def _transcribe_controller_class():
             lcol.addSubview_(ltitle)
             self._loading_title = ltitle
 
-            lsub = NSTextField.labelWithString_(
-                "Running on-device on the GPU — long files take a little longer.")
-            lsub.setFrame_(NSMakeRect(0, 0, lw, G.LINE_H[G.SECONDARY]))
+            lsub = NSTextField.labelWithString_(self._LOADING_SUB_DEFAULT)
+            lsub.setFrame_(NSMakeRect(0, 44, lw, G.LINE_H[G.SECONDARY]))
             lsub.setAlignment_(NSTextAlignmentCenter)
             lsub.setFont_(G.font(G.SECONDARY, G.REGULAR))
             lsub.setTextColor_(D.TEXT_3)
             lsub.setAutoresizingMask_(NSViewWidthSizable)
             lcol.addSubview_(lsub)
+            self._loading_sub = lsub
+
+            # A long file used to hold the GPU for its whole length with no
+            # way out. Cancel stops it after the piece in flight.
+            cancel = G.quiet_button("Cancel", self, "cancelTranscribe:",
+                                    dark=True)
+            cw = G.title_width("Cancel", G.font(G.BODY, G.REGULAR)) + 32.0
+            cancel.setFrame_(NSMakeRect(lcx - cw / 2.0, 0, cw, 28))
+            cancel.setAutoresizingMask_(centered_x)
+            lcol.addSubview_(cancel)
+            self._cancel_btn = cancel
 
             # ---- DONE state ---------------------------------------------------
             done = NSView.alloc().initWithFrame_(
@@ -6790,7 +6857,7 @@ def _transcribe_controller_class():
                 NSColor.colorWithSRGBRed_green_blue_alpha_(0.0, 0.0, 0.0, 0.22))
             scroll.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
             G.round_layer(scroll, G.R_CONTAINER)
-            tv = NSTextView.alloc().initWithFrame_(
+            tv = _TranscriptView.alloc().initWithFrame_(
                 NSMakeRect(0, 0, dw, scroll_h))
             tv.setEditable_(True)
             tv.setRichText_(False)
@@ -6814,9 +6881,10 @@ def _transcribe_controller_class():
             # button row: Copy (the primary action) · Save… · [spacer] ·
             # Transcribe another
             x = 0.0
+            self._copy_btn = G.accent_button("Copy", self, "copyText:",
+                                             symbol="doc.on.doc")
             for btn, extra in (
-                    (G.accent_button("Copy", self, "copyText:",
-                                     symbol="doc.on.doc"), 17.0),
+                    (self._copy_btn, 17.0),
                     (G.quiet_button("Save…", self, "saveText:",
                                     symbol="tray.and.arrow.down", dark=True),
                      17.0)):
@@ -6844,13 +6912,15 @@ def _transcribe_controller_class():
         def _drag_types(self):
             try:
                 from Cocoa import NSPasteboardTypeFileURL
-                return [NSPasteboardTypeFileURL]
+                types = [NSPasteboardTypeFileURL]
             except Exception:  # noqa: BLE001
                 try:
                     from Cocoa import NSFilenamesPboardType
-                    return [NSFilenamesPboardType]
+                    types = [NSFilenamesPboardType]
                 except Exception:  # noqa: BLE001
-                    return ["public.file-url"]
+                    types = ["public.file-url"]
+            # Voice Memos drags a file PROMISE, not a file URL.
+            return types + list(PROMISE_TYPES)
 
         @objc.python_method
         def _dropped_path(self, sender):
@@ -6893,6 +6963,28 @@ def _transcribe_controller_class():
             return path
 
         @objc.python_method
+        def _dropped_promise(self, sender):
+            """The single audio file PROMISE in a drag (what Voice Memos drags
+            — the recording is written out only once the drop lands), or None."""
+            if NSFilePromiseReceiver is None:
+                return None
+            try:
+                pb = sender.draggingPasteboard()
+                recs = list(pb.readObjectsForClasses_options_(
+                    [NSFilePromiseReceiver], None) or [])
+            except Exception:  # noqa: BLE001
+                return None
+            if len(recs) != 1:
+                return None          # several memos: refuse, like several files
+            try:
+                types = [str(t) for t in (recs[0].fileTypes() or [])]
+            except Exception:  # noqa: BLE001
+                types = []
+            if types and not any(_is_audio_uti(t) for t in types):
+                return None
+            return recs[0]
+
+        @objc.python_method
         def _can_accept_drop(self, sender):
             # Only the empty state takes a drop: the finished view holds an
             # editable transcript, and a second file dropped there used to
@@ -6900,7 +6992,8 @@ def _transcribe_controller_class():
             # "Transcribe another" first.
             if self._busy or self._state != "empty":
                 return False
-            return self._dropped_path(sender) is not None
+            return (self._dropped_path(sender) is not None
+                    or self._dropped_promise(sender) is not None)
 
         @objc.python_method
         def _set_drop_highlight(self, on):
@@ -6911,10 +7004,83 @@ def _transcribe_controller_class():
         @objc.python_method
         def _handle_drop(self, sender):
             path = self._dropped_path(sender)
-            if not path:
+            if path:
+                self._begin(path)
+                return True
+            receiver = self._dropped_promise(sender)
+            if receiver is None:
                 return False
-            self._begin(path)
+            return self._receive_promise(receiver)
+
+        @objc.python_method
+        def _receive_promise(self, receiver):
+            """Have the source app write its promised file into a private temp
+            folder, then transcribe that copy (deleted again when done)."""
+            import shutil
+            import tempfile
+            from Cocoa import NSURL
+            try:
+                dest = tempfile.mkdtemp(prefix="frutflow-drop-")
+            except Exception as e:  # noqa: BLE001
+                self._flash_error(f"Couldn't receive that recording ({e}).")
+                return False
+            cancel = threading.Event()
+            self._cancel = cancel
+            self._busy = True
+            self._reset_empty_copy()
+            self._set_loading("Receiving the recording…")
+            self._show_state("loading")
+
+            def _reader(url, error):
+                path = why = None
+                try:
+                    if error is not None:
+                        why = str(error.localizedDescription())
+                    elif url is not None:
+                        path = str(url.path())
+                except Exception as e:  # noqa: BLE001
+                    why = str(e)
+
+                def _main():
+                    self._promise_reader = None
+                    self._busy = False
+                    ok_type = bool(path) and os.path.splitext(path)[1].lstrip(
+                        ".").lower() in AUDIO_TYPES
+                    if cancel.is_set() or not ok_type:
+                        shutil.rmtree(dest, ignore_errors=True)
+                        self._show_state("empty")
+                        if not cancel.is_set():
+                            self._flash_error(
+                                f"Couldn't receive that recording ({why})." if why
+                                else "That isn't an audio file früt Flow can read.")
+                        return
+                    self._tmp_dir = dest
+                    self._begin(path)
+                NSOperationQueue.mainQueue().addOperationWithBlock_(_main)
+
+            # PyObjC does not retain the block past the call: keep it alive
+            # until the file arrives.
+            self._promise_reader = _reader
+            self._promise_queue = NSOperationQueue.alloc().init()
+            try:
+                receiver.receivePromisedFilesAtDestination_options_operationQueue_reader_(
+                    NSURL.fileURLWithPath_(dest), {}, self._promise_queue, _reader)
+            except Exception as e:  # noqa: BLE001
+                self._promise_reader = None
+                self._busy = False
+                shutil.rmtree(dest, ignore_errors=True)
+                self._show_state("empty")
+                self._flash_error(f"Couldn't receive that recording ({e}).")
+                return False
             return True
+
+        @objc.python_method
+        def _cleanup_tmp(self):
+            """Delete the received copy of a dropped recording."""
+            d, self._tmp_dir = self._tmp_dir, None
+            if d:
+                import shutil
+                shutil.rmtree(d, ignore_errors=True)
 
         # -- state transitions ----------------------------------------------
         @objc.python_method
@@ -6928,6 +7094,15 @@ def _transcribe_controller_class():
             else:
                 self._spinner.stopAnimation_(None)
 
+        _LOADING_SUB_DEFAULT = ("Runs on this Mac — and dictation keeps "
+                                "working meanwhile.")
+
+        @objc.python_method
+        def _set_loading(self, title, sub=None):
+            self._loading_title.setStringValue_(title)
+            self._loading_sub.setStringValue_(sub or self._LOADING_SUB_DEFAULT)
+            self._cancel_btn.setEnabled_(True)
+
         @objc.python_method
         def _begin(self, path):
             """Kick off a transcription of `path` (shared by Choose + drop)."""
@@ -6936,22 +7111,42 @@ def _transcribe_controller_class():
             self._path = path
             name = os.path.basename(path)
             self._busy = True
+            cancel = threading.Event()
+            self._cancel = cancel
             self._reset_empty_copy()      # clear any prior error before retrying
-            self._loading_title.setStringValue_(f"Transcribing “{name}”…")
+            self._set_loading(f"Transcribing “{name}”…")
             self._show_state("loading")
-            threading.Thread(target=self._run, args=(path, name),
+            threading.Thread(target=self._run, args=(path, name, cancel),
                              daemon=True).start()
 
         @objc.python_method
-        def _run(self, path, name):
+        def _show_progress(self, part, total, cancel):
+            """'Part 2 of 5' under the title (called from the worker thread)."""
+            def _main():
+                if self._busy and not cancel.is_set():
+                    self._loading_sub.setStringValue_(
+                        f"Part {part} of {total} — dictation keeps working "
+                        "meanwhile.")
+            NSOperationQueue.mainQueue().addOperationWithBlock_(_main)
+
+        @objc.python_method
+        def _run(self, path, name, cancel=None):
+            cancel = cancel if cancel is not None else threading.Event()
             try:
-                text, err = self._app._transcribe_path(path)
+                text, err = self._app._transcribe_path(
+                    path, cancel=cancel,
+                    progress=lambda i, n: self._show_progress(i, n, cancel))
             except Exception as e:  # noqa: BLE001
                 text, err = None, f"Transcription failed: {e}"
 
             def _done():
                 self._busy = False
-                if err:
+                self._cleanup_tmp()
+                if cancel.is_set():
+                    # Cancelled (or the window was closed): back to the drop
+                    # zone, no error — the user asked for this.
+                    self._show_state("empty")
+                elif err:
                     # stay in empty so the user can retry, but surface the error
                     self._show_state("empty")
                     self._flash_error(err)
@@ -7047,10 +7242,23 @@ def _transcribe_controller_class():
             self._win.makeKeyAndOrderFront_(None)
 
         def windowWillClose_(self, note):
+            # Closing the window is how most people say "stop": nothing is
+            # left on screen to show the result, so don't keep the GPU busy.
+            if self._busy:
+                self._cancel.set()
             NSOperationQueue.mainQueue().addOperationWithBlock_(
                 lambda: _sync_activation_policy())
 
         # -- actions --------------------------------------------------------
+        def cancelTranscribe_(self, sender):
+            if not self._busy:
+                return
+            self._cancel.set()
+            self._loading_title.setStringValue_("Cancelling…")
+            self._loading_sub.setStringValue_(
+                "Stopping after the part in progress.")
+            self._cancel_btn.setEnabled_(False)
+
         def chooseFile_(self, sender):
             if self._busy:
                 return
@@ -7067,6 +7275,7 @@ def _transcribe_controller_class():
         def resetToEmpty_(self, sender):
             if self._busy:
                 return
+            self._cleanup_tmp()
             self._path = None
             self._tv.setString_("")
             self._empty.set_highlight(False)
@@ -7076,6 +7285,30 @@ def _transcribe_controller_class():
             s = self._tv.string()
             if s and str(s).strip():
                 _clip_set(str(s))
+                self._flash_copied()
+
+        @objc.python_method
+        def _flash_copied(self):
+            """Copy gave no sign it worked: show 'Copied' with a check on the
+            button for a moment, then put it back."""
+            btn = self._copy_btn
+            check = _symbol("checkmark", 13.0)
+            if check is not None:
+                btn.setImage_(check)
+            G.set_button_title(btn, "\u2009Copied", G.INK)
+            t = getattr(self, "_copied_timer", None)
+            if t is not None:
+                t.invalidate()
+
+            def _restore(_t):
+                self._copied_timer = None
+                img = _symbol("doc.on.doc", 13.0)
+                if img is not None:
+                    btn.setImage_(img)
+                G.set_button_title(btn, "\u2009Copy", G.INK)
+            self._copied_timer = (
+                NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
+                    1.2, False, _restore))
 
         def saveText_(self, sender):
             s = self._tv.string()
@@ -7093,6 +7326,19 @@ def _transcribe_controller_class():
                         f.write(str(s))
                 except Exception as e:  # noqa: BLE001
                     print(f"[flow] transcribe: couldn't save: {e}", flush=True)
+                    self._save_failed(e)
+
+        @objc.python_method
+        def _save_failed(self, err):
+            """A failed Save… only logged, so the user believed it was saved."""
+            why = getattr(err, "strerror", None) or str(err)
+            alert = NSAlert.alloc().init()
+            alert.setMessageText_("Couldn’t save the transcript")
+            alert.setInformativeText_(
+                f"{why}. The transcript is still here — try another folder, "
+                "or Copy it.")
+            alert.addButtonWithTitle_("OK")
+            alert.runModal()
 
     _TRANSCRIBE_CTRL_CLASS = _TranscribeController
     return _TRANSCRIBE_CTRL_CLASS
@@ -7240,6 +7486,7 @@ def _history_controller_class():
             self._next_tag = 1
             self._filter_timer = None   # debounce live search (coalesce keystrokes)
             self._resize_timer = None   # coalesce live-drag resize re-layout
+            self._row_index = []        # [(entry key, row view, body label)]
             self._build()
             return self
 
@@ -7475,7 +7722,7 @@ def _history_controller_class():
             app = NSApplication.sharedApplication()
             app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
             app.activateIgnoringOtherApps_(True)
-            self._reload()                       # re-read history.json every show
+            self._reload(keep_place=False)       # re-read history.json every show
             self._win.makeKeyAndOrderFront_(None)
             self._win.makeFirstResponder_(self._search)
 
@@ -7510,10 +7757,77 @@ def _history_controller_class():
 
         # ---- data -> rows ------------------------------------------------
         @objc.python_method
-        def _reload(self):
+        def _reload(self, keep_place=True):
+            """Re-read history.json and rebuild. A new dictation finishing
+            while the window is open reloads it too: keep_place keeps the rows
+            the user was reading where they were (and any text they had
+            selected), instead of jumping to the top."""
+            place = sel = None
+            if keep_place:
+                place, sel = self._place_anchor(), self._selection_anchor()
             self._all = load_history()           # newest-first, best-effort
             self._update_stats_summary()
             self._rebuild(str(self._search.stringValue() or ""))
+            if keep_place:
+                self._restore_place(place, sel)
+
+        @objc.python_method
+        def _entry_key(self, e):
+            return (e.get("ts"), str(e.get("text", "")))
+
+        @objc.python_method
+        def _row_top(self, row):
+            """A row's top edge in the (flipped) document's coordinates."""
+            return row.convertRect_toView_(row.bounds(), self._doc).origin.y
+
+        @objc.python_method
+        def _place_anchor(self):
+            """(key of the first row in view, how far into it the view starts),
+            or None when the list is scrolled to the top — then the top is
+            where it should stay, so a new dictation shows up."""
+            try:
+                y = self._scroll.contentView().bounds().origin.y
+                if y <= 0.5:
+                    return None
+                for key, row, _body in self._row_index:
+                    top = self._row_top(row)
+                    if top + row.frame().size.height > y:
+                        return (key, y - top)
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+
+        @objc.python_method
+        def _selection_anchor(self):
+            """(key, selected range) when the user has text selected in a row."""
+            try:
+                fr = self._win.firstResponder()
+                if fr is None or not fr.isKindOfClass_(
+                        objc.lookUpClass("NSTextView")) or not fr.isFieldEditor():
+                    return None
+                owner = fr.delegate()
+                for key, _row, body in self._row_index:
+                    if owner == body:
+                        return (key, fr.selectedRange())
+            except Exception:  # noqa: BLE001
+                pass
+            return None
+
+        @objc.python_method
+        def _restore_place(self, place, sel):
+            rows = {key: (row, body) for key, row, body in self._row_index}
+            try:
+                if place is not None and place[0] in rows:
+                    y = self._row_top(rows[place[0]][0]) + place[1]
+                    self._doc.scrollPoint_(NSMakePoint(0, max(0.0, y)))
+                if sel is not None and sel[0] in rows:
+                    body = rows[sel[0]][1]
+                    if self._win.makeFirstResponder_(body):
+                        ed = body.currentEditor()
+                        if ed is not None:
+                            ed.setSelectedRange_(sel[1])
+            except Exception:  # noqa: BLE001
+                pass
 
         @objc.python_method
         def _update_stats_summary(self):
@@ -7569,15 +7883,17 @@ def _history_controller_class():
                 v.removeFromSuperview()
             self._rows.clear()
             self._bodies = []
+            self._row_index = []
             self._next_tag = 1
 
             q = query.strip().lower()
             items = self._all
             if q:
+                # Only what the row SHOWS: matching the hidden as-spoken words
+                # listed rows with no visible trace of the search term.
                 items = [e for e in items
                          if q in str(e.get("text", "")).lower()
-                         or q in str(e.get("app") or "").lower()
-                         or q in str(e.get("original") or "").lower()]
+                         or q in str(e.get("app") or "").lower()]
 
             if not items:
                 # Empty (no history at all) vs no-results (search matched nothing).
@@ -7617,8 +7933,10 @@ def _history_controller_class():
                 _add_full_width(self._section_header(title))
                 for i, e in enumerate(group):
                     # Hairlines separate rows; a group does not end on one.
-                    _add_full_width(
-                        self._make_row(e, separator=i < len(group) - 1))
+                    row = self._make_row(e, separator=i < len(group) - 1)
+                    _add_full_width(row)
+                    self._row_index.append(
+                        (self._entry_key(e), row, self._bodies[-1]))
             self._resize_doc()
             # A reload or a filter change should always show results from the top,
             # not leave the flipped list parked in blank space where it was scrolled.
@@ -8549,6 +8867,23 @@ def _settings_config_save(key, value):
         return False
 
 
+def _prompt_permission(key):
+    """Ask macOS for Accessibility ('ax') or Input Monitoring ('input') the way
+    that ADDS früt Flow to that list in System Settings. An app that has never
+    asked is not listed at all, so opening the pane alone left the user nothing
+    to switch on. Best-effort; returns nothing."""
+    try:
+        if key == "ax":
+            from ApplicationServices import (AXIsProcessTrustedWithOptions,
+                                             kAXTrustedCheckOptionPrompt)
+            AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
+        elif key == "input":
+            from Quartz import CGRequestListenEventAccess
+            CGRequestListenEventAccess()
+    except Exception as e:  # noqa: BLE001
+        print(f"[flow] couldn't request the {key} permission: {e}", flush=True)
+
+
 def _settings_controller_class():
     """Lazily build the Settings window controller: a sidebar (General / Dictation
     / Model / Apps / Corrections / Privacy / Help) beside a content column whose
@@ -8628,6 +8963,37 @@ def _settings_controller_class():
     STYLE_ORDER = ("verbatim", "polish", "email", "message", "notes")
     EVENT_MASK_KEY_DOWN = 1 << 10
     EVENT_MASK_FLAGS_CHANGED = 1 << 12
+    EVENT_FLAGS_CHANGED = 12             # NSEventTypeFlagsChanged
+    # Hotkey capture: which modifier is down, from an event's modifierFlags.
+    # The device-dependent low bits (IOLLEvent.h) tell the two sides apart.
+    _FAMILY_BITS = {55: 1 << 20, 54: 1 << 20, 56: 1 << 17, 60: 1 << 17,
+                    59: 1 << 18, 62: 1 << 18, 58: 1 << 19, 61: 1 << 19,
+                    63: 1 << 23}
+    _SIDE_BITS = {55: 0x08, 54: 0x10, 56: 0x02, 60: 0x04,
+                  59: 0x01, 62: 0x2000, 58: 0x20, 61: 0x40}
+    _SIDE_MASK = 0x207F
+    SHORTCUT_FLAGS = (1 << 20) | (1 << 18)   # Command or Control held
+    # Bound alone, these keys open the mic during everyday shortcuts: ask first.
+    CONFIRM_HOTKEYS = frozenset(("cmd_l", "cmd_r", "shift_l", "shift_r",
+                                 "ctrl_l", "ctrl_r"))
+    # A language set in config.json beyond the three the segment offers.
+    LANG_NAMES = {"de": "Deutsch", "fr": "Français", "it": "Italiano",
+                  "pt": "Português", "nl": "Nederlands", "pl": "Polski",
+                  "sv": "Svenska", "da": "Dansk", "fi": "Suomi",
+                  "ru": "Русский", "uk": "Українська", "cs": "Čeština"}
+
+    def _modifier_is_down(vk, flags):
+        """True/False for a modifier key's state in `flags`; None for a key
+        with no up/down state we can read (Caps Lock toggles)."""
+        fam = _FAMILY_BITS.get(vk)
+        if fam is None:
+            return None
+        if not flags & fam:
+            return False
+        side = _SIDE_BITS.get(vk)
+        if side is None or not flags & _SIDE_MASK:
+            return True
+        return bool(flags & side)
 
     PK_V2 = "mlx-community/parakeet-tdt-0.6b-v2"
     PK_V3 = "mlx-community/parakeet-tdt-0.6b-v3"
@@ -8714,6 +9080,13 @@ def _settings_controller_class():
             self._pkmodel_seg = None    # the v2/v3 segment; apply_language flips it
             self._lang_seg = None       # the language segment; apply_pkmodel flips it
             self._model_note = None     # the Model pane's "takes effect after Restart" line
+            self._config_alert_shown = False   # config.json unreadable: told once
+            self._hotkey_pending_vk = None     # a modifier pressed while listening
+            self._touched = set()              # restart-bound keys changed here
+            self._running = self._running_engine()
+            self._cleanup_state = None         # (text, failed) while preparing
+            self._cleanup_thread = None
+            self._cleanup_views = {}           # pane name -> (label, retry)
             self._build()
             return self
 
@@ -8733,11 +9106,16 @@ def _settings_controller_class():
 
         @objc.python_method
         def _save(self, key, value):
-            _settings_config_save(key, value)
+            ok = _settings_config_save(key, value)
             try:
                 self._app.cfg[key] = value
             except Exception:  # noqa: BLE001
                 pass
+            if not ok and key in DEFAULT_CONFIG:
+                # The change is live for this session only. It used to revert
+                # at the next launch without a word (a trailing comma in a
+                # hand-edited config.json was enough).
+                self._config_not_saved()
             if key == "mode":
                 # The popover bakes hold/toggle into its pill + Start button
                 # at build time — rebuild it on next open so it can't show
@@ -8746,6 +9124,86 @@ def _settings_controller_class():
                     self._app._invalidate_popover()
                 except Exception:  # noqa: BLE001
                     pass
+
+        @objc.python_method
+        def _config_problem(self):
+            """Why config.json refuses a change: (reason, resettable)."""
+            try:
+                raw = CONFIG_PATH.read_text()
+            except FileNotFoundError:
+                return ("The settings folder can't be written to.", False)
+            except OSError as e:
+                return (f"It can't be read ({e.strerror or e}).", False)
+            try:
+                json.loads(raw)
+            except ValueError as e:
+                line = getattr(e, "lineno", None)
+                where = f" (line {line})" if line else ""
+                return (f"It isn't valid JSON{where} — a hand edit with a "
+                        "stray comma, say.", True)
+            return ("It couldn't be written.", False)
+
+        @objc.python_method
+        def _config_not_saved(self):
+            """Tell the user, once per opening of Settings, that changes are
+            not reaching config.json, and offer to reset it."""
+            if self._config_alert_shown:
+                return
+            self._config_alert_shown = True
+            reason, can_reset = self._config_problem()
+            alert = NSAlert.alloc().init()
+            alert.setMessageText_(
+                "config.json can't be read, so changes won't be kept" if can_reset
+                else "config.json can't be saved, so changes won't be kept")
+            info = (f"{reason} What you change here works until früt Flow "
+                    "quits, then goes back.")
+            if can_reset:
+                info += (" Reset keeps a copy of the broken file next to it and "
+                         "writes the defaults plus your current settings.")
+            alert.setInformativeText_(info)
+            choices = []
+            if can_reset:
+                alert.addButtonWithTitle_("Reset It")
+                choices.append("reset")
+            alert.addButtonWithTitle_("Show in Finder")
+            choices.append("finder")
+            alert.addButtonWithTitle_("Not Now")
+            choices.append("later")
+            i = int(alert.runModal()) - 1000          # NSAlertFirstButtonReturn
+            choice = choices[i] if 0 <= i < len(choices) else "later"
+            if choice == "reset":
+                self._reset_config_file()
+            elif choice == "finder":
+                try:
+                    target = CONFIG_PATH if CONFIG_PATH.exists() else CONFIG_DIR
+                    subprocess.Popen([OPEN, "-R", str(target)])
+                except Exception:  # noqa: BLE001
+                    pass
+
+        @objc.python_method
+        def _reset_config_file(self):
+            """Back the unreadable config.json up as config.json.bak-<time>,
+            then write the defaults plus every setting as it is now."""
+            import shutil
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            backup = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.bak-{stamp}")
+            try:
+                if CONFIG_PATH.exists():
+                    shutil.copy2(CONFIG_PATH, backup)
+                _write_private_json(CONFIG_PATH,
+                                    _normalize_config(dict(self._app.cfg)),
+                                    indent=2)
+            except Exception as e:  # noqa: BLE001
+                alert = NSAlert.alloc().init()
+                alert.setMessageText_("Couldn't reset config.json")
+                alert.setInformativeText_(str(e))
+                alert.addButtonWithTitle_("OK")
+                alert.runModal()
+                return False
+            print(f"[flow] config.json reset; the old file is {backup.name}.",
+                  flush=True)
+            self._config_alert_shown = False
+            return True
 
         # ---- window construction -----------------------------------------
         @objc.python_method
@@ -9199,16 +9657,25 @@ def _settings_controller_class():
             pane = self._pane()
             y = PANE_TOP
             card = self._card(pane, y)
+            # The engine the app is RUNNING: when Parakeet fails to load, the
+            # app falls back to Whisper while config.json still says Parakeet.
+            cfg_engine = self._cfg("transcribe_backend", "parakeet")
+            engine = (self._running or {}).get("transcribe_backend") or cfg_engine
             self._row(card, "Transcription engine",
-                      "Parakeet runs on the Apple-Silicon GPU",
+                      "Parakeet couldn't start, so Whisper is running"
+                      if engine == "local" and cfg_engine != "local"
+                      else "Parakeet runs on the Apple-Silicon GPU",
                       self._segment(("Parakeet", "Whisper"), ("parakeet", "local"),
-                                    self._cfg("transcribe_backend", "parakeet"),
-                                    apply_name="apply_backend"))
+                                    engine, apply_name="apply_backend"))
             cur_lang = str(self._cfg("language", "en") or "en").lower()
-            if cur_lang not in ("auto", "en", "es"):
-                cur_lang = "auto"    # any other code: at least show a true state
+            labels, values = ["Auto", "English", "Español"], ["auto", "en", "es"]
+            if cur_lang not in values:
+                # A language set in config.json (de, fr…) gets its own segment:
+                # shown as Auto, one click on Auto used to overwrite it.
+                labels.append(LANG_NAMES.get(cur_lang, cur_lang.upper()))
+                values.append(cur_lang)
             self._lang_seg = self._segment(
-                ("Auto", "English", "Español"), ("auto", "en", "es"), cur_lang,
+                tuple(labels), tuple(values), cur_lang,
                 apply_name="apply_language")
             self._row(card, "Spoken language", "Auto detects per dictation",
                       self._lang_seg)
@@ -9236,11 +9703,139 @@ def _settings_controller_class():
             y += self._close(card) + 10
             # _flag_restart_needed rewrites this line when a setting needs one.
             self._model_note, h = self._note(
-                pane, "Engine, language and language-model changes apply after "
-                "Restart.", y, size=G.CAPTION, color=G.TEXT_3)
-            y += h + PANE_BOTTOM
+                pane, self.MODEL_NOTE_DEFAULT, y, size=G.CAPTION, color=G.TEXT_3)
+            y += h + 8
+            y += self._cleanup_status_slot(pane, "Model", y) + PANE_BOTTOM
             self._finish_pane(pane, y)
             return pane
+
+        MODEL_NOTE_DEFAULT = ("Engine, language and language-model changes "
+                              "apply after Restart.")
+
+        # ---- on-device model: download / load status ----------------------
+        @objc.python_method
+        def _cleanup_status_slot(self, pane, name, y_top):
+            """A caption line (+ Retry when it failed) saying what the
+            on-device model is doing. Returns the height it takes."""
+            SLOT_H = 2 * 13.0 + 3.0          # two caption lines
+            retry = self._push_button("Retry", "retryCleanupModel:")
+            rv = self._visible_rect(retry)
+            retry.setFrameOrigin_(NSMakePoint(
+                PAD + CONTENT_W - rv.origin.x - rv.size.width,
+                y_top + (SLOT_H - retry.frame().size.height) / 2.0))
+            pane.addSubview_(retry)
+            lbl = NSTextField.wrappingLabelWithString_("")
+            lbl.setFont_(G.font(G.CAPTION, G.REGULAR))
+            lbl.setTextColor_(SUB_COL)
+            lbl.setSelectable_(False)
+            lbl.setFrame_(NSMakeRect(PAD - BEARING, y_top,
+                                     CONTENT_W - rv.size.width - 8.0
+                                     + 2 * BEARING, SLOT_H))
+            pane.addSubview_(lbl)
+            self._cleanup_views[name] = (lbl, retry)
+            self._paint_cleanup_status()
+            return SLOT_H
+
+        @objc.python_method
+        def _paint_cleanup_status(self):
+            state = self._cleanup_state
+            for lbl, retry in self._cleanup_views.values():
+                failed = bool(state and state[1])
+                lbl.setStringValue_(state[0] if state else "")
+                retry.setHidden_(not failed)
+                # Full width unless Retry sits beside it.
+                rv = self._visible_rect(retry)
+                lbl.setFrameSize_(NSMakeSize(
+                    CONTENT_W + 2 * BEARING
+                    - ((rv.size.width + 8.0) if failed else 0.0),
+                    lbl.frame().size.height))
+
+        @objc.python_method
+        def _set_cleanup_state(self, state):
+            had = self._cleanup_state is not None
+            self._cleanup_state = state
+            self._paint_cleanup_status()
+            if self._tab == "Apps" and had != (state is not None):
+                # The Apps pane shows the line only while there is something
+                # to say: rebuild it, keeping its scroll position.
+                y = self._scroll.contentView().bounds().origin.y
+                self._show_pane("Apps")
+                self._panes["Apps"].scrollPoint_(NSMakePoint(0, y))
+
+        @objc.python_method
+        def _prepare_cleanup_model(self):
+            """A setting now needs the on-device model (Light/Full cleanup or a
+            writing style). Download it OFF the GPU lock, load it, and say so —
+            this used to happen silently, and a failed download only reached
+            the log."""
+            try:
+                if not needs_local_model(self._app.cfg):
+                    return
+            except Exception:  # noqa: BLE001
+                return
+            repo = str(self._cfg("local_repair_model",
+                                 DEFAULT_CONFIG["local_repair_model"]))
+            rep = _LOCAL_REPAIRER
+            if rep is not None and getattr(rep, "repo_id", None) == repo:
+                self._set_cleanup_state(None)
+                self._request_preload()        # primes it for the frontmost app
+                return
+            t = self._cleanup_thread
+            if t is not None and t.is_alive():
+                return
+            download = _hf_cached_snapshot(repo) is None
+            self._set_cleanup_state((
+                "Downloading the on-device model (about 0.9 GB, one time)…"
+                if download else "Loading the on-device model…", False))
+            lock = getattr(self._app, "_transcribe_lock", None)
+
+            def _work():
+                err = None
+                try:
+                    if download:
+                        try:
+                            from mlx_lm.utils import _download as _fetch
+                        except Exception:  # noqa: BLE001
+                            from huggingface_hub import snapshot_download as _fetch
+                        _fetch(repo)
+                    if lock is not None:
+                        with lock:
+                            _get_local_repairer(repo)
+                            _clear_mlx_cache()
+                    else:
+                        _get_local_repairer(repo)
+                except Exception as e:  # noqa: BLE001
+                    err = e
+                    print(f"[flow] on-device model not ready: {e}", flush=True)
+
+                def _main():
+                    self._cleanup_thread = None
+                    if err is None:
+                        self._set_cleanup_state(None)
+                        self._request_preload()
+                        return
+                    why = str(err).strip().splitlines()[0] if str(err).strip() \
+                        else type(err).__name__
+                    if len(why) > 90:
+                        why = why[:89].rstrip() + "…"
+                    self._set_cleanup_state((
+                        f"Couldn't {'download' if download else 'load'} the "
+                        f"on-device model: {why}", True))
+                NSOperationQueue.mainQueue().addOperationWithBlock_(_main)
+
+            self._cleanup_thread = threading.Thread(
+                target=_work, name="cleanup-model", daemon=True)
+            self._cleanup_thread.start()
+
+        @objc.python_method
+        def _request_preload(self):
+            try:
+                self._app.request_repair_preload()
+            except Exception:  # noqa: BLE001
+                pass
+
+        def retryCleanupModel_(self, _sender):
+            self._prepare_cleanup_model()
 
         # ---- Apps pane: the default writing style + per-app profiles ---------
         @objc.python_method
@@ -9265,13 +9860,9 @@ def _settings_controller_class():
         def _save_profiles(self, profiles):
             profiles = _clean_app_profiles(profiles)
             self._save("app_profiles", profiles)
-            if needs_local_model(self._app.cfg):
-                # A style needs the ~1 GB on-device model: fetch/load it now, in
-                # the background, not inside the next dictation.
-                try:
-                    self._app.request_repair_preload()
-                except Exception:  # noqa: BLE001
-                    pass
+            # A style needs the ~1 GB on-device model: fetch/load it now, in
+            # the background, not inside the next dictation.
+            self._prepare_cleanup_model()
             self._show_pane("Apps")
 
         @objc.python_method
@@ -9316,6 +9907,11 @@ def _settings_controller_class():
                           str(self._cfg("style", "verbatim")),
                           "defaultStyleChanged:", self._tag()))
             y += self._close(card) + SECTION_GAP
+            self._cleanup_views.pop("Apps", None)
+            if self._cleanup_state is not None:
+                # 8pt under the card, then the usual gap to the next section.
+                y -= SECTION_GAP - 8
+                y += self._cleanup_status_slot(pane, "Apps", y) + SECTION_GAP
 
             y += self._section(
                 pane, "app profile" if len(profiles) == 1 else "app profiles", y)
@@ -9544,7 +10140,9 @@ def _settings_controller_class():
                 ("Push-to-talk key",
                  "The key you press to dictate. It works in any app, anywhere. "
                  "The right Option key is the default because it's rarely used "
-                 "for anything else."),
+                 "for anything else. Click Change, then press and release the "
+                 "key on its own. Command, Shift and Control work too, but "
+                 "they're part of everyday shortcuts, so früt Flow asks first."),
                 ("Activation",
                  "“Hold” records only while the key is held down — let go "
                  "and the text is inserted. “Toggle” starts on one press "
@@ -9865,6 +10463,7 @@ def _settings_controller_class():
             app = NSApplication.sharedApplication()
             app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
             app.activateIgnoringOtherApps_(True)
+            self._config_alert_shown = False   # warn again, once per opening
             self._refresh_permissions()
             # The Corrections list is rebuilt from disk on each visit; a window
             # reopened on that tab after a "Teach a Word" must not show the old list.
@@ -9894,6 +10493,12 @@ def _settings_controller_class():
                     pass
                 self._perm_timer = None
 
+        def windowDidResignKey_(self, note):
+            # ⌘Tab while listening switches apps before the Tab reaches us; the
+            # capture must not stay armed in the background.
+            if self._hotkey_capture_monitor is not None:
+                self._end_hotkey_capture()
+
         def windowWillClose_(self, note):
             self._end_hotkey_capture()
             self._stop_perm_timer()
@@ -9913,10 +10518,14 @@ def _settings_controller_class():
         def _start_hotkey_capture(self):
             if self._hotkey_capture_monitor is not None:
                 return
+            self._hotkey_pending_vk = None
             if self._hotkey_change_button is not None:
                 self._hotkey_change_button.setTitle_("Press key")
             if self._hotkey_value_label is not None:
                 self._hotkey_value_label.setStringValue_("Listening…")
+                self._hotkey_value_label.setToolTip_(
+                    "Press and release the key you want to hold for dictation, "
+                    "on its own. Shortcuts such as ⌘W are ignored; Esc cancels.")
             try:
                 self._win.makeFirstResponder_(self._win.contentView())
             except Exception:  # noqa: BLE001
@@ -9930,6 +10539,7 @@ def _settings_controller_class():
         def _end_hotkey_capture(self):
             mon = self._hotkey_capture_monitor
             self._hotkey_capture_monitor = None
+            self._hotkey_pending_vk = None
             if mon is not None:
                 try:
                     NSEvent.removeMonitor_(mon)
@@ -9939,35 +10549,115 @@ def _settings_controller_class():
 
         @objc.python_method
         def _capture_hotkey_event(self, event):
-            keep_listening = False
             try:
-                keycode = int(event.keyCode())
-                # Escape cancels the capture instead of becoming the binding —
-                # otherwise the tap would own Esc system-wide with no way out.
-                if keycode == 53:
-                    return None
-                # Same reasoning for every key you type with: bound as the
-                # hotkey, Space/Return/a letter would stop typing in every app.
-                # Say so and keep listening for a usable key (Esc still cancels).
-                problem = _hotkey_capture_problem(keycode)
-                if problem:
-                    keep_listening = True
-                    lbl = self._hotkey_value_label
-                    if lbl is not None:
-                        lbl.setStringValue_(problem)
-                        lbl.setToolTip_(
-                            "As the hotkey this key would stop typing in every "
-                            "app. Press a modifier (⌥ ⌘ ⌃ ⇧ Fn), a function key "
-                            "or a keypad key instead — or Esc to cancel.")
-                    return None
-                value = _hotkey_name_for_vk(keycode)
-                self.apply_hotkey(value)
+                self._hotkey_capture_step(int(event.type()),
+                                          int(event.keyCode()),
+                                          int(event.modifierFlags()))
             except Exception as e:  # noqa: BLE001
                 print(f"[flow] could not capture hotkey: {e}", flush=True)
-            finally:
-                if not keep_listening:
-                    self._end_hotkey_capture()
-            return None
+                self._end_hotkey_capture()
+            return None          # swallow it: ⌘W must not close the window
+
+        @objc.python_method
+        def _hotkey_capture_step(self, etype, keycode, flags):
+            """One key event while Change is listening. A modifier binds on its
+            RELEASE, and only when nothing else was pressed while it was down:
+            ⌘W or ⌘Tab pressed while listening used to bind Left Command on the
+            ⌘ alone — after which every ⌘ shortcut opened the mic."""
+            pending = self._hotkey_pending_vk
+            if etype == EVENT_FLAGS_CHANGED:
+                down = _modifier_is_down(keycode, flags)
+                if pending is None:
+                    if down is None:
+                        # Caps Lock and the like have no readable up/down:
+                        # bind on the press, as before.
+                        self._finish_hotkey_capture(keycode)
+                    elif down:
+                        self._hotkey_pending_vk = keycode
+                    return
+                if keycode == pending:
+                    if not down:
+                        self._finish_hotkey_capture(keycode)
+                elif down:
+                    # A second modifier joined in (⌘⇧…): a shortcut.
+                    self._cancel_hotkey_capture()
+                return
+            # Escape cancels the capture instead of becoming the binding —
+            # otherwise the tap would own Esc system-wide with no way out.
+            if keycode == 53:
+                self._end_hotkey_capture()
+                return
+            if pending is not None or flags & SHORTCUT_FLAGS:
+                # ⌘W, ⌘Tab, ⌃C…: a shortcut, not a key pressed on its own.
+                self._cancel_hotkey_capture()
+                return
+            # Same reasoning for every key you type with: bound as the
+            # hotkey, Space/Return/a letter would stop typing in every app.
+            # Say so and keep listening for a usable key (Esc still cancels).
+            problem = _hotkey_capture_problem(keycode)
+            if problem:
+                lbl = self._hotkey_value_label
+                if lbl is not None:
+                    lbl.setStringValue_(problem)
+                    lbl.setToolTip_(
+                        "As the hotkey this key would stop typing in every "
+                        "app. Press and release a modifier (⌥ Fn ⌘ ⌃ ⇧) on its "
+                        "own, a function key or a keypad key instead — or Esc "
+                        "to cancel.")
+                return
+            self._finish_hotkey_capture(keycode)
+
+        @objc.python_method
+        def _cancel_hotkey_capture(self):
+            """A shortcut was pressed while listening: bind nothing."""
+            self._end_hotkey_capture()
+            lbl = self._hotkey_value_label
+            if lbl is None:
+                return
+            lbl.setStringValue_("Shortcut ignored")
+
+            def _back(_t):
+                if self._hotkey_capture_monitor is None:
+                    self._update_hotkey_display()
+            NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
+                1.6, False, _back)
+
+        @objc.python_method
+        def _finish_hotkey_capture(self, keycode):
+            value = _hotkey_name_for_vk(keycode)
+            self._end_hotkey_capture()
+            if value in CONFIRM_HOTKEYS:
+                # Ask outside the event monitor, on the next turn of the loop.
+                NSOperationQueue.mainQueue().addOperationWithBlock_(
+                    lambda: self._confirm_and_apply_hotkey(value))
+                return
+            self.apply_hotkey(value)
+
+        @objc.python_method
+        def _confirm_and_apply_hotkey(self, value):
+            if self._confirm_modifier_hotkey(value):
+                self.apply_hotkey(value)
+
+        @objc.python_method
+        def _confirm_modifier_hotkey(self, value):
+            """Command, Shift and Control are in everyday shortcuts: binding
+            one alone opens the mic every time it is held. Ask first."""
+            name = _hotkey_display_name(value)
+            glyph = _hotkey_glyph(value)
+            uses = {
+                "cmd": "Holding it for ⌘C, ⌘V or ⌘Tab will start dictation too.",
+                "shift": "Holding it to type a capital letter or for a ⇧ "
+                         "shortcut will start dictation too.",
+                "ctrl": "Holding it for a ⌃ shortcut will start dictation too.",
+            }[value.split("_")[0]]
+            alert = NSAlert.alloc().init()
+            alert.setMessageText_(f"Use {name} for dictation?")
+            alert.setInformativeText_(
+                f"{glyph} {name} is part of everyday shortcuts. {uses} "
+                "Right Option, Fn or a function key avoids that.")
+            alert.addButtonWithTitle_(f"Use {name}")
+            alert.addButtonWithTitle_("Cancel")
+            return int(alert.runModal()) == 1000
 
         # ---- Obj-C action selectors --------------------------------------
         def sidebarClicked_(self, sender):
@@ -10073,10 +10763,7 @@ def _settings_controller_class():
                 return
             self._save("style", STYLE_ORDER[i])
             if STYLE_ORDER[i] != "verbatim":
-                try:
-                    self._app.request_repair_preload()
-                except Exception:  # noqa: BLE001
-                    pass
+                self._prepare_cleanup_model()
 
         def profileStyleChanged_(self, sender):
             idx = self._profile_rows.get(int(sender.tag()))
@@ -10214,6 +10901,7 @@ def _settings_controller_class():
             row = self._perm_rows.get(key) if key else None
             if not row:
                 return
+            _prompt_permission(key)     # puts früt Flow on the pane's list
             import subprocess
             try:
                 subprocess.Popen([OPEN, row["url"]])
@@ -10243,24 +10931,69 @@ def _settings_controller_class():
                 self._update_hotkey_display()
 
         @objc.python_method
+        def _running_engine(self):
+            """What the app is running now — engine, language and Parakeet
+            checkpoint — read from the live transcriber, or None if unknown."""
+            tr = getattr(self._app, "transcriber", None)
+            if isinstance(tr, ParakeetTranscriber):
+                return {"transcribe_backend": "parakeet",
+                        "language": str(tr.language or "auto").lower(),
+                        "parakeet_model": str(getattr(tr, "model_name", ""))}
+            if isinstance(tr, LocalTranscriber):
+                return {"transcribe_backend": "local",
+                        "language": str(tr.language or "auto").lower(),
+                        "parakeet_model": None}
+            return None
+
+        @objc.python_method
+        def _restart_pending(self):
+            """True when a value changed in this window differs from what the
+            running engine uses (so reverting a change clears the note)."""
+            run = self._running
+            if run is None:
+                return bool(self._touched)
+            backend = self._cfg("transcribe_backend", "parakeet")
+            if ("transcribe_backend" in self._touched
+                    and backend != run["transcribe_backend"]):
+                return True
+            if backend != run["transcribe_backend"]:
+                return False          # nothing the user changed here
+            lang = str(self._cfg("language", "en") or "en").lower()
+            if backend == "local":
+                # Whisper's language is fixed when it loads.
+                return "language" in self._touched and lang != run["language"]
+            # Parakeet: a loaded v3 serves every language as it is; only the
+            # checkpoint matters (Auto/Español on v2 means loading v3).
+            if not self._touched & {"language", "parakeet_model"}:
+                return False
+            want = (PK_V3 if lang not in ("", "en") or str(self._cfg(
+                "parakeet_model", PK_V2)).endswith("v3") else PK_V2)
+            return want != run["parakeet_model"]
+
+        @objc.python_method
         def _flag_restart_needed(self):
             """The engine, language and speech model are loaded once at launch.
             Say so at the moment one of them changes, where the user is looking,
             instead of leaving a control that shows a value the running app is
-            not using yet."""
+            not using yet — and take it back when the change is undone."""
             note = self._model_note
             if note is None:
                 return
             try:
-                note.setStringValue_("Restart früt Flow to apply this change "
-                                     "(menu bar ▸ Restart).")
-                note.setTextColor_(TITLE_COL)
+                if self._restart_pending():
+                    note.setStringValue_("Restart früt Flow to apply this "
+                                         "change (menu bar ▸ Restart).")
+                    note.setTextColor_(TITLE_COL)
+                else:
+                    note.setStringValue_(self.MODEL_NOTE_DEFAULT)
+                    note.setTextColor_(G.TEXT_3)
             except Exception:  # noqa: BLE001
                 pass
 
         @objc.python_method
         def apply_backend(self, value):
             self._save("transcribe_backend", value)
+            self._touched.add("transcribe_backend")
             self._flag_restart_needed()
 
         @objc.python_method
@@ -10273,10 +11006,7 @@ def _settings_controller_class():
             # the background rather than inside the user's next dictation, where
             # it used to hold the GPU lock with the HUD stuck on "Transcribing".
             if value == "local":
-                try:
-                    self._app.request_repair_preload()
-                except Exception:  # noqa: BLE001
-                    pass
+                self._prepare_cleanup_model()
 
         @objc.python_method
         def apply_normalize(self, on):
@@ -10291,6 +11021,7 @@ def _settings_controller_class():
         @objc.python_method
         def apply_pkmodel(self, value):
             self._save("parakeet_model", PK_V3 if value == "v3" else PK_V2)
+            self._touched.update(("parakeet_model", "language"))
             # Mirror of apply_language: the English-only v2 checkpoint cannot
             # serve Auto/Español — at launch _resolve_parakeet_model would load v3
             # anyway and this control would show a model that is not running.
@@ -10311,13 +11042,7 @@ def _settings_controller_class():
         @objc.python_method
         def apply_language(self, value):
             self._save("language", value)
-            # A loaded multilingual Parakeet v3 serves every language as it is —
-            # it detects the speech language itself, and cleanup reads the live
-            # config — so only an English-only engine actually needs the restart.
-            tr = getattr(self._app, "transcriber", None)
-            if not (isinstance(tr, ParakeetTranscriber)
-                    and str(getattr(tr, "model_name", "")).endswith("-v3")):
-                self._flag_restart_needed()
+            self._touched.update(("language", "parakeet_model"))
             # Anything but forced-English needs the multilingual Parakeet v3
             # checkpoint (v2 is English-only and would produce garbage), so
             # flip the model along with the language — and keep the on-screen
@@ -10334,6 +11059,11 @@ def _settings_controller_class():
                       f"'{value}': switched the Parakeet model to the "
                       "multilingual v3 (takes effect after Restart).",
                       flush=True)
+            # A loaded multilingual Parakeet v3 serves every language as it is —
+            # it detects the speech language itself, and cleanup reads the live
+            # config — so only an English-only engine actually needs the restart
+            # (_restart_pending decides).
+            self._flag_restart_needed()
 
     _SETTINGS_CTRL_CLASS = _SettingsController
     return _SETTINGS_CTRL_CLASS
@@ -10501,16 +11231,19 @@ def _onboarding_controller_class():
             """A step's display-size headline at `top` (from the window's top
             edge) with its paragraph 8pt below. Returns the paragraph's bottom."""
             W = WIN_W
-            self._label(v, headline, 0, H - top - G.LINE_H[G.DISPLAY], W,
-                        G.LINE_H[G.DISPLAY], G.DISPLAY, G.SEMIBOLD, G.white(0.95),
-                        NSTextAlignmentCenter, tracking=-0.01)
+            head = self._label(v, headline, 0, H - top - G.LINE_H[G.DISPLAY], W,
+                               G.LINE_H[G.DISPLAY], G.DISPLAY, G.SEMIBOLD,
+                               G.white(0.95), NSTextAlignmentCenter,
+                               tracking=-0.01)
             # Two lines of body text on a 1.55 line-height, at most 320 wide.
             para_top = top + 26.0 + 8.0 + 2.0
             para_h = 44.0
             pw = 320.0 + 2 * BEARING
-            self._label(v, paragraph, (W - pw) / 2.0, H - para_top - para_h, pw,
-                        para_h, G.BODY, G.REGULAR, G.TEXT_2, NSTextAlignmentCenter,
-                        line_spacing=PARA_GAP)
+            para = self._label(v, paragraph, (W - pw) / 2.0,
+                               H - para_top - para_h, pw, para_h, G.BODY,
+                               G.REGULAR, G.TEXT_2, NSTextAlignmentCenter,
+                               line_spacing=PARA_GAP)
+            self._last_heading = (head, para)   # for steps that retitle later
             return para_top + 40.0         # = top + HEAD_H
 
         @objc.python_method
@@ -10650,10 +11383,10 @@ def _onboarding_controller_class():
                 iv.setFrame_(NSMakeRect((W - 30) / 2.0, H - top - 30, 30, 30))
                 v.addSubview_(iv)
 
-            bottom = self._heading(
-                v, H, top + 30 + 20.0, "You're all set",
-                "Hold %s, say something, and release to insert it wherever "
-                "your cursor is." % self._hotkey_hint())
+            # Worded when shown (_retitle_done_step): the hotkey, Hold/Toggle
+            # and the Accessibility grant can all change after this is built.
+            bottom = self._heading(v, H, top + 30 + 20.0, "You're all set", "")
+            self._done_head, self._done_para = self._last_heading
 
             # faux "Try typing with your voice" field — the one place a fake
             # control earns its place.
@@ -10676,6 +11409,33 @@ def _onboarding_controller_class():
                 v, "You can change the hotkey anytime in Settings.",
                 0, H - top - G.LINE_H[G.CAPTION], W, G.LINE_H[G.CAPTION],
                 G.CAPTION, G.REGULAR, G.TEXT_3, NSTextAlignmentCenter)
+
+        @objc.python_method
+        def _done_copy(self, mode, hint, ax_ok):
+            """The last step's (headline, paragraph). Pure, for the tests."""
+            if ax_ok:
+                if mode == "toggle":
+                    return ("You're all set",
+                            f"Press {hint}, say something, and press it again "
+                            "to insert it wherever your cursor is.")
+                return ("You're all set",
+                        f"Hold {hint}, say something, and release to insert "
+                        "it wherever your cursor is.")
+            # Without Accessibility nothing can be pasted: every dictation
+            # lands on the clipboard. Don't call that "all set".
+            verb = "Press" if mode == "toggle" else "Hold"
+            return ("Almost set",
+                    f"{verb} {hint} to dictate. Until Accessibility is on, the "
+                    "text is copied — paste it with ⌘V.")
+
+        @objc.python_method
+        def _retitle_done_step(self):
+            mode = str((getattr(self._app, "cfg", None) or {}).get("mode", "hold"))
+            head, para = self._done_copy(mode, self._hotkey_hint(), _ax_granted())
+            G.text(self._done_head, head, G.font(G.DISPLAY, G.SEMIBOLD),
+                   G.white(0.95), tracking=-0.01, align=NSTextAlignmentCenter)
+            G.text(self._done_para, para, G.font(G.BODY, G.REGULAR), G.TEXT_2,
+                   line_spacing=PARA_GAP, align=NSTextAlignmentCenter)
 
         @objc.python_method
         def _hotkey_hint(self):
@@ -10748,6 +11508,8 @@ def _onboarding_controller_class():
             self._primary.setFrame_(NSMakeRect(
                 f.origin.x + f.size.width - w, f.origin.y, w, f.size.height))
 
+            if self._step == 2:
+                self._retitle_done_step()
             # permission timer only runs on step 1.
             if self._step == 1:
                 self._refresh_perms()
@@ -10811,8 +11573,10 @@ def _onboarding_controller_class():
             if key == "mic":
                 self._grant_mic()
             elif key == "ax":
+                _prompt_permission("ax")     # lists früt Flow in the pane
                 self._open_pane("Privacy_Accessibility")
             elif key == "input":
+                _prompt_permission("input")
                 self._open_pane("Privacy_ListenEvent")
 
         @objc.python_method
@@ -10870,6 +11634,8 @@ def _onboarding_controller_class():
         def windowDidBecomeKey_(self, note):
             if self._step == 1:
                 self._refresh_perms()
+            elif self._step == 2:
+                self._retitle_done_step()   # back from granting Accessibility
 
         def windowWillClose_(self, note):
             self._stop_perm_timer()
@@ -13484,10 +14250,46 @@ class FlowApp:
             finally:
                 self._shutdown_runtime()
 
-    def _transcribe_path(self, path: str):
+    #: A file is transcribed in pieces of about this long, each cut at the
+    #: quietest moment within _FILE_CUT_SEARCH_SECONDS of its boundary, and the
+    #: GPU lock is let go between pieces — so a live dictation waits for one
+    #: piece at most, not for a whole hour-long file, and Cancel is honoured
+    #: between pieces. 100 s at most stays under Parakeet's own chunking.
+    _FILE_PIECE_SECONDS = 90.0
+    _FILE_CUT_SEARCH_SECONDS = 10.0
+
+    @classmethod
+    def _file_pieces(cls, audio):
+        """Split `audio` into pieces of about _FILE_PIECE_SECONDS, cutting each
+        at the quietest 20 ms in the window around its boundary so a word is
+        rarely split. A short file is one piece."""
+        n = len(audio)
+        size = int(cls._FILE_PIECE_SECONDS * SAMPLE_RATE)
+        search = int(cls._FILE_CUT_SEARCH_SECONDS * SAMPLE_RATE)
+        frame = max(1, SAMPLE_RATE // 50)
+        pieces, start = [], 0
+        while n - start > size + search:
+            lo = start + size - search
+            win = np.asarray(audio[lo:lo + 2 * search], dtype=np.float32)
+            frames = len(win) // frame
+            cut = start + size
+            if frames:
+                energy = np.square(win[:frames * frame]).reshape(
+                    frames, frame).mean(axis=1)
+                cut = lo + int(np.argmin(energy)) * frame + frame // 2
+            pieces.append(audio[start:cut])
+            start = cut
+        pieces.append(audio[start:])
+        return pieces
+
+    def _transcribe_path(self, path: str, cancel=None, progress=None):
         """Transcribe an audio FILE with the app's already-loaded engine + the full
         cleanup/vocab pipeline. Returns (text, error_message). Reuses self.transcriber
-        (no second model load) and serializes with the live mic path via a lock."""
+        (no second model load) and serializes with the live mic path via a lock,
+        taken per piece (see _file_pieces) so dictation keeps working during a
+        long file. `cancel` (a threading.Event) stops it between pieces, which
+        returns (None, "Cancelled."); `progress(part, total)` is called before
+        each piece of a multi-piece file."""
         errors: list[str] = []
         audio = _load_audio_file(path, errors=errors)
         if audio is None:
@@ -13501,10 +14303,29 @@ class FlowApp:
                 prompt = build_learned_prompt(self.cfg)
             elif self.cfg.get("vocab_biasing", "hotwords") == "hotwords":
                 hotwords = build_hotwords(self.cfg)
+        pieces = self._file_pieces(audio)
         try:
-            with self._transcribe_lock:
-                raw = self.transcriber.transcribe(
-                    audio, prompt=prompt, hotwords=hotwords)
+            parts = []
+            for i, piece in enumerate(pieces):
+                if progress is not None and len(pieces) > 1:
+                    try:
+                        progress(i + 1, len(pieces))
+                    except Exception:  # noqa: BLE001  cosmetic only
+                        pass
+                if cancel is not None and cancel.is_set():
+                    return None, "Cancelled."
+                with self._transcribe_lock:
+                    part = self.transcriber.transcribe(
+                        piece, prompt=prompt, hotwords=hotwords)
+                if part and str(part).strip():
+                    parts.append(str(part).strip())
+                if i < len(pieces) - 1:
+                    # threading.Lock is not fair: re-taking it at once would
+                    # usually beat a dictation already waiting for it.
+                    time.sleep(0.05)
+            if cancel is not None and cancel.is_set():
+                return None, "Cancelled."
+            raw = " ".join(parts)
             # A transcript of a recording is a RECORD of what was said: writing
             # styles are for text you are composing, so never apply one here.
             return str(clean(raw, {**self.cfg, "style": "verbatim"},
