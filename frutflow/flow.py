@@ -676,6 +676,50 @@ def _clean_app_profiles(value) -> list[dict]:
     return out
 
 
+# faster-whisper's language codes (faster_whisper.tokenizer._LANGUAGE_CODES),
+# embedded so validating a config never imports the model library. Anything
+# else (e.g. "en-US") would make faster-whisper raise and switch Parakeet to v3.
+_WHISPER_LANGUAGES = frozenset("""
+af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo fr gl
+gu ha haw he hi hr ht hu hy id is it ja jw ka kk km kn ko la lb ln lo lt lv mg mi
+mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro ru sa sd si sk sl sn so sq sr
+su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo zh yue
+""".split())
+_LANGUAGE_NAMES = {
+    "english": "en", "spanish": "es", "español": "es", "espanol": "es",
+    "castellano": "es", "german": "de", "deutsch": "de", "french": "fr",
+    "français": "fr", "francais": "fr", "italian": "it", "italiano": "it",
+    "portuguese": "pt", "português": "pt", "portugues": "pt", "dutch": "nl",
+    "nederlands": "nl", "swedish": "sv", "norwegian": "no", "danish": "da",
+    "finnish": "fi", "polish": "pl", "russian": "ru", "ukrainian": "uk",
+    "turkish": "tr", "greek": "el", "czech": "cs", "hungarian": "hu",
+    "romanian": "ro", "japanese": "ja", "chinese": "zh", "mandarin": "zh",
+    "cantonese": "yue", "korean": "ko", "arabic": "ar", "hebrew": "he",
+    "hindi": "hi", "vietnamese": "vi", "thai": "th", "indonesian": "id",
+    "catalan": "ca", "eng": "en", "spa": "es", "deu": "de", "ger": "de",
+    "fra": "fr", "fre": "fr", "ita": "it", "por": "pt", "iw": "he",
+}
+_LANGUAGE_WARNED: set = set()
+
+
+def _normalize_language(value) -> str:
+    """A language setting as a faster-whisper code, or "auto". Accepts locale
+    forms ("en-US", "en_us", "pt-BR") and common names ("English", "Deutsch");
+    anything unrecognised falls back to "en" with one log line."""
+    raw = str(value or "").strip().lower()
+    if raw in ("", "auto"):
+        return "auto" if raw else "en"
+    for cand in (raw, re.split(r"[-_\s]", raw, maxsplit=1)[0]):
+        code = _LANGUAGE_NAMES.get(cand, cand)
+        if code in _WHISPER_LANGUAGES:
+            return code
+    if raw not in _LANGUAGE_WARNED:
+        _LANGUAGE_WARNED.add(raw)
+        print(f"[flow] language '{raw}' is not a language code früt Flow "
+              "knows — using English ('en').", flush=True)
+    return "en"
+
+
 def _normalize_config(cfg: dict) -> dict:
     """Defensively normalize config values after type coercion.
 
@@ -703,7 +747,7 @@ def _normalize_config(cfg: dict) -> dict:
     ):
         val = _clean_text_value(clean.get(key), max_chars=max_chars)
         clean[key] = val or DEFAULT_CONFIG[key]
-    clean["language"] = clean["language"].lower()
+    clean["language"] = _normalize_language(clean["language"])
     if clean["parakeet_model"] not in _ALLOWED_PARAKEET_MODELS:
         clean["parakeet_model"] = DEFAULT_CONFIG["parakeet_model"]
     if clean["local_repair_model"] not in _ALLOWED_LOCAL_REPAIR_MODELS:
@@ -1331,7 +1375,7 @@ def _resolve_parakeet_model(cfg: dict) -> str:
     English-only, so any non-English (or auto) language needs the multilingual
     v3 checkpoint — silently transcribing Spanish through v2 yields garbage."""
     model = cfg.get("parakeet_model", DEFAULT_CONFIG["parakeet_model"])
-    lang = str(cfg.get("language", "en") or "en").strip().lower()
+    lang = _normalize_language(cfg.get("language", "en"))
     if lang not in ("", "en") and model.endswith("-v2"):
         print(f"[flow] language '{lang}': the English-only Parakeet v2 model "
               "can't transcribe it — using the multilingual v3 model instead.",
@@ -1346,7 +1390,7 @@ def _resolve_whisper_model(cfg: dict) -> str:
     non-English or auto language switches to the multilingual large-v3-turbo
     (same accuracy class and comparable speed, ~1.6 GB one-time download)."""
     model = cfg.get("model", DEFAULT_CONFIG["model"])
-    lang = str(cfg.get("language", "en") or "en").strip().lower()
+    lang = _normalize_language(cfg.get("language", "en"))
     english_only = model.endswith(".en") or "distil" in model
     if lang not in ("", "en") and english_only:
         print(f"[flow] language '{lang}': whisper model '{model}' is "
@@ -1356,7 +1400,14 @@ def _resolve_whisper_model(cfg: dict) -> str:
     return model
 
 
+# The engine build_transcriber actually started ("parakeet" | "local"), or None
+# before one exists. cfg can say "parakeet" while a failed load fell back to
+# whisper, so cleanup asks this rather than the config (strip_asr_hallucinations).
+_ACTIVE_ASR_BACKEND: "str | None" = None
+
+
 def build_transcriber(cfg: dict):
+    global _ACTIVE_ASR_BACKEND
     backend = cfg.get("transcribe_backend", "parakeet")
     # Only on-device engines are supported. Anything else (e.g. a legacy
     # "openai" config from an older version) falls back to the best free default.
@@ -1369,24 +1420,29 @@ def build_transcriber(cfg: dict):
         normalize_rms_dbfs=cfg.get("normalize_rms_dbfs", -20.0),
     )
 
+    lang = _normalize_language(cfg.get("language", "en"))
     if backend == "parakeet":
         try:
-            return ParakeetTranscriber(
+            tr = ParakeetTranscriber(
                 _resolve_parakeet_model(cfg),
-                cfg["language"], warmup=cfg.get("warmup_on_start", True),
+                lang, warmup=cfg.get("warmup_on_start", True),
                 **norm_kwargs)
+            _ACTIVE_ASR_BACKEND = "parakeet"
+            return tr
         except Exception as e:  # noqa: BLE001  never leave the user with no engine
             print(f"[flow] WARNING: could not start Parakeet backend ({e}); "
                   "falling back to faster-whisper ('local').", flush=True)
 
-    return LocalTranscriber(
-        _resolve_whisper_model(cfg), cfg["compute_type"], cfg["language"],
+    tr = LocalTranscriber(
+        _resolve_whisper_model(cfg), cfg["compute_type"], lang,
         vad_filter=cfg.get("vad_filter", False),
         beam_size=cfg.get("beam_size", 5),
         initial_prompt=cfg.get("initial_prompt", ""),
         cpu_threads=cfg.get("cpu_threads", 0),
         **norm_kwargs,
     )
+    _ACTIVE_ASR_BACKEND = "local"
+    return tr
 
 
 # ---------------------------------------------------------------------------
@@ -1429,6 +1485,65 @@ def _read_json(path: Path, default):
         return default
 
 
+class PersonalizationFileError(OSError):
+    """A learning file (vocab / corrections) exists but can't be read or parsed.
+    Saving would replace it — and everything learned in it — with a near-empty
+    file, so the save is refused instead."""
+
+
+_CORRUPT_JSON_NOTED: set = set()
+
+
+def _note_corrupt_json(path: Path) -> None:
+    """Log a damaged learning file once, and keep one copy of it beside it
+    (name.corrupt.bak) so hand-repair or support always has the original."""
+    key = str(path)
+    if key in _CORRUPT_JSON_NOTED:
+        return
+    _CORRUPT_JSON_NOTED.add(key)
+    bak = path.with_name(path.name + ".corrupt.bak")
+    try:
+        if not bak.exists():
+            import shutil
+            shutil.copy2(path, bak)
+            _chmod_private(bak)
+        where = f"; a copy is at {bak}"
+    except OSError:
+        where = ""
+    print(f"[flow] {path.name} is damaged (not valid JSON): leaving it untouched "
+          f"and not saving new learning to it until it is fixed or removed{where}.",
+          flush=True)
+
+
+def _read_json_for_update(path: Path, default):
+    """(data, ok) for a read-modify-write of a learning file.
+
+    ok is False when the file exists but could not be read or parsed (or holds
+    the wrong JSON type) — the caller MUST NOT write, or the next learn/teach
+    would overwrite every saved correction or word with just the new one. An
+    absent or empty file is (default, True): there is nothing to preserve.
+    Same contract as _load_usage_stats_for_update."""
+    try:
+        raw = path.read_text()
+    except FileNotFoundError:
+        return default, True
+    except UnicodeDecodeError:
+        _note_corrupt_json(path)
+        return default, False
+    except OSError:
+        return default, False          # transient — keep the old file
+    if not raw.strip():
+        return default, True
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        data = None
+    if isinstance(data, type(default)):
+        return data, True
+    _note_corrupt_json(path)
+    return default, False
+
+
 def _write_private_text(path: Path, payload: str) -> None:
     """Atomically write owner-only text under ~/.flowdictate."""
     import tempfile
@@ -1459,6 +1574,45 @@ def _write_private_json(path: Path, obj, *, indent: int | None = None) -> None:
     _write_private_text(path, payload)
 
 
+# vocab.json holds at most VOCAB_CAP words. Each entry is {"count", "form"} plus
+# "seen" (epoch seconds of its last use; older files lack it). Ranking by count
+# alone evicted every NEW word (count 1) the moment the map was full, so the
+# vocabulary froze. Eviction now (1) shields the _VOCAB_GRACE_SLOTS most recently
+# used words seen in the last _VOCAB_GRACE_DAYS — a new word survives long enough
+# to be said again — and (2) ranks the rest by count decayed by time since last
+# use, so a word you stopped saying months ago yields to one you use now.
+VOCAB_CAP = 400
+_VOCAB_GRACE_DAYS = 14.0
+_VOCAB_GRACE_SLOTS = 100
+_VOCAB_HALF_LIFE_DAYS = 60.0
+
+
+def _cap_vocab(vocab: dict, now: "float | None" = None,
+               cap: int = VOCAB_CAP) -> dict:
+    """Bound the vocab map to `cap` entries (see VOCAB_CAP for the policy)."""
+    if len(vocab) <= cap:
+        return vocab
+    now = time.time() if now is None else now
+    grace = _VOCAB_GRACE_DAYS * 86400.0
+    # An entry from before "seen" existed counts as last used just outside the
+    # grace window: never shielded, but not treated as ancient either.
+    unseen = now - grace - 1.0
+
+    def seen(e):
+        return float(e.get("seen") or unseen)
+
+    recent = sorted((k for k, e in vocab.items() if now - seen(e) <= grace),
+                    key=lambda k: seen(vocab[k]), reverse=True)
+    shielded = set(recent[:_VOCAB_GRACE_SLOTS])
+
+    def rank(kv):
+        e = kv[1]
+        age_days = max(0.0, now - seen(e)) / 86400.0
+        score = e.get("count", 0) * 0.5 ** (age_days / _VOCAB_HALF_LIFE_DAYS)
+        return (kv[0] in shielded, score, seen(e))
+    return dict(sorted(vocab.items(), key=rank, reverse=True)[:cap])
+
+
 def _sanitize_vocab(data) -> dict:
     if not isinstance(data, dict):
         return {}
@@ -1475,14 +1629,17 @@ def _sanitize_vocab(data) -> dict:
             continue
         if count <= 0:
             continue
-        out[form.lower()] = {"count": min(count, 1_000_000), "form": form}
-    if len(out) > 400:
-        # Cap by keeping the MOST-USED words. Breaking out of the loop at the
-        # 400th file-order entry would permanently evict whatever the user
-        # learned most recently instead of their rarest words.
-        kept = sorted(out.items(), key=lambda kv: kv[1]["count"], reverse=True)
-        out = dict(kept[:400])
-    return out
+        item = {"count": min(count, 1_000_000), "form": form}
+        try:
+            seen = float(entry.get("seen", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            seen = 0.0
+        if np.isfinite(seen) and seen > 0:
+            item["seen"] = int(seen)
+        out[form.lower()] = item
+    # Not a file-order cut at the 400th entry: that would permanently evict
+    # whatever the user learned most recently.
+    return _cap_vocab(out)
 
 
 def _sanitize_corrections(data) -> dict:
@@ -1543,22 +1700,27 @@ def learn_vocab(text: str) -> None:
     # Reconcile timers and the transcription worker can both learn at once.
     # Serialize the read-modify-write so one update cannot erase the other.
     with _PERSONALIZATION_LOCK:
-        vocab = _sanitize_vocab(_read_json(VOCAB_PATH, {}))
+        raw, ok = _read_json_for_update(VOCAB_PATH, {})
+        if not ok:
+            return      # damaged file: never replace it with just this dictation
+        vocab = _sanitize_vocab(raw)
+        now = time.time()
+        # Stamp pre-"seen" entries once, so their age counts from today rather
+        # than from the epoch (see _cap_vocab).
+        for entry in vocab.values():
+            entry.setdefault("seen", int(now - _VOCAB_GRACE_DAYS * 86400.0 - 1))
         for w in _WORD_RE.findall(text):
             lw = w.lower()
             if lw in _COMMON_WORDS:
                 continue
             entry = vocab.get(lw) or {"count": 0, "form": w}
             entry["count"] = int(entry.get("count", 0)) + 1
+            entry["seen"] = int(now)
             # Prefer a capitalized surface form (likely a proper-noun spelling).
             if w[:1].isupper() and not str(entry.get("form", ""))[:1].isupper():
                 entry["form"] = w
             vocab[lw] = entry
-        # Bound the file: keep the 400 most-used entries.
-        if len(vocab) > 400:
-            vocab = dict(sorted(vocab.items(),
-                                key=lambda kv: kv[1].get("count", 0),
-                                reverse=True)[:400])
+        vocab = _cap_vocab(vocab, now)
         try:
             _write_private_json(VOCAB_PATH, vocab)
         except OSError:
@@ -1578,6 +1740,26 @@ def load_correction_examples() -> dict:
             _read_json(CORRECTION_EXAMPLES_PATH, {}))
 
 
+def _load_corrections_for_update() -> dict:
+    """corrections.json for a read-modify-write; raises PersonalizationFileError
+    rather than let a save overwrite a damaged file (and every correction in it)."""
+    raw, ok = _read_json_for_update(CORRECTIONS_PATH, {})
+    if not ok:
+        raise PersonalizationFileError(
+            f"{CORRECTIONS_PATH.name} could not be read, so it was left "
+            f"untouched. Fix or remove {CORRECTIONS_PATH}, then try again.")
+    return _sanitize_corrections(raw)
+
+
+def _reverse_correction_keys(corr: dict, heard: str, correct: str) -> list:
+    """Saved keys that undo heard → correct (correct → heard, any case). Kept
+    beside the new rule they would fight it: "Versal and Vercel" must not come
+    out as "Versal and Versal"."""
+    h, c = heard.casefold(), correct.casefold()
+    return [k for k, v in corr.items()
+            if k.casefold() == c and str(v).casefold() == h]
+
+
 def add_correction(heard: str, correct: str, *, context: str = "",
                    app: str = "", silent: bool = False) -> None:
     if not heard or not correct or heard == correct:
@@ -1589,10 +1771,18 @@ def add_correction(heard: str, correct: str, *, context: str = "",
     if not heard or not correct or heard == correct:
         return
     with _PERSONALIZATION_LOCK:
-        corr = load_corrections()
+        corr = _load_corrections_for_update()
+        reverse = _reverse_correction_keys(corr, heard, correct)
+        for k in reverse:
+            corr.pop(k, None)
         corr[heard] = correct
         _write_private_json(CORRECTIONS_PATH, corr, indent=2)
-        examples = load_correction_examples()
+        raw_ex, ok = _read_json_for_update(CORRECTION_EXAMPLES_PATH, {})
+        if not ok:
+            return      # optional metadata; the damaged file is left as it is
+        examples = _sanitize_correction_examples(raw_ex)
+        for k in reverse:
+            examples.pop(k, None)
         prev = examples.get(heard, {})
         if prev.get("correct") != correct:
             prev = {}
@@ -1609,9 +1799,26 @@ def add_correction(heard: str, correct: str, *, context: str = "",
         print("[flow] (takes effect on your next dictation — no restart needed)")
 
 
+class CorrectionConflictError(ValueError):
+    """update_correction would give a row the "heard" text another saved row
+    already uses — saving would silently delete that other row."""
+
+    def __init__(self, heard: str, other_heard: str, other_correct: str):
+        super().__init__(f"'{other_heard}' already has a correction "
+                         f"('{other_correct}')")
+        self.heard = heard
+        self.other_heard = other_heard
+        self.other_correct = other_correct
+
+
 def update_correction(old_heard: str, heard: str, correct: str, *,
-                      context: str = "", app: str = "") -> bool:
-    """Edit one saved correction and its optional local-repair metadata."""
+                      context: str = "", app: str = "",
+                      replace: bool = False) -> bool:
+    """Edit one saved correction and its optional local-repair metadata.
+
+    Changing a row's heard text to one another row already uses (any case)
+    raises CorrectionConflictError unless replace=True, which then removes
+    that other row — the caller asks the user first."""
     old_heard = _clean_text_value(old_heard, max_chars=160)
     heard = _clean_text_value(heard, max_chars=160)
     correct = _clean_text_value(correct, max_chars=160)
@@ -1621,13 +1828,27 @@ def update_correction(old_heard: str, heard: str, correct: str, *,
         return False
 
     with _PERSONALIZATION_LOCK:
-        corr = load_corrections()
+        corr = _load_corrections_for_update()
+        clashes = ([k for k in corr
+                    if k != old_heard and k.casefold() == heard.casefold()]
+                   if heard != old_heard else [])
+        if clashes and not replace:
+            raise CorrectionConflictError(heard, clashes[0], corr[clashes[0]])
+        gone = clashes + _reverse_correction_keys(corr, heard, correct)
+        for k in gone:
+            corr.pop(k, None)
         if old_heard in corr and old_heard != heard:
             corr.pop(old_heard, None)
         corr[heard] = correct
         _write_private_json(CORRECTIONS_PATH, corr, indent=2)
 
-        examples = load_correction_examples()
+        raw_ex, ok = _read_json_for_update(CORRECTION_EXAMPLES_PATH, {})
+        if not ok:
+            return True     # the correction itself is saved
+        examples = _sanitize_correction_examples(raw_ex)
+        for k in gone:
+            if k != old_heard:
+                examples.pop(k, None)
         prev = (examples.pop(old_heard, {}) if old_heard != heard
                 else examples.get(heard, {}))
         try:
@@ -1645,20 +1866,94 @@ def update_correction(old_heard: str, heard: str, correct: str, *,
     return True
 
 
+# --- technical literals ------------------------------------------------------
+# URLs, e-mail addresses, paths, identifiers and `code` are copied, not spoken
+# prose: rewriting part of "https://vercel.com/versal" or "user_versal" changes
+# what it points at. Taught corrections and fuzzy name repair skip them.
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_LITERAL_LEAD = "\"'([{<«“‘¿¡"
+_LITERAL_TRAIL = "\"'.,;:!?)]}>»”’…"
+
+
+def _is_literal_token(tok: str) -> bool:
+    if "://" in tok or tok.lower().startswith("www."):
+        return True
+    if any(c in tok for c in "/\\@_`"):
+        return True
+    if re.search(r"\w\.\w{2,}", tok):                  # vercel.com, node.js
+        return True
+    if re.search(r"[a-z][A-Z]", tok):                  # camelCase identifiers
+        return True
+    return bool(re.search(r"\d", tok) and re.search(r"[^\W\d_]", tok))  # v2, S3
+
+
+def _protected_spans(text: str) -> list:
+    """(start, end) spans of `text` that are technical literals."""
+    spans = [m.span() for m in _INLINE_CODE_RE.finditer(text)]
+    for m in re.finditer(r"\S+", text):
+        tok = m.group()
+        core = tok.lstrip(_LITERAL_LEAD)
+        a = m.start() + (len(tok) - len(core))
+        core = core.rstrip(_LITERAL_TRAIL)
+        if core and _is_literal_token(core):
+            spans.append((a, a + len(core)))
+    return spans
+
+
+def _overlaps(start: int, end: int, spans) -> bool:
+    return any(start < b and end > a for a, b in spans)
+
+
+_CORRECTION_RX_CACHE: dict = {}
+
+
+def _correction_pattern(corrections: dict):
+    """(compiled regex, {group name: replacement}) covering every saved rule.
+
+    One alternation, longest heard text first, applied in ONE pass: an inserted
+    replacement is never fed to another rule (A→B plus B→C must not turn A into
+    C; A→B plus B→A must not flip both ways), and "new york city" wins over
+    "new york". Case variants of one key collapse to the newest saved rule."""
+    canonical: dict = {}
+    for h, c in corrections.items():
+        if h:
+            canonical.pop(h.casefold(), None)
+            canonical[h.casefold()] = (h, c)
+    ordered = sorted(canonical.values(), key=lambda hc: -len(hc[0]))
+    key = tuple(ordered)
+    hit = _CORRECTION_RX_CACHE.get("last")
+    if hit and hit[0] == key:
+        return hit[1], hit[2]
+    # Explicit not-a-word-character lookarounds instead of \b: a taught phrase
+    # that starts or ends with punctuation ("C++", "früt.") has no \b there, so
+    # it could never match as a whole word.
+    rx = re.compile(r"(?<!\w)(?:" + "|".join(
+        f"(?P<c{i}>{re.escape(h)})" for i, (h, _c) in enumerate(ordered))
+        + r")(?!\w)", re.IGNORECASE) if ordered else None
+    rules = {f"c{i}": c for i, (_h, c) in enumerate(ordered)}
+    _CORRECTION_RX_CACHE["last"] = (key, rx, rules)
+    return rx, rules
+
+
 def apply_corrections(text: str) -> str:
     if not text:
         return text
-    for heard, correct in load_corrections().items():
-        if heard:
-            # The replacement goes through a lambda so backslashes in a taught
-            # correction (paths, LaTeX) are inserted literally — as a template
-            # string, re.sub would reject "\U" or corrupt "\n" into a newline.
-            # Explicit not-a-word-character lookarounds instead of \b: a taught
-            # phrase that starts or ends with punctuation ("C++", "früt.") has
-            # no \b there, so it could never match as a whole word.
-            text = re.sub(rf"(?<!\w){re.escape(heard)}(?!\w)",
-                          lambda _m, c=correct: c, text, flags=re.IGNORECASE)
-    return text
+    rx, rules = _correction_pattern(load_corrections())
+    if rx is None:
+        return text
+    protected = _protected_spans(text)
+
+    def swap(m):
+        a, b = m.span()
+        # Part of a URL / address / identifier: leave it. A rule that covers a
+        # whole literal ("node.js" → "Node.js") was taught for it and applies.
+        if any(a < pb and b > pa and not (a <= pa and b >= pb)
+               for pa, pb in protected):
+            return m.group(0)
+        # Returned, not used as a template: backslashes in a taught correction
+        # (paths, LaTeX) are inserted literally.
+        return rules[m.lastgroup]
+    return rx.sub(swap, text)
 
 
 # ---------------------------------------------------------------------------
@@ -2208,11 +2503,16 @@ def fuzzy_correct_text(text: str, terms: list[str], threshold: float = 0.74, *,
     proven = known | {t.lower() for t in ctx_terms}
     english = str(lang or "en").lower().startswith("en")
     dictionary = _english_words()
+    protected = _protected_spans(text)  # URLs, addresses, identifiers, `code`
     parts = re.split(r"(\W+)", text)   # keeps the delimiters in place
+    pos = 0
     for i, tok in enumerate(parts):
+        start, pos = pos, pos + len(tok)
         # Three-letter tokens are too collision-prone for fuzzy repair: API/App,
         # EIN/Ian, LLC/lil, etc. Exact taught corrections still handle them.
         if len(tok) < 4 or not tok.isalpha():
+            continue
+        if _overlaps(start, pos, protected):
             continue
         low = tok.lower()
         if low in proven:
@@ -2591,15 +2891,19 @@ def context_terms(field: str = "", title: str = "",
 # language's words ("um" is a top-frequency German preposition, "er" the German
 # pronoun "he"). Deliberately absent from the English set: bare "er"/"err" —
 # "To err is human" is real English.
+# Neither side may touch a hyphen joining another word: "uh" alone must not be
+# cut out of "Uh-huh" (leaving "-huh"), and "uh-uh" ("no") keeps its meaning.
 _FILLER_RE_EN = re.compile(
-    r"\b(?:u+h+|u+m+|a+h+|e+h+|e+rm+|hm+|mm+-?hmm+|uh-huh)\b[,.]?",
+    r"(?<!\w)(?<!\w-)(?:uh-huh|mm+-?hmm+|u+h+|u+m+|a+h+|e+h+|e+rm+|hm+)"
+    r"(?!\w|-\w)[,.]?",
     re.IGNORECASE,
 )
 # Spanish keeps only never-a-word hesitation noises (same fail-closed stance as
 # Handy's language-gated filler tiers). "este"/"pues"/"o sea" are real words,
 # and "eh"/"ah" are deliberate interjections ("¡eh, tú!"), so they all stay.
 _FILLER_RE_ES = re.compile(
-    r"\b(?:u+h+m*|u+m{2,}|e+h{2,}m*|e+h+m+|a+h+m+|hm+|m{3,})\b[,.]?",
+    r"(?<!\w)(?<!\w-)(?:u+h+m*|u+m{2,}|e+h{2,}m*|e+h+m+|a+h+m+|hm+|m{3,})"
+    r"(?!\w|-\w)[,.]?",
     re.IGNORECASE)
 
 _FILLER_RES = {"en": _FILLER_RE_EN, "es": _FILLER_RE_ES}
@@ -2732,15 +3036,19 @@ _STUTTER_RE = re.compile(
     r"\b([^\W\d_][\w'’\-]*)(?:[ \t]+\1\b){3,}", re.IGNORECASE)
 
 
-def strip_asr_hallucinations(text: str) -> str:
+def strip_asr_hallucinations(text: str, backend: "str | None" = None) -> str:
     """Drop non-speech tags anywhere, and the whole utterance when it is nothing
     but a known silence-hallucination phrase. Also collapses the classic Whisper
     repetition loop (the same bare word 4+ times in a row → once; a deliberate
-    "no, no, no" keeps its commas and is untouched)."""
+    "no, no, no" keeps its commas and is untouched) — on Whisper output only:
+    Parakeet doesn't loop, so its "very very very very" is what was said.
+    `backend` defaults to the engine build_transcriber started; unknown (no
+    engine yet) keeps the collapse."""
     if not text:
         return text
     out = _ASR_TAG_RE.sub(" ", text)
-    out = _STUTTER_RE.sub(r"\1", out)
+    if (backend or _ACTIVE_ASR_BACKEND) != "parakeet":
+        out = _STUTTER_RE.sub(r"\1", out)
     key = _match_key(out)
     if not key or key in _ASR_HALLUCINATIONS:
         return ""
@@ -3102,8 +3410,13 @@ def _convert_spoken_punctuation(text: str, lang: str) -> str:
 def _tidy_text(text: str, lang: str = "en") -> str:
     """Spacing/capitalization pass shared by every cleanup path. Preserves the
     newlines that spoken commands insert (the engines never emit any)."""
-    text = re.sub(r"[ \t]+([,.;:!?…%)])", r"\1", text)   # no space before closers
-    text = re.sub(r"([¿¡($#])[ \t]+", r"\1", text)       # no space after openers
+    # No space before closers — but a "." that starts a word is a name (".NET",
+    # ".env"), not a closer: "Version .NET" must not become "Version.NET".
+    text = re.sub(r"[ \t]+([,;:!?…%)]|\.(?!\w))", r"\1", text)
+    text = re.sub(r"([¿¡(])[ \t]+", r"\1", text)         # no space after openers
+    # "$ 5" → "$5", "# 1" → "#1"; never "C# code" → "C#code" or "# of items" →
+    # "#of items". Spoken "dollar sign"/"hashtag" are already glued on insertion.
+    text = re.sub(r"(?<!\w)([$#])[ \t]+(?=\d)", r"\1", text)
     text = re.sub(r",+([.!?;:])", r"\1", text)           # comma yields to a stronger mark
     text = re.sub(r"([.!?;:]),+", r"\1", text)
     text = re.sub(r"([?!])\.(?!\.)", r"\1", text)        # RAE: no period after ? or !
@@ -3118,15 +3431,27 @@ def _tidy_text(text: str, lang: str = "en") -> str:
     text = re.sub(r"[ \t]{2,}", " ", text)
     # Capitalize after inserted sentence enders, then drop the markers.
     text = re.sub(_CAP_MARK + r"+(\s*)(.)",
-                  lambda m: m.group(1) + m.group(2).upper(), text, flags=re.S)
+                  lambda m: m.group(1) + (m.group(2).upper() if _may_capitalize(
+                      m.string, m.start(2)) else m.group(2)),
+                  text, flags=re.S)
     text = text.replace(_CAP_MARK, "")
     text = text.strip()
     # Capitalize the first LETTER, skipping openers ("¿hola?" → "¿Hola?",
     # '"great' → '"Great') — never a digit ("20 people" stays).
     m = re.match(r'^([\s"\'«»„“”‘’¿¡(\[\-–—…#$@]*)([^\W\d_])(.*)$', text, re.S)
-    if m:
+    if m and _may_capitalize(text, m.start(2)):
         text = m.group(1) + m.group(2).upper() + m.group(3)
     return text
+
+
+def _may_capitalize(text: str, i: int) -> bool:
+    """May the sentence-opening word starting at text[i] get a capital? Not when
+    its casing is deliberate — an inner capital ("iPhone", "macOS", "eBay") —
+    or it is an address or path ("github.com", "user@host", "src/main")."""
+    word = re.match(r"\S*", text[i:]).group().rstrip(_LITERAL_TRAIL)
+    if any(c.isupper() for c in word[1:]):
+        return False
+    return not re.search(r"[/@]|\w\.\w{2,}", word)
 
 
 def basic_cleanup(text: str, language: str = "en") -> str:
@@ -3156,6 +3481,7 @@ def _relevant_correction_examples(context: dict | None, max_examples: int = 8) -
     if not examples:
         return []
     app = str((context or {}).get("app") or "").lower()
+    now = time.time()
     scored = []
     for heard, entry in examples.items():
         score = float(entry.get("count", 1))
@@ -3164,7 +3490,12 @@ def _relevant_correction_examples(context: dict | None, max_examples: int = 8) -
             score += 25.0
         if entry.get("context"):
             score += 5.0
-        score += min(float(entry.get("updated", 0.0)) / 1_000_000_000.0, 3.0)
+        # Recency: up to +3 for a fix taught just now, halving every 30 days.
+        # (updated/1e9 was ~1.76 for every timestamp this decade — no signal.)
+        updated = float(entry.get("updated", 0.0) or 0.0)
+        if updated > 0:
+            age_days = max(0.0, now - updated) / 86400.0
+            score += 3.0 * 0.5 ** (age_days / 30.0)
         scored.append((score, heard, entry))
     scored.sort(reverse=True, key=lambda x: x[0])
     out = []
@@ -9528,8 +9859,25 @@ def _settings_controller_class():
             if app is None:
                 return
             try:
-                ok = update_correction(row.get("heard", ""), heard, correct,
-                                       context=context, app=app)
+                try:
+                    ok = update_correction(row.get("heard", ""), heard, correct,
+                                           context=context, app=app)
+                except CorrectionConflictError as clash:
+                    # Saving would silently delete the row that already owns
+                    # this heard text — ask before overwriting it.
+                    alert = NSAlert.alloc().init()
+                    alert.setMessageText_("Replace the other correction?")
+                    alert.setInformativeText_(
+                        f"“{clash.other_heard}” already has a correction "
+                        f"(→ “{clash.other_correct}”). Saving this one "
+                        "removes it.")
+                    alert.addButtonWithTitle_("Cancel")
+                    alert.addButtonWithTitle_("Replace")
+                    if alert.runModal() != 1001:
+                        return
+                    ok = update_correction(row.get("heard", ""), heard, correct,
+                                           context=context, app=app,
+                                           replace=True)
             except Exception as e:  # noqa: BLE001  disk full / unwritable dir
                 self._correction_edit_error(f"Couldn't save the correction: {e}")
                 return
