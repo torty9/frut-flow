@@ -43,7 +43,7 @@ SUGGESTED_APP_STYLES = {
 # Names install() replaces; the guard test checks reused code against it.
 REBOUND = (
     "_focused_app_name", "_focused_app_info", "capture_dictation_context",
-    "_ax_focused_element", "_ax_read_value", "_ax_trusted", "_secure_input_active",
+    "_ax_focused_element", "_ax_read_value", "_ax_read_selected_range", "_ax_trusted", "_secure_input_active",
     "_trust_probe", "_pbcopy", "_pbpaste", "_clip_set", "_clip_snapshot",
     "_clip_restore", "_clip_change_count", "_send_paste", "_send_backspaces",
     "_composed_len", "insert_text", "play", "_get_local_repairer",
@@ -247,6 +247,7 @@ def install() -> None:
     f.capture_dictation_context = capture_dictation_context
     f._ax_focused_element = uia.focused_element
     f._ax_read_value = uia.read_value
+    f._ax_read_selected_range = lambda el: None   # unknown: undo keeps its tail check
     # Windows needs no permission to send keys or read UI Automation. The one
     # thing it refuses is typing into an app running as administrator, and it
     # refuses silently — so "may we send keys here?" (what _ax_trusted answers

@@ -3433,12 +3433,15 @@ def _get_local_repairer(repo_id: str) -> "_LocalRepairer":
         return _LOCAL_REPAIRER
 
 
-def _repair_output_ok(src: str, out: str) -> bool:
+def _repair_output_ok(src: str, out: str, known_terms=()) -> bool:
     """Reject model output that looks like a paraphrase, an answer, or a refusal rather
     than a light in-place repair (a bad repair is worse than none — we keep the input
-    on reject). Biased toward rejecting divergent output."""
+    on reject). Biased toward rejecting divergent output. `known_terms` are the
+    spellings the prompt offered, the only names a misheard name may become."""
     if not out:
         return False
+    if not _facts_ok(src, out, known_terms)[0]:
+        return False             # a number, a negation or a name changed
     li, lo = len(src), len(out)
     if lo < 0.6 * li or lo > 1.5 * li + 40:
         return False
@@ -3467,6 +3470,16 @@ def _repair_output_ok(src: str, out: str) -> bool:
         if changed > max(3, int(len(src_tokens) * 0.35)):
             return False
         if matcher.ratio() < 0.58:
+            return False
+    elif src_tokens:
+        # Too short for a ratio to mean anything ("yes" -> "no" is one word):
+        # every word must stay, or change only as Light would let it.
+        sw = [c for c in (_light_core(t) for t in src_tokens) if c]
+        ow = [c for c in (_light_core(t) for t in out_tokens) if c]
+        known = {_fold(w) for t in known_terms or () for w in _LETTERS_RE.findall(str(t))}
+        if len(sw) != len(ow) or not all(
+                _light_word_ok(a, b) or (b in known and _lev_sim(a, b) >= 0.5)
+                for a, b in zip(sw, ow)):
             return False
     return True
 
@@ -3509,7 +3522,7 @@ def _preserve_source_terminal_punctuation(src: str, out: str) -> str:
 _LIGHT_SWAP_GROUPS = (
     # sound-alikes: what was said, spelled the way the sentence needs
     "there their theyre", "your youre yore", "to too two", "then than",
-    "were where wear", "whose whos", "hear here", "know no", "knew new",
+    "were where wear", "whose whos", "hear here", "knew new",
     "right write rite", "affect effect", "accept except", "lose loose",
     "weather whether", "piece peace", "break brake", "buy by bye", "for four",
     "one won", "passed past", "principal principle", "through threw",
@@ -3525,19 +3538,19 @@ _LIGHT_SWAP_GROUPS = (
     "pray prey", "real reel", "read red", "road rode", "sea see", "seam seem",
     "some sum", "stationary stationery", "suite sweet", "tide tied", "vain vein",
     "war wore", "way weigh", "whine wine", "wrap rap",
-    # grammar: agreement / number / tense among small closed sets
-    "is are was were am be been", "isnt arent wasnt werent", "has have had",
-    "hasnt havent hadnt", "do does did done", "dont doesnt didnt", "a an",
-    "this these", "that those", "who whom", "go goes went gone",
-    "buy bought buyed", "bring brought bringed", "catch caught catched",
-    "teach taught teached", "think thought thinked", "run ran runned",
-    "see saw seen", "come came", "give gave given gived", "take took taken",
-    "get got gotten", "say said sayed", "tell told telled", "write wrote written",
-    "eat ate eaten", "drive drove driven", "speak spoke spoken", "begin began begun",
-    "drink drank drunk", "know knew known knowed", "feel felt", "keep kept",
-    "leave left", "mean meant", "meet met", "pay paid", "send sent", "spend spent",
-    "find found", "hold held", "stand stood", "understand understood",
-    "fall fell fallen", "forget forgot forgotten", "choose chose chosen",
+    # grammar: agreement / number among small closed sets, and a past tense
+    # with its participle or its regularized slip ("buyed", "I seen"). Never a
+    # present <-> past pair: "is" -> "was" or "see" -> "saw" changes WHEN.
+    "is are am be", "was were", "isnt arent", "wasnt werent", "has have",
+    "hasnt havent", "do does", "dont doesnt", "a an",
+    "this these", "that those", "who whom", "go goes", "went gone",
+    "bought buyed", "brought bringed", "caught catched",
+    "taught teached", "thought thinked", "ran runned",
+    "saw seen", "gave given gived", "took taken",
+    "got gotten", "said sayed", "told telled", "wrote written",
+    "ate eaten", "drove driven", "spoke spoken", "began begun",
+    "drank drunk", "knew known knowed",
+    "fell fallen", "forgot forgotten", "chose chosen",
 )
 _LIGHT_SWAPS: "dict[str, frozenset[int]]" = {}
 for _gi, _group in enumerate(_LIGHT_SWAP_GROUPS):
@@ -3555,8 +3568,16 @@ def _light_core(tok: str) -> str:
     and 'dont,' are the same word and only real word changes show in the diff."""
     if tok == "\n":
         return tok
+    if _LIGHT_EXACT_RE.search(tok):
+        # A number, an address or a path: its punctuation IS what it says
+        # ("3.5" is not "35", "10:30" not "1030", "$20" not "20").
+        core = _fold(tok.strip("\"'“”‘’()[]{}<>,;!?").rstrip("."))
+        return core or tok
     core = re.sub(r"[\W_]+", "", _fold(tok))
     return core or tok          # a bare dash or ellipsis aligns only with itself
+
+
+_LIGHT_EXACT_RE = re.compile(r"[\d@/]")
 
 
 def _light_parts(tok: str) -> "tuple[str, str, str]":
@@ -3564,43 +3585,89 @@ def _light_parts(tok: str) -> "tuple[str, str, str]":
     return (m.group(1), m.group(2), m.group(3)) if m else ("", tok, "")
 
 
-def _light_roots(w: str) -> set:
-    roots = {w}
-    for suf in ("ing", "ies", "ied", "es", "ed", "ly", "s", "d"):
-        if not w.endswith(suf):
-            continue
-        r = w[: -len(suf)]
-        if suf in ("ies", "ied") and len(r) >= 2:
-            roots.add(r + "y")                           # tries -> try
-        if len(r) >= 3:
-            roots.add(r)
-            if suf in ("ing", "ed"):
-                roots.add(r + "e")                       # making -> make
-                if len(r) >= 4 and r[-1] == r[-2]:
-                    roots.add(r[:-1])                    # stopped -> stop
-    return roots
+# "+s" forms that are words of their own, not the plural of the base.
+_LIGHT_NOT_PLURALS = frozenset(
+    "news goods means odds thanks customs arms glasses manners savings earnings "
+    "belongings surroundings remains grounds quarters premises".split())
 
 
-def _light_word_ok(a: str, b: str) -> bool:
-    """May the said word `a` be written as `b` without changing what was said?"""
+def _light_inflections(w: str) -> set:
+    """The regular inflections of base `w`, built FORWARD from it (-s/-es, -ed,
+    -d after a final e, -ing, a doubled final consonant, y -> ies/ied). Working
+    backward from any 3-letter prefix made car/card, ten/tend and not/noted
+    "the same word". Comparatives (-er/-est) are left out on purpose: they
+    change what is said (fast/faster) and collide with unrelated words
+    (corn/corner, numb/number)."""
+    if len(w) < 3 or not w.isalpha() or w in _STYLE_STOPWORDS:
+        return set()             # closed-class words never inflect: not -> noted
+    forms = {w + "s", w + "es", w + "ed", w + "ing"}
+    if w.endswith("e"):
+        forms |= {w[:-1] + "ing"}                         # make -> making
+        if not w.endswith("ee"):
+            forms.add(w + "d")                            # use -> used, not fee -> feed
+    if w.endswith("y") and w[-2] not in "aeiou":
+        forms |= {w[:-1] + "ies", w[:-1] + "ied"}         # try -> tries, tried
+    if (w[-1] not in "aeiouwxy" and w[-2] in "aeiou" and w[-3] not in "aeiou"):
+        forms |= {w + w[-1] + "ed", w + w[-1] + "ing"}    # stop -> stopped
+    return forms - _LIGHT_NOT_PLURALS
+
+
+def _light_word_ok(a: str, b: str, a_tok: str = "", b_tok: str = "") -> bool:
+    """May the said word `a` be written as `b` without changing what was said?
+    `a_tok`/`b_tok` are the tokens as written, when the caller has them."""
     if a == b:
         return True
+    if _light_meaning_word(a) != _light_meaning_word(b):
+        return False             # to -> two, for -> four, a negation gained or lost
     if _LIGHT_SWAPS.get(a, frozenset()) & _LIGHT_SWAPS.get(b, frozenset()):
         return True
-    if len(a) >= 3 and len(b) >= 3 and _light_roots(a) & _light_roots(b):
+    if any(("'" in t or "’" in t) for t in (a_tok, b_tok)) and not all(
+            ("'" in t or "’" in t) for t in (a_tok, b_tok)):
+        return False             # they -> they'd is a word added, not an inflection
+    if b in _light_inflections(a) or a in _light_inflections(b):
         return True              # same word, other inflection: want -> wants
     return False
 
 
-def _light_is_repeat(cores: list, i1: int, i2: int) -> bool:
-    """Is cores[i1:i2] a stutter: a filler, or a repeat of the words beside it?"""
+def _light_meaning_word(w: str):
+    """The number or negation a single word carries (None for neither)."""
+    if w in _NUM_UNITS or w in _NUM_TENS or w in _NUM_SCALES:
+        return ("num", w)
+    if w in _NEGATIONS:
+        return ("neg", True)
+    return None
+
+
+def _light_name_like(toks: list, k: int) -> bool:
+    """Is toks[k] a capitalized word that is not opening a sentence — a name,
+    where "Bora Bora" or "Henrik Henrik" is said on purpose?"""
+    body = _light_parts(toks[k])[1]
+    if not body[:1].isupper() or body.lower() == "i":
+        return False
+    prev = toks[k - 1] if k > 0 else "\n"
+    return not (prev == "\n" or prev.rstrip().endswith((".", "?", "!")))
+
+
+def _light_is_repeat(cores: list, i1: int, i2: int, toks: "list | None" = None) -> bool:
+    """Is cores[i1:i2] a stutter: a filler, or a repeat of the words beside it?
+    Never a number ("4 4 7 1") or a name ("Bora Bora") when `toks` says so."""
     run = cores[i1:i2]
     if not run or "\n" in run:
         return False             # a line break you dictated is never a stutter
     if all(c in _LIGHT_FILLERS for c in run):
         return True
     n = len(run)
-    return cores[max(0, i1 - n):i1] == run or cores[i2:i2 + n] == run
+    if cores[max(0, i1 - n):i1] == run:
+        twin = range(max(0, i1 - n), i1)
+    elif cores[i2:i2 + n] == run:
+        twin = range(i2, i2 + n)
+    else:
+        return False
+    if toks is not None:
+        for k in list(range(i1, i2)) + list(twin):
+            if any(c.isdigit() for c in toks[k]) or _light_name_like(toks, k):
+                return False
+    return True
 
 
 def _light_keep_marks(s_tok: str, o_tok: str) -> str:
@@ -3613,6 +3680,26 @@ def _light_keep_marks(s_tok: str, o_tok: str) -> str:
     if "?" in s_trail and "?" not in o_trail:
         o_trail = s_trail
     return o_lead + o_body + o_trail
+
+
+def _light_respaced_ok(s_toks: list, s_core: list, o_toks: list, o_core: list) -> bool:
+    """Is o_toks the same words as s_toks, only spaced, hyphenated or
+    apostrophized differently? "alot" -> "a lot" and "follow up" -> "follow-up"
+    are; "a part" -> "apart", "may be" -> "maybe" and "1 2" -> "12" are not."""
+    if "".join(s_core) != "".join(o_core) or "\n" in s_core or "\n" in o_core:
+        return False
+    if any(_LIGHT_EXACT_RE.search(t) for t in list(s_toks) + list(o_toks)):
+        return False             # never re-space a number, an address or a path
+
+    def _words(toks):
+        return [w for t in toks for w in re.split(r"[-'’]", _fold(_light_parts(t)[1])) if w]
+
+    if _words(s_toks) == _words(o_toks):
+        return True              # follow up -> follow-up: every word still there
+    # A split is safe only where what you said was no word at all ("alot");
+    # a join or a split of real words changes them ("apart", "maybe").
+    return len(o_toks) > len(s_toks) and not any(
+        _is_ordinary_english(c) for c in s_core)
 
 
 def _light_join(tokens: list) -> str:
@@ -3653,17 +3740,25 @@ def _light_merge(src: str, out: str) -> str:
         if tag == "replace" and i2 - i1 == j2 - j1:
             for k in range(i2 - i1):
                 s_tok, o_tok = s_toks[i1 + k], o_toks[j1 + k]
-                if _light_word_ok(s_core[i1 + k], o_core[j1 + k]):
+                if _light_word_ok(s_core[i1 + k], o_core[j1 + k], s_tok, o_tok):
                     res.append([_light_keep_marks(s_tok, o_tok), True, s_tok])
                 else:
                     edges.append(len(res))
                     res.append([s_tok, False, s_tok])
                     edges.append(len(res))
             continue
-        if tag == "replace" and "".join(s_core[i1:i2]) == "".join(o_core[j1:j2]):
-            res.extend([t, True, None] for t in o_toks[j1:j2])   # alot -> a lot
+        if tag == "replace" and _light_respaced_ok(s_toks[i1:i2], s_core[i1:i2],
+                                                   o_toks[j1:j2], o_core[j1:j2]):
+            joined = [[t, True, None] for t in o_toks[j1:j2]]    # alot -> a lot
+            s_trail = _light_parts(s_toks[i2 - 1])[2]
+            lead, body, trail = _light_parts(joined[-1][0])
+            for mark in "?!":
+                if mark in s_trail and mark not in trail:
+                    joined[-1][0] = lead + body + s_trail      # keep your "?"
+                    break
+            res.extend(joined)
             continue
-        if tag == "delete" and _light_is_repeat(s_core, i1, i2):
+        if tag == "delete" and _light_is_repeat(s_core, i1, i2, s_toks):
             continue
         # Refused: an added word (insert), a dropped one (delete), or a reworded
         # stretch (replace). What you said goes back in, as you said it — minus
@@ -3671,7 +3766,8 @@ def _light_merge(src: str, out: str) -> str:
         edges.append(len(res))
         for k in range(i1, i2):
             c = s_core[k]
-            stutter = c != "\n" and (c in _LIGHT_FILLERS or s_core[k + 1:k + 2] == [c])
+            stutter = c != "\n" and (c in _LIGHT_FILLERS or (
+                s_core[k + 1:k + 2] == [c] and _light_is_repeat(s_core, k, k + 1, s_toks)))
             if not (tag == "delete" and stutter):
                 res.append([s_toks[k], False, s_toks[k]])
         edges.append(len(res))
@@ -3696,7 +3792,9 @@ def _light_merge(src: str, out: str) -> str:
                         and not prev.rstrip().endswith((".", "?", "!"))):
                     right[0] = lead + s_body[0] + body[1:] + trail
     merged = _light_join([t for t, _m, _s in res])
-    return _preserve_source_terminal_punctuation(src, merged)
+    merged = _preserve_source_terminal_punctuation(src, merged)
+    # The word rules above already refuse these; this is the backstop.
+    return merged if _facts_ok(src, merged)[0] else src
 
 
 def local_repair(text: str, cfg: dict, context: dict | None = None,
@@ -3737,7 +3835,10 @@ def local_repair(text: str, cfg: dict, context: dict | None = None,
     out = _preserve_source_terminal_punctuation(text, out)
     if cfg.get("local_repair_strength", "full") == "light":
         return _light_merge(text, out)
-    return out if _repair_output_ok(text, out) else text
+    # The spellings the prompt offered: the only names a misheard one may become.
+    known = list(distinctive_terms(max_terms=60)) + list((context or {}).get("terms") or ())
+    known += [ex.get("correct", "") for ex in _relevant_correction_examples(context)]
+    return out if _repair_output_ok(text, out, known) else text
 
 
 # ---------------------------------------------------------------------------
@@ -3958,6 +4059,142 @@ def _digit_runs(s: str) -> set[str]:
     return set(re.findall(r"\d+", s))
 
 
+# ---------------------------------------------------------------------------
+# The fact guard: shared by Full repair, Light correction and writing styles.
+# ---------------------------------------------------------------------------
+# A word budget lets small meaning flips through: "yes" -> "no", "send it" ->
+# "don't send it", "at 5" -> "at 6", "Call Tom" -> "Call Mom" each cost one word.
+# These are the details a dictation exists to carry, so the model may not touch
+# them at all: every number (digits with their inner punctuation, or spelled
+# out), the count of negations, and every name you said.
+
+_NUM_UNITS = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen "
+    "fourteen fifteen sixteen seventeen eighteen nineteen".split())}
+_NUM_UNITS.update({"cero": 0, "uno": 1, "dos": 2, "tres": 3, "cuatro": 4,
+                   "cinco": 5, "seis": 6, "siete": 7, "ocho": 8, "nueve": 9,
+                   "diez": 10, "once": 11, "doce": 12})
+_NUM_TENS = {w: 10 * (i + 2) for i, w in enumerate(
+    "twenty thirty forty fifty sixty seventy eighty ninety".split())}
+_NUM_SCALES = {"hundred": 100, "thousand": 1_000, "million": 1_000_000,
+               "billion": 1_000_000_000}
+_NUM_WORD_RE = re.compile(r"\d+(?:[.,:/\-]\d+)*|[^\W\d_]+")
+
+_NEGATIONS = frozenset(
+    "not no never nobody nothing none cannot nowhere neither nor noone dont doesnt "
+    "didnt cant wont isnt arent wasnt werent havent hasnt hadnt couldnt shouldnt "
+    "wouldnt mustnt neednt aint nunca nadie nada ninguno ninguna".split())
+
+
+def _number_values(s: str) -> "list[str]":
+    """Every number in `s`, digits or words, as a sorted list of digit runs (as
+    _digit_runs splits them, but counted): '5' and 'five' are both '5', 'twenty
+    five' is '25'; '3.5' and '10:30' are two runs each, so they never equal '35'
+    or '1030', while '6 45' -> '6:45' is the same time written down."""
+    s = re.sub(r"(?<=\d)[,.](?=\d{3}(?!\d))", "", s or "")
+    out: list[str] = []
+    cur: "list[int] | None" = None         # [total, current, last kind]
+
+    def _flush():
+        nonlocal cur
+        if cur is not None:
+            out.append(str(cur[0] + cur[1]))
+            cur = None
+
+    toks = _NUM_WORD_RE.findall(s)
+    for k, tok in enumerate(toks):
+        if tok[0].isdigit():
+            _flush()
+            out.extend(re.findall(r"\d+", tok))
+            continue
+        w = _fold(tok)
+        if w == "and" and cur is not None and cur[2] == 3 and k + 1 < len(toks) \
+                and _fold(toks[k + 1]) in _NUM_UNITS.keys() | _NUM_TENS.keys():
+            continue                      # "two hundred and five"
+        if w in _NUM_UNITS:
+            # "two three" is two numbers; "twenty three" one.
+            if cur is not None and cur[2] in (1, 2) and not (cur[2] == 2 and
+                                                             _NUM_UNITS[w] < 10):
+                _flush()
+            if cur is None:
+                cur = [0, 0, 0]
+            cur[1] += _NUM_UNITS[w]
+            cur[2] = 1
+        elif w in _NUM_TENS:
+            if cur is not None and cur[2] in (1, 2):
+                _flush()
+            if cur is None:
+                cur = [0, 0, 0]
+            cur[1] += _NUM_TENS[w]
+            cur[2] = 2
+        elif w in _NUM_SCALES:
+            if cur is None:
+                cur = [0, 0, 0]
+            if w == "hundred":
+                cur[1] = max(cur[1], 1) * 100
+            else:
+                cur[0] += max(cur[1], 1) * _NUM_SCALES[w]
+                cur[1] = 0
+            cur[2] = 3
+        else:
+            _flush()
+    _flush()
+    return sorted(out)
+
+
+def _negation_count(s: str) -> int:
+    """Negations in `s`. "can't", "cant", "cannot" and "can not" all count once,
+    and an immediate repeat ("no, no, no") is one negation said with feeling."""
+    words = re.findall(r"[^\W\d_]+(?:['’][^\W\d_]+)*", _fold(s or ""))
+    n, last = 0, None
+    for w in words:
+        flat = w.replace("’", "'")
+        neg = flat.endswith("n't") or flat.replace("'", "") in _NEGATIONS
+        if neg and flat != last:
+            n += 1
+        last = flat if neg else None
+    return n
+
+
+def _said_names(src: str) -> "list[tuple[str, str]]":
+    """(token, folded) for every name in `src`: a capital in mid-sentence, or a
+    known first name/day/month opening a sentence ("Tom is late")."""
+    proper = _english_proper_nouns()
+    names = []
+    for m in _LETTERS_RE.finditer(src or ""):
+        tok = m.group(0)
+        folded = _fold(tok)
+        if len(tok) < 2 or not tok[:1].isupper() or folded in _STYLE_STOPWORDS \
+                or folded == "ok":
+            continue
+        if _mid_sentence(src, m.start()) or (
+                len(tok) >= 3 and folded in proper and folded not in _COMMON_WORDS):
+            names.append((tok, folded))
+    return names
+
+
+def _facts_ok(src: str, out: str, known_terms=()) -> "tuple[bool, str]":
+    """(ok?, reason). Does `out` keep every fact of `src`: the same numbers, the
+    same number of negations, and every name? A name may only change into a
+    known spelling that sounds like it ("Versal" -> "Vercel" from your
+    vocabulary). The reason names the rule only — never any text."""
+    if _number_values(src) != _number_values(out):
+        return False, "changed a number"
+    if _negation_count(src) != _negation_count(out):
+        return False, "changed a negation"
+    src_words = {_fold(w) for w in _LETTERS_RE.findall(src or "")}
+    out_words = {_fold(w) for w in _LETTERS_RE.findall(out or "")}
+    known = {_fold(w) for t in known_terms or () for w in _LETTERS_RE.findall(str(t))}
+    repaired_to = [w for w in out_words - src_words if w in known]
+    for _tok, folded in _said_names(src):
+        if folded in out_words:
+            continue
+        if not any(_lev_sim(folded, fixed) >= 0.5 or _phonetic_match(folded, fixed)
+                   for fixed in repaired_to):
+            return False, "dropped a name"
+    return True, "ok"
+
+
 def _style_output_ok(src: str, out: str, style: str,
                      known_terms=()) -> "tuple[bool, str]":
     """(accept?, reason). Is `out` a faithful rewrite of the dictation `src`?
@@ -4058,6 +4295,12 @@ def _style_output_ok(src: str, out: str, style: str,
             return False, "lost too many words"
     elif out_words != src_words:
         return False, "changed a function-word-only dictation"
+
+    # Stopwords cost nothing above, so "not"/"no" and a "two" -> "three" need
+    # the fact guard: numbers (as a multiset, spelled or not), negations, names.
+    ok, reason = _facts_ok(src, out, known_terms)
+    if not ok:
+        return False, reason
 
     if style == "notes":
         lines = [ln for ln in out.splitlines() if ln.strip()]
@@ -4305,28 +4548,66 @@ def _pasteboard():
     return _NSPB
 
 
-def _clip_set(text: str) -> int:
+def _clip_set(text: str, *, transient: bool = False) -> int:
     """Put `text` on the clipboard. Returns the pasteboard changeCount after the
-    write (or -1 if AppKit was unavailable and we fell back to pbcopy)."""
+    write (or -1 if AppKit was unavailable and we fell back to pbcopy).
+
+    `transient` marks the write with the nspasteboard.org types clipboard-history
+    apps skip — for the paste path, whose text is only on the clipboard for the
+    instant of the Cmd-V. Text left there for you to paste stays untagged."""
     try:
         from AppKit import NSPasteboardTypeString
         pb = _pasteboard()
         pb.clearContents()
-        pb.setString_forType_(text, NSPasteboardTypeString)
+        if transient:
+            from AppKit import NSPasteboardItem
+            from Foundation import NSData
+            item = NSPasteboardItem.alloc().init()
+            item.setString_forType_(text, NSPasteboardTypeString)
+            for typ in _CLIP_OURS_TYPES:
+                item.setData_forType_(NSData.data(), typ)
+            pb.writeObjects_([item])
+        else:
+            pb.setString_forType_(text, NSPasteboardTypeString)
         return int(pb.changeCount())
     except Exception:  # noqa: BLE001
         _pbcopy(text)
         return -1
 
 
+_CLIP_SET_MAC = _clip_set     # see _clip_set_for_paste
+
+# nspasteboard.org markers. A password manager tags what it copies Concealed /
+# Transient and clears it after a timeout — but only while the clipboard still
+# holds its copy, which a restore would bring back for good. We tag our own
+# paste-only writes Transient + AutoGenerated so history apps skip dictations.
+_CLIP_SECRET_TYPES = ("org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType")
+_CLIP_OURS_TYPES = ("org.nspasteboard.TransientType", "org.nspasteboard.AutoGeneratedType")
+
+
+def _clip_set_for_paste(text: str) -> int:
+    """_clip_set for the paste path: tagged transient on the Mac. A rebound
+    _clip_set (the Windows port, whose default already is transient) or a test
+    fake is called exactly as before."""
+    if _clip_set is _CLIP_SET_MAC:
+        return _clip_set(text, transient=True)
+    return _clip_set(text)
+
+
 def _clip_snapshot():
-    """Best-effort full pasteboard snapshot for later restoration."""
+    """Best-effort full pasteboard snapshot for later restoration. A password
+    manager's concealed/transient copy is NOT kept: it snapshots as ("clear",
+    None), so the restore wipes our dictation instead of resurrecting a secret
+    the password manager was going to clear itself."""
     try:
         pb = _pasteboard()
         items = pb.pasteboardItems() or []
         snap = []
         for item in items:
             saved = []
+            types = [str(t) for t in (item.types() or [])]
+            if any(t in _CLIP_SECRET_TYPES for t in types):
+                return ("clear", None)
             for typ in item.types() or []:
                 typ_s = str(typ)
                 data = item.dataForType_(typ)
@@ -4351,6 +4632,13 @@ def _clip_restore(snapshot) -> int:
     kind, payload = snapshot
     if kind == "text":
         return _clip_set(payload)
+    if kind == "clear":
+        try:                     # a secret was there: leave nothing, not ours
+            pb = _pasteboard()
+            pb.clearContents()
+            return int(pb.changeCount())
+        except Exception:  # noqa: BLE001
+            return -1
     try:
         from AppKit import NSPasteboardItem
         pb = _pasteboard()
@@ -4410,16 +4698,141 @@ def _secure_input_active() -> bool:
         return False
 
 
-def _send_paste() -> None:
-    """Send Cmd-V as a single Quartz CGEvent pair.
+# Cmd-V is matched by the CHARACTER the key types, in the current layout: on
+# Dvorak the key with keycode 9 (US "V") types "k", so a hard-coded 9 sends Cmd-K.
+# The keycode is looked up with UCKeyTranslate WITH the Command modifier, which is
+# exactly how a layout says what a Cmd shortcut types: "Dvorak - QWERTY ⌘" maps
+# Command chords back to QWERTY (keycode 9 again), and most non-Latin layouts
+# (Russian, Greek) carry a Latin Command table. A layout that has no "v" even
+# then falls back to the ASCII-capable layout macOS keeps for shortcuts, then
+# to 9. Text Input Sources may only be read on the main thread (a worker-thread
+# call trips a dispatch assertion on recent macOS), so a worker asks the main
+# thread and, if it is busy, uses the last answer.
+_PASTE_KEYCODES: "dict[str, int]" = {}    # input source id -> keycode of "v"
+_PASTE_KEYCODE_LAST = 9
+_V_KEYCODE_US = 9
+
+
+def _keycode_for_char(translate, ch: str) -> "int | None":
+    """The virtual keycode whose `translate(keycode)` gives `ch` (US 9 first)."""
+    if translate(_V_KEYCODE_US) == ch:
+        return _V_KEYCODE_US
+    for kc in range(128):
+        if translate(kc) == ch:
+            return kc
+    return None
+
+
+def _layout_v_keycode() -> int:
+    """Keycode that types "v" with Command held in the current keyboard layout.
+    MAIN THREAD ONLY (Text Input Sources). Cached per input source; 9 on doubt."""
+    global _PASTE_KEYCODE_LAST
+    import ctypes
+    carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    vp = ctypes.c_void_p
+    for fn in ("TISCopyCurrentKeyboardLayoutInputSource",
+               "TISCopyCurrentASCIICapableKeyboardLayoutInputSource"):
+        getattr(carbon, fn).restype = vp
+    carbon.TISGetInputSourceProperty.restype = vp
+    carbon.TISGetInputSourceProperty.argtypes = [vp, vp]
+    carbon.LMGetKbdType.restype = ctypes.c_uint8
+    carbon.UCKeyTranslate.restype = ctypes.c_int32
+    carbon.UCKeyTranslate.argtypes = [
+        vp, ctypes.c_uint16, ctypes.c_uint16, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_uint16)]
+    cf.CFDataGetBytePtr.restype = vp
+    cf.CFDataGetBytePtr.argtypes = [vp]
+    cf.CFStringGetCString.argtypes = [vp, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+    cf.CFRelease.argtypes = [vp]
+    k_data = vp.in_dll(carbon, "kTISPropertyUnicodeKeyLayoutData")
+    k_id = vp.in_dll(carbon, "kTISPropertyInputSourceID")
+    kbd = carbon.LMGetKbdType()
+    cmd_state = (0x0100 >> 8) & 0xFF          # cmdKey, as UCKeyTranslate wants it
+
+    def _search(src) -> "int | None":
+        data = carbon.TISGetInputSourceProperty(src, k_data)
+        layout = cf.CFDataGetBytePtr(data) if data else None
+        if not layout:
+            return None                        # an input method with no key layout
+
+        def _translate(kc: int) -> str:
+            dead, n = ctypes.c_uint32(0), ctypes.c_ulong(0)
+            buf = (ctypes.c_uint16 * 4)()
+            if carbon.UCKeyTranslate(layout, kc, 0, cmd_state, kbd, 1,  # down, no dead keys
+                                     ctypes.byref(dead), 4, ctypes.byref(n), buf):
+                return ""
+            return "".join(chr(buf[i]) for i in range(n.value)).lower()
+
+        return _keycode_for_char(_translate, "v")
+
+    cur = carbon.TISCopyCurrentKeyboardLayoutInputSource()
+    if not cur:
+        return _V_KEYCODE_US
+    try:
+        raw = ctypes.create_string_buffer(256)
+        sid_ref = carbon.TISGetInputSourceProperty(cur, k_id)
+        sid = (raw.value.decode("utf-8", "replace") if sid_ref and
+               cf.CFStringGetCString(sid_ref, raw, 256, 0x08000100) else "")
+        if sid and sid in _PASTE_KEYCODES:
+            _PASTE_KEYCODE_LAST = _PASTE_KEYCODES[sid]
+            return _PASTE_KEYCODE_LAST
+        kc = _search(cur)
+    finally:
+        cf.CFRelease(cur)
+    if kc is None:
+        ascii_src = carbon.TISCopyCurrentASCIICapableKeyboardLayoutInputSource()
+        if ascii_src:
+            try:
+                kc = _search(ascii_src)
+            finally:
+                cf.CFRelease(ascii_src)
+    kc = _V_KEYCODE_US if kc is None else kc
+    if sid:
+        _PASTE_KEYCODES[sid] = kc
+    _PASTE_KEYCODE_LAST = kc
+    return kc
+
+
+def _paste_keycode() -> int:
+    """_layout_v_keycode(), run on the main thread. A worker waits at most a
+    quarter second for it, then uses the last known answer (9 at first)."""
+    if threading.current_thread() is threading.main_thread():
+        try:
+            return _layout_v_keycode()
+        except Exception:  # noqa: BLE001
+            return _PASTE_KEYCODE_LAST
+    done = threading.Event()
+
+    def _job():
+        try:
+            _layout_v_keycode()
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            done.set()
+
+    try:
+        from Foundation import NSOperationQueue
+        NSOperationQueue.mainQueue().addOperationWithBlock_(_job)
+    except Exception:  # noqa: BLE001
+        return _PASTE_KEYCODE_LAST
+    done.wait(0.25)
+    return _PASTE_KEYCODE_LAST
+
+
+def _send_paste() -> bool:
+    """Send Cmd-V as a single Quartz CGEvent pair. Returns True once posted.
 
     More reliable than pynput on macOS 15: the Command flag is set on the SAME
     event as the V key (no modifier race), and we set ONLY Command — so if the
     user is still physically holding Option, it can't turn into Cmd-Opt-V.
-    Requires Accessibility, same as any synthetic keystroke.
+    Requires Accessibility, same as any synthetic keystroke. The key is the one
+    that types "v" in the current layout (see _layout_v_keycode).
     """
     import Quartz
-    V_KEYCODE = 9  # 'v' on the US layout; layout-independent for Cmd-V chords.
+    V_KEYCODE = _paste_keycode()
     src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
     down = Quartz.CGEventCreateKeyboardEvent(src, V_KEYCODE, True)
     up = Quartz.CGEventCreateKeyboardEvent(src, V_KEYCODE, False)
@@ -4427,6 +4840,7 @@ def _send_paste() -> None:
     Quartz.CGEventSetFlags(up, Quartz.kCGEventFlagMaskCommand)
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
+    return True
 
 
 def _send_backspaces(n: int) -> None:
@@ -4443,6 +4857,10 @@ def _send_backspaces(n: int) -> None:
     for _ in range(n):
         down = Quartz.CGEventCreateKeyboardEvent(src, DELETE_KEYCODE, True)
         up = Quartz.CGEventCreateKeyboardEvent(src, DELETE_KEYCODE, False)
+        # A queued undo can run while the next hotkey is physically held. Never
+        # inherit Option/Command: those turn one Delete into word/line deletion.
+        Quartz.CGEventSetFlags(down, 0)
+        Quartz.CGEventSetFlags(up, 0)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)
         time.sleep(0.003)
@@ -4467,6 +4885,31 @@ def _composed_len(s: str) -> int:
         return n
     except Exception:  # noqa: BLE001
         return len(s)
+
+
+def _ax_read_selected_range(el) -> "tuple[int, int] | None":
+    """The selection/caret of an AX text element as (location, length) in UTF-16
+    units, or None if the app does not say. Voice undo checks it: a matching
+    field tail says nothing about where Delete will act."""
+    if el is None:
+        return None
+    try:
+        from ApplicationServices import (
+            AXUIElementCopyAttributeValue, kAXSelectedTextRangeAttribute,
+            AXValueGetValue, kAXValueCFRangeType,
+        )
+        err, value = AXUIElementCopyAttributeValue(
+            el, kAXSelectedTextRangeAttribute, None)
+        if err != 0 or value is None:
+            return None
+        ok, selected = AXValueGetValue(value, kAXValueCFRangeType, None)
+        if ok:
+            location, length = selected
+            if location >= 0 and length >= 0:
+                return int(location), int(length)
+    except Exception:  # noqa: BLE001  undo must not trust an unknown selection
+        pass
+    return None
 
 
 def _drop_last_sentence(s: str) -> str:
@@ -4598,16 +5041,25 @@ def insert_text(text: str, cfg: dict) -> bool:
     # still holds OUR text, the user's real clipboard is the one that earlier
     # snapshot saved — snapshotting now would capture our own dictation and hand
     # it back as "their" clipboard 2s later, losing what they had actually copied.
+    # Held from the snapshot to our write, so a pending restore timer can never
+    # land between them (it would restore over our text, or we'd snapshot ours).
     old = None
-    if cfg["restore_clipboard"]:
-        old = _clip_take_pending_snapshot()
-        if old is None:
-            old = _clip_snapshot()
+    with _CLIP_RESTORE_LOCK:
+        if cfg["restore_clipboard"]:
+            old = _clip_take_pending_snapshot()
+            if old is None:
+                old = _clip_snapshot()
 
-    # In-process write is synchronous and confirmed on return — no poll loop needed
-    # (the old pbcopy subprocess needed one; NSPasteboard does not).
-    our_count = _clip_set(text)
-    _send_paste()                       # Quartz Cmd-V — the text lands right here.
+        # In-process write is synchronous and confirmed on return — no poll loop
+        # needed (the old pbcopy subprocess needed one; NSPasteboard does not).
+        our_count = _clip_set_for_paste(text)
+    # Cmd-V — the text lands right here. A sender that reports the keystroke was
+    # refused (the Windows port, for an elevated window) leaves the dictation on
+    # the clipboard for you, so it is not restored away and the cue says so.
+    if _send_paste() is False:
+        print("[flow] the paste keystroke was refused — text left on clipboard; "
+              "press Cmd-V.")
+        return False
 
     # Restore the old clipboard AFTER the target app has consumed the paste, on a
     # background timer so this call returns IMMEDIATELY (the success ding, the
@@ -4627,7 +5079,8 @@ def insert_text(text: str, cfg: dict) -> bool:
 
 # The one clipboard restore that may be pending at a time: {"count", "snapshot",
 # "timer"}. Guarded by _CLIP_RESTORE_LOCK; only the paste path and its timer touch it.
-_CLIP_RESTORE_LOCK = threading.Lock()
+# Re-entrant: insert_text holds it around the helpers below, which take it too.
+_CLIP_RESTORE_LOCK = threading.RLock()
 _CLIP_PENDING: dict | None = None
 
 
@@ -4652,11 +5105,13 @@ def _clip_schedule_restore(our_count: int, snapshot) -> None:
 
     def _restore(expected=our_count, prev=snapshot):
         global _CLIP_PENDING
+        # Check AND restore under the lock: a paste in between would otherwise
+        # take this snapshot as its own and then see it restored over its text.
         with _CLIP_RESTORE_LOCK:
             if _CLIP_PENDING is not None and _CLIP_PENDING["count"] == expected:
                 _CLIP_PENDING = None
-        if expected < 0 or _clip_change_count() == expected:
-            _clip_restore(prev)
+            if expected < 0 or _clip_change_count() == expected:
+                _clip_restore(prev)
 
     t = threading.Timer(2.0, _restore)
     t.daemon = True
@@ -11598,7 +12053,21 @@ class FlowApp:
                 insert_cfg = {**cfg, "insert_method": "paste"}
             original = verbatim if applied_style != "verbatim" else None
             stage_started = time.monotonic()
-            delivered = insert_text(to_insert, insert_cfg)
+            # The app was sampled before transcription and the model pass; if you
+            # switched apps since, Cmd-V would land in the wrong one. Leave the
+            # text on the clipboard instead, recorded against the app it was for.
+            now_pid = (_focused_app_info()[2]
+                       if app_pid and insert_cfg.get("insert_method") != "clipboard"
+                       else None)
+            moved = bool(now_pid and now_pid != app_pid)
+            if moved:
+                _pbcopy(to_insert)
+                print("[flow] the frontmost app changed during this dictation — "
+                      "text left on clipboard; press Cmd-V where you want it.",
+                      flush=True)
+                delivered = False
+            else:
+                delivered = insert_text(to_insert, insert_cfg)
             insert_seconds = time.monotonic() - stage_started
             # Close the perception loop: a subtle (quiet) cue when text actually
             # lands, a distinct, louder one when it only made it to the clipboard.
@@ -11618,8 +12087,8 @@ class FlowApp:
                     self._arm_edit_learning(text)
             else:
                 # insert_text fell back to clipboard-only: still worth recording.
-                self._record_history(text, app=_focused_app_name(), delivered=False,
-                                     cfg=cfg, original=original)
+                self._record_history(text, app=app_name if moved else _focused_app_name(),
+                                     delivered=False, cfg=cfg, original=original)
                 self._record_usage_stats(text, audio_duration)
                 recorded = True
                 play("Basso", self.cfg)
@@ -11778,6 +12247,15 @@ class FlowApp:
                      if c and val.endswith(c)), None)
         if tail is None:
             return _refuse("never mind — the last dictation was changed; leaving it as is.")
+        # Matching the field's tail says nothing about where Delete will act: a
+        # moved caret or a selection would erase other text. AX ranges count
+        # UTF-16 code units, whereas Python len() counts code points. A field
+        # that reports no selection keeps the tail check alone, as before.
+        selected = _ax_read_selected_range(cur_el)
+        end = len(val.encode("utf-16-le", errors="surrogatepass")) // 2
+        if selected is not None and selected != (end, 0):
+            return _refuse("never mind — the cursor is not at the end of the last "
+                           "dictation (or text is selected); leaving it as is.")
 
         n = _composed_len(tail)   # one Backspace per composed character (macOS rule)
         print(f"[flow] ↩︎ never mind — deleting last dictation ({n} chars).", flush=True)
