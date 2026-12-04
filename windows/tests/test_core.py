@@ -862,3 +862,9 @@ class FrozenAppRunsInUtf8Mode(unittest.TestCase):
             encoding="utf-8")
         flags = re.findall(r"\(\s*[\"'](X [^\"']+)[\"']\s*,\s*None\s*,\s*[\"']OPTION[\"']", spec)
         self.assertTrue(any(re.fullmatch(r"X utf8(=1)?", f) for f in flags), flags)
+
+    def test_the_spec_bundles_onnx_asr_metadata(self):
+        # onnx_asr/__init__.py calls importlib.metadata.version("onnx-asr").
+        spec = (Path(__file__).resolve().parents[1] / "packaging" / "frutflow.spec").read_text(
+            encoding="utf-8")
+        self.assertIn('copy_metadata("onnx-asr")', spec)

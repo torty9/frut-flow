@@ -8,7 +8,7 @@
 import os
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
 WIN = Path(SPECPATH).resolve().parent          # windows/
 ROOT = WIN.parent                              # repo root
@@ -30,7 +30,11 @@ a = Analysis(
         (str(WIN / "data" / "web2.txt.gz"), "data"),
         (str(WIN / "data" / "frutflow.ico"), "data"),
         (str(WIN / "data" / "frutflow-256.png"), "data"),
-    ] + collect_data_files("onnx_asr"),
+    ] + collect_data_files("onnx_asr")
+    # onnx_asr reads its own version from the package metadata at import
+    # ("PackageNotFoundError: onnx-asr" in the frozen app without it);
+    # onnxruntime looks its metadata up too, when locating optional DLLs.
+    + copy_metadata("onnx-asr") + copy_metadata("onnxruntime"),
     hiddenimports=hidden,
     excludes=[
         # macOS-only imports flow.py makes lazily inside functions Windows never calls
