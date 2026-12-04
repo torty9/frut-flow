@@ -38,8 +38,8 @@ class WinFlowApp(flow.FlowApp):
         self._stopping = False
         self._unseen_streak = 0
         self._warned_silent_mic = False
-        # Tests drive the hook with SendInput, which Windows marks as injected.
-        self.accept_injected_keys = False
+        self._prev_key = None           # (vk, down, time, monotonic) of the last event
+        self._on_secure_desktop = False # lock screen / UAC had the keyboard last check
         self._capture_cb = None         # Settings is recording a new hotkey
         self._capture_down: set[int] = set()
         self._capture_all: list[int] = []
@@ -141,12 +141,20 @@ class WinFlowApp(flow.FlowApp):
 
     # -- the keyboard hook ----------------------------------------------------
 
+    # The fake Left Ctrl of an AltGr press and its Right Alt arrive back to
+    # back. A person pressing both "at once" is tens of ms apart.
+    _ALTGR_GAP_S = 0.004
+
     def _on_key(self, ev: KeyEvent) -> bool:
         """Runs on the hook thread for every key event; True swallows it.
         Only flips flags and queues work, like the Mac's tap callback."""
         if ev.ours:
+            # Our own Ctrl+V, Backspaces and mask key (tagged FRUT_INJECT_TAG).
+            # Keys other software injects DO count: PowerToys Keyboard Manager,
+            # AutoHotkey, Remote Desktop and macro pads deliver a remapped
+            # hotkey that way.
             return False
-        if ev.injected and not self.accept_injected_keys:
+        if self._altgr_fake_ctrl(ev):
             return False
         if self._capture_cb is not None:
             try:
@@ -169,6 +177,77 @@ class WinFlowApp(flow.FlowApp):
             self._cancel_shortcut_capture()
         return False
 
+    def _altgr_fake_ctrl(self, ev: KeyEvent) -> bool:
+        """True for the Left Ctrl Windows invents when AltGr is pressed (on
+        layouts that have AltGr). It must neither start a Ctrl hotkey nor
+        complete a Ctrl+Alt one; it still passes through to the system.
+
+        The fake carries scan code 0x21D. Where it doesn't (some remote and
+        virtual keyboards send a plain Left Ctrl), it is recognised after the
+        fact: a Left Ctrl down immediately followed by Right Alt down with the
+        same timestamp, within a few ms — and taken back."""
+        now = time.monotonic()
+        prev, self._prev_key = self._prev_key, (ev.vk, ev.down, ev.time, now)
+        if ev.vk == winplat.VK_LCONTROL and ev.scan == winplat.ALTGR_FAKE_LCTRL_SCAN:
+            return True
+        if (ev.vk == winplat.VK_RMENU and ev.down and not ev.repeat and ev.time
+                and prev is not None and prev[0] == winplat.VK_LCONTROL and prev[1]
+                and prev[2] == ev.time and now - prev[3] < self._ALTGR_GAP_S):
+            self._forget_fake_lctrl()
+        return False
+
+    def _forget_fake_lctrl(self) -> None:
+        vk = winplat.VK_LCONTROL
+        if self._capture_cb is not None:
+            self._capture_down.discard(vk)
+            if vk in self._capture_all:
+                self._capture_all.remove(vk)
+            return
+        if vk not in self._held:
+            return
+        self._held.discard(vk)
+        if self._key_down and not self._combo_active(self._held):
+            self._key_down = False
+            self._cancel_shortcut_capture()
+
+    def _prune_released(self, keep: int) -> set[int]:
+        """The held hotkey keys minus those Windows says are up now. A key
+        released on the secure desktop (Win+L, Ctrl+Alt+Del, a UAC prompt)
+        never sends this hook its key-up, so it would otherwise stay "held"
+        and the next press of the other key would start a dictation alone.
+        `keep` is the key of the current event (its state isn't updated yet
+        while the hook runs). When Windows can't be asked, nothing is dropped."""
+        kept = set()
+        for vk in self._held:
+            if vk != keep:
+                try:
+                    if not winplat.key_is_down(vk):
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
+            kept.add(vk)
+        return kept
+
+    def _release_all_held(self, reason: str) -> None:
+        """Forget every held key (the secure desktop took the keyboard, or
+        gave it back) and end a hold that was in progress."""
+        print(f"[flow] {reason} — forgetting held keys.", flush=True)
+        self._held = set()
+        hook = self._hook
+        if hook is not None:
+            hook.forget_held_keys()
+        if self._key_down:
+            self._key_down = False
+            self._on_key_up()
+
+    def _check_secure_desktop(self) -> None:
+        secure = winplat.on_secure_desktop()
+        if secure == self._on_secure_desktop:
+            return
+        self._on_secure_desktop = secure
+        self._release_all_held("the lock screen or a UAC prompt took the keyboard"
+                               if secure else "back from the lock screen or UAC prompt")
+
     def _combo_active(self, held) -> bool:
         groups = self._groups
         if groups is None:
@@ -184,6 +263,9 @@ class WinFlowApp(flow.FlowApp):
         else:
             self._held.discard(ev.vk)
         active = self._combo_active(self._held)
+        if active and not self._key_down and len(self._held) > 1:
+            self._held = self._prune_released(ev.vk)
+            active = self._combo_active(self._held)
         if active and not self._key_down:
             with self._state_lock:
                 self._discard_capture = False
@@ -242,6 +324,34 @@ class WinFlowApp(flow.FlowApp):
     def _tap_enabled(self) -> bool:
         hook = self._hook
         return bool(hook is not None and hook.installed)
+
+    def _hotkey_physically_down(self) -> bool:
+        """FlowApp's lost-key-up backstop asks whether any hotkey key is
+        really held; the Mac asks Quartz, Windows GetAsyncKeyState. A failed
+        query counts as down (never stop a dictation on a guess)."""
+        try:
+            return any(winplat.key_is_down(vk) for vk in self.target_vks)
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _check_lost_key_up_win(self) -> bool:
+        """The Mac's lost-key-up backstop, one watchdog tick: in hold mode,
+        once this capture's hotkey has been seen physically down, two
+        consecutive "up" reads stop the capture (FlowApp._check_lost_key_up,
+        asking _hotkey_physically_down above). A key-up the hook never got —
+        a hook Windows skipped for being slow, a release in another session —
+        would otherwise record until the cap. When it fires, the hook's view
+        of held keys is stale too, so it is dropped.
+
+        A regular (non-modifier) hotkey is swallowed by the hook, so Windows
+        never marks it down: the backstop then simply never arms."""
+        stopped = self._check_lost_key_up()
+        if stopped:
+            self._held = set()
+            hook = self._hook
+            if hook is not None:
+                hook.forget_held_keys()
+        return stopped
 
     def _reinstall_hook(self, reason: str) -> bool:
         if self._stopping or not self._hook_lock.acquire(blocking=False):
@@ -326,6 +436,14 @@ class WinFlowApp(flow.FlowApp):
             try:
                 self._check_hook_health()
             except Exception:  # noqa: BLE001  never let the watchdog die
+                pass
+            try:
+                self._check_secure_desktop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._check_lost_key_up_win()
+            except Exception:  # noqa: BLE001
                 pass
             with self._state_lock:
                 started = self._processing_started
@@ -420,8 +538,10 @@ class WinFlowApp(flow.FlowApp):
         print("=" * 60)
         print("  früt Flow is running.")
         print(f"  {verb} [{flow._hotkey_display_name(self.hotkey_name)}] to dictate.")
-        print(f"  model={self.transcriber.model_name} cleanup={self.cfg['cleanup']} "
-              f"style={self.cfg.get('style', 'verbatim')}")
+        strength = (f" ({self.cfg.get('local_repair_strength', 'full')})"
+                    if self.cfg["cleanup"] == "local" else "")
+        print(f"  model={self.transcriber.model_name} cleanup={self.cfg['cleanup']}"
+              f"{strength} style={self.cfg.get('style', 'verbatim')}")
         feats = []
         if self.cfg.get("learn_vocab", True):
             feats.append("vocab-learning=on")

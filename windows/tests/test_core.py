@@ -9,8 +9,10 @@ FlowApp methods staying platform-neutral, model pins, sounds, chunking.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import inspect
 import io
+import re
 import sys
 import tempfile
 import textwrap
@@ -32,8 +34,8 @@ from frutflow_win.winplat import KeyEvent  # noqa: E402
 platform_bind.install()
 
 
-def ev(vk, down=True, *, scan=0, repeat=False, injected=False, ours=False):
-    return KeyEvent(vk, scan, down, injected, ours, False, repeat)
+def ev(vk, down=True, *, scan=0, repeat=False, injected=False, ours=False, t=0):
+    return KeyEvent(vk, scan, down, injected, ours, False, repeat, t)
 
 
 class HotkeyNames(unittest.TestCase):
@@ -74,7 +76,7 @@ def _app(cfg_over=None):
     with mock.patch.object(flow.Recorder, "__init__", lambda self, *a, **k: None):
         app = WinFlowApp(cfg, _Tr())
     app.recorder.recording = False
-    app.recorder.level = 0.0
+    app.recorder._last_block = None
     app.recorder.wedged = False
     app._requests = []
     app._request_capture = lambda begin: app._requests.append(begin) or setattr(
@@ -84,6 +86,15 @@ def _app(cfg_over=None):
 
 
 class HookLogic(unittest.TestCase):
+
+    def setUp(self):
+        # Synthetic events never reach Windows' key state, so GetAsyncKeyState
+        # (asked when a combo turns on) would call every other key "up" on the
+        # CI runner. Keys this test says are held are held; tests about stale
+        # keys patch it again.
+        p = mock.patch.object(winplat, "key_is_down", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_combo_starts_only_when_both_held_and_stops_on_release(self):
         app = _app({"hotkey": "ctrl+cmd"})
@@ -121,6 +132,151 @@ class HookLogic(unittest.TestCase):
         self.assertFalse(app._on_key(ev(winplat.VK_RCONTROL, injected=True, ours=True)))
         self.assertEqual(app._requests, [])
 
+    def test_keys_other_software_injects_count(self):
+        # PowerToys / AutoHotkey / RDP / a macro pad remapping a key to the hotkey.
+        app = _app({"hotkey": "ctrl_r"})
+        app._on_key(ev(winplat.VK_RCONTROL, injected=True))
+        app._on_key(ev(winplat.VK_RCONTROL, False, injected=True))
+        self.assertEqual(app._requests, [True, False])
+
+    def test_altgr_fake_left_ctrl_never_starts_a_ctrl_hotkey(self):
+        fake = winplat.ALTGR_FAKE_LCTRL_SCAN
+        for hotkey in ("ctrl_l", "ctrl", "ctrl+alt"):
+            app = _app({"hotkey": hotkey})
+            self.assertFalse(app._on_key(ev(winplat.VK_LCONTROL, scan=fake, t=500)))
+            app._on_key(ev(winplat.VK_RMENU, scan=0x38, t=500))
+            app._on_key(ev(0x51))                                    # AltGr+Q = @
+            app._on_key(ev(winplat.VK_RMENU, False, scan=0x38, t=600))
+            app._on_key(ev(winplat.VK_LCONTROL, False, scan=fake, t=600))
+            self.assertEqual(app._requests, [], hotkey)
+
+    def test_altgr_fake_ctrl_without_its_scan_code_is_taken_back(self):
+        # Same timestamp, back to back: recognised when Right Alt arrives.
+        app = _app({"hotkey": "ctrl_l"})
+        app._on_key(ev(winplat.VK_LCONTROL, scan=0x1D, t=700))
+        app._on_key(ev(winplat.VK_RMENU, scan=0x38, t=700))
+        self.assertEqual(app._requests, [True, False])
+        self.assertTrue(app._discard_capture)
+        self.assertFalse(app._key_down)
+        # A real Left Ctrl (a different tick) still dictates.
+        app = _app({"hotkey": "ctrl_l"})
+        app._on_key(ev(winplat.VK_LCONTROL, scan=0x1D, t=700))
+        app._on_key(ev(winplat.VK_RMENU, scan=0x38, t=716))
+        self.assertEqual(app._requests, [True])
+
+    def test_altgr_capture_records_right_alt_alone(self):
+        app = _app()
+        got = []
+        app.begin_hotkey_capture(lambda n, p: got.append((n, p)))
+        fake = winplat.ALTGR_FAKE_LCTRL_SCAN
+        app._on_key(ev(winplat.VK_LCONTROL, scan=fake, t=5))
+        app._on_key(ev(winplat.VK_RMENU, scan=0x38, t=5))
+        app._on_key(ev(winplat.VK_RMENU, False, scan=0x38, t=9))
+        app._on_key(ev(winplat.VK_LCONTROL, False, scan=fake, t=9))
+        self.assertEqual(got, [("alt_r", None)])
+
+    def test_a_key_released_on_the_secure_desktop_is_dropped(self):
+        # Win+L with Ctrl+Win: the Win key-up happens on the lock screen, out of
+        # the hook's sight. After unlocking, Ctrl alone must not dictate.
+        app = _app({"hotkey": "ctrl+cmd"})
+        app._held = {winplat.VK_LWIN}                    # stale from before the lock
+        with mock.patch.object(winplat, "key_is_down", return_value=False):
+            app._on_key(ev(winplat.VK_LCONTROL))
+        self.assertEqual(app._requests, [])
+        self.assertEqual(app._held, {winplat.VK_LCONTROL})
+        # ...but a Win key that IS still down completes the combo.
+        app = _app({"hotkey": "ctrl+cmd"})
+        app._held = {winplat.VK_LWIN}
+        with mock.patch.object(winplat, "key_is_down", return_value=True):
+            app._on_key(ev(winplat.VK_LCONTROL))
+        self.assertEqual(app._requests, [True])
+
+    def test_lost_key_up_backstop_asks_windows(self):
+        app = _app({"hotkey": "ctrl+cmd"})
+        with mock.patch.object(winplat, "key_is_down", return_value=False):
+            self.assertFalse(app._hotkey_physically_down())
+        with mock.patch.object(winplat, "key_is_down",
+                               side_effect=lambda vk: vk == winplat.VK_RWIN):
+            self.assertTrue(app._hotkey_physically_down())
+        with mock.patch.object(winplat, "key_is_down", side_effect=OSError):
+            self.assertTrue(app._hotkey_physically_down())    # unsure: still held
+
+    def _recording(self, cfg):
+        import time
+        app = _app(cfg)
+        app._on_key(ev(winplat.VK_RCONTROL))                    # the hook saw it go down
+        app.recorder.recording = True
+        app._capture_requested = True
+        app._record_started = time.monotonic() - 2.0
+        app._hook = mock.Mock()
+        return app
+
+    def test_lost_key_up_stops_after_two_up_reads_once_seen_down(self):
+        app = self._recording({"hotkey": "ctrl_r", "mode": "hold"})
+        self.assertEqual(app._requests, [True])
+        with mock.patch.object(winplat, "key_is_down", return_value=True):
+            self.assertFalse(app._check_lost_key_up_win())     # seen down: armed
+        with mock.patch.object(winplat, "key_is_down", return_value=False):
+            self.assertFalse(app._check_lost_key_up_win())     # 1st "up": wait
+            self.assertTrue(app._check_lost_key_up_win())      # 2nd "up": stop
+        self.assertEqual(app._requests, [True, False])
+        self.assertFalse(app._key_down)
+        self.assertEqual(app._held, set())
+        app._hook.forget_held_keys.assert_called_once()
+
+    def test_lost_key_up_needs_the_key_seen_down_and_consecutive_ups(self):
+        app = self._recording({"hotkey": "ctrl_r", "mode": "hold"})
+        with mock.patch.object(winplat, "key_is_down", return_value=False):
+            for _ in range(5):                                  # never seen down
+                self.assertFalse(app._check_lost_key_up_win())
+        reads = iter([True, False, True, False, True])          # never 2 ups in a row
+        with mock.patch.object(winplat, "key_is_down", side_effect=lambda vk: next(reads)):
+            for _ in range(5):
+                self.assertFalse(app._check_lost_key_up_win())
+        self.assertEqual(app._requests, [True])
+
+    def test_lost_key_up_is_hold_mode_only_and_respects_hands_free(self):
+        app = self._recording({"hotkey": "ctrl_r", "mode": "toggle"})
+        with mock.patch.object(winplat, "key_is_down", side_effect=[True, False, False]):
+            for _ in range(3):
+                self.assertFalse(app._check_lost_key_up_win())
+        app = self._recording({"hotkey": "ctrl_r", "mode": "hold"})
+        app._locked = True
+        with mock.patch.object(winplat, "key_is_down", side_effect=[True, False, False]):
+            for _ in range(3):
+                self.assertFalse(app._check_lost_key_up_win())
+
+    def test_the_windows_watchdog_runs_the_backstop(self):
+        app = _app({"hotkey": "ctrl_r"})
+        calls = []
+        for name in ("_check_hook_health", "_check_secure_desktop", "_check_lost_key_up_win"):
+            setattr(app, name, lambda n=name: calls.append(n))
+        sleeps = []
+
+        def fake_sleep(_s):            # one full tick, then stop at the next sleep
+            sleeps.append(_s)
+            if len(sleeps) > 1:
+                app._stopping = True
+        import time
+        with mock.patch.object(time, "sleep", side_effect=fake_sleep):
+            app._watchdog_loop()
+        self.assertIn("_check_lost_key_up_win", calls)
+
+    def test_lock_screen_or_uac_forgets_held_keys(self):
+        app = _app({"hotkey": "ctrl+cmd"})
+        app._on_key(ev(winplat.VK_LCONTROL))
+        app._on_key(ev(winplat.VK_LWIN))
+        self.assertEqual(app._requests, [True])
+        with mock.patch.object(winplat, "on_secure_desktop", return_value=True):
+            app._check_secure_desktop()
+            app._check_secure_desktop()                   # no change: nothing more
+        self.assertEqual(app._held, set())
+        self.assertFalse(app._key_down)
+        self.assertEqual(app._requests, [True, False])
+        with mock.patch.object(winplat, "on_secure_desktop", return_value=False):
+            app._check_secure_desktop()
+        self.assertEqual(app._requests, [True, False])
+
     def test_regular_key_hotkey_is_swallowed_modifier_is_not(self):
         app = _app({"hotkey": "vk:113"})          # F2
         self.assertTrue(app._on_key(ev(0x71)))
@@ -155,40 +311,329 @@ class HookLogic(unittest.TestCase):
         self.assertEqual(app._requests, [])       # capturing never starts dictation
 
 
-class SharedCodeStaysPortable(unittest.TestCase):
-    """The FlowApp methods Windows reuses must not reach a macOS API that
-    platform_bind doesn't rebind — a Mac-side edit would otherwise break the
-    Windows build silently."""
+# ---------------------------------------------------------------------------
+# The guard: flow.py code the Windows build runs must not reach macOS
+# ---------------------------------------------------------------------------
 
-    MAC_MODULES = ("AppKit", "Foundation", "Quartz", "Cocoa", "objc",
-                   "ApplicationServices", "AVFoundation", "subprocess")
+FLOW_SOURCE = Path(flow.__file__).read_text(encoding="utf-8")
+WIN_PKG = WIN / "frutflow_win"
 
-    def test_reused_methods_only_use_rebound_or_portable_helpers(self):
-        from frutflow_win.app import WinFlowApp
-        reused = [name for name, fn in inspect.getmembers(flow.FlowApp, inspect.isfunction)
-                  if getattr(WinFlowApp, name) is fn]
-        mac_helpers = set()
-        for name, obj in vars(flow).items():
-            if inspect.isfunction(obj) and obj.__module__ == "flow":
-                try:
-                    src = inspect.getsource(obj)
-                except (OSError, TypeError):
-                    continue
-                if any(f"import {m}" in src or f"from {m}" in src for m in self.MAC_MODULES):
-                    mac_helpers.add(name)
+MAC_MODULES = frozenset({
+    "objc", "AppKit", "Foundation", "Quartz", "Cocoa", "ApplicationServices",
+    "CoreFoundation", "AVFoundation", "PyObjCTools", "CoreAudio", "HIServices",
+    "LaunchServices", "CoreServices", "ScreenCaptureKit", "Security", "WebKit",
+})
+# NSWorkspace, CGEventPost, AXUIElementCopyAttributeValue, kAXFocusedUIElement…,
+# plus sounddevice's macOS-only extra settings (sd.CoreAudioSettings).
+MAC_NAME = re.compile(r"^(?:NS|CG|AX|CF|kAX|kCG|kCF)[A-Z][A-Za-z]|^CoreAudio")
+# macOS command-line tools flow.py could shell out to.
+MAC_COMMANDS = frozenset({"osascript", "pbcopy", "pbpaste", "afplay", "afconvert",
+                          "launchctl", "pmset", "tccutil", "codesign", "ioreg",
+                          "sw_vers", "system_profiler"})
+MAC_PATH_PREFIXES = ("/usr/bin/", "/System/", "/Library/", "/Applications/")
+
+
+def _assigned_attrs(fn, target: str) -> set[str]:
+    """Names `fn` assigns as `<target>.<name> = …` (what an install() patches)."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
+    out = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for t in targets:
+                if (isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name)
+                        and t.value.id == target):
+                    out.add(t.attr)
+    return out
+
+
+def _top_level_names(tree: ast.Module) -> set[str]:
+    """Every name flow.py binds at module level (defs, classes, assignments,
+    imports), including inside top-level if/try/with blocks."""
+    names: set[str] = set()
+
+    def visit(stmts):
+        for node in stmts:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for t in targets:
+                    for n in ast.walk(t):
+                        if isinstance(n, ast.Name):
+                            names.add(n.id)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for a in node.names:
+                    names.add((a.asname or a.name).split(".")[0])
+            elif isinstance(node, ast.If):
+                visit(node.body)
+                visit(node.orelse)
+            elif isinstance(node, ast.Try):
+                visit(node.body)
+                for h in node.handlers:
+                    visit(h.body)
+                visit(node.orelse)
+                visit(node.finalbody)
+            elif isinstance(node, ast.With):
+                visit(node.body)
+    visit(tree.body)
+    return names
+
+
+class MacReach:
+    """A call graph over flow.py's own functions, built from its AST.
+
+    Edges: a bare name that is a flow function (or a flow class: then all of
+    its methods), and self.<name> inside a class (inside FlowApp resolved
+    through WinFlowApp, so a Windows override cuts the edge). A rebound name
+    is a dead end — the Windows build replaced it."""
+
+    def __init__(self, source: str, rebound, flowapp_impl=None):
+        self.tree = ast.parse(source)
+        self.rebound = frozenset(rebound)
+        self.flowapp_impl = flowapp_impl        # name -> qualname actually run, or None
+        self.funcs: dict[str, ast.AST] = {}
+        self.classes: set[str] = set()
+        for node in self.tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.funcs[node.name] = node
+            elif isinstance(node, ast.ClassDef):
+                self.classes.add(node.name)
+                for b in node.body:
+                    if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        self.funcs[f"{node.name}.{b.name}"] = b
+        self.mac_globals = self._module_level_mac_names()
+
+    def _import_time_nodes(self):
+        """Every node that runs when flow.py is imported (not function bodies)."""
+        stack = list(self.tree.body)
+        while stack:
+            node = stack.pop()
+            yield node
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            stack.extend(ast.iter_child_nodes(node))
+
+    def _module_level_mac_names(self) -> dict[str, str]:
+        """Names flow.py binds at import time from a macOS module (guarded by
+        try/if or not): using one is using macOS."""
+        out: dict[str, str] = {}
+        for node in self._import_time_nodes():
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name.split(".")[0] in MAC_MODULES:
+                        out[(a.asname or a.name).split(".")[0]] = a.name
+            elif isinstance(node, ast.ImportFrom):
+                if (node.module or "").split(".")[0] in MAC_MODULES:
+                    for a in node.names:
+                        out[a.asname or a.name] = node.module
+        return out
+
+    def unguarded_mac_imports(self) -> list[str]:
+        """macOS imports that run when flow.py is imported, outside a try: they
+        would stop flow.py from importing on Windows at all."""
         problems = []
-        for name in reused:
-            src = textwrap.dedent(inspect.getsource(getattr(flow.FlowApp, name)))
-            tree = ast.parse(src)
-            for node in ast.walk(tree):
-                if isinstance(node, (ast.Import, ast.ImportFrom)):
-                    mod = node.module if isinstance(node, ast.ImportFrom) else node.names[0].name
-                    if (mod or "").split(".")[0] in self.MAC_MODULES:
-                        problems.append(f"FlowApp.{name} imports {mod}")
-                if isinstance(node, ast.Name) and node.id in mac_helpers \
-                        and node.id not in platform_bind.REBOUND:
-                    problems.append(f"FlowApp.{name} calls flow.{node.id} (macOS-only, not rebound)")
-        self.assertEqual(sorted(set(problems)), [])
+
+        def visit(stmts, guarded):
+            for node in stmts:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if isinstance(node, ast.Try):
+                    visit(node.body, True)
+                    for h in node.handlers:
+                        visit(h.body, guarded)
+                    visit(node.orelse, guarded)
+                    visit(node.finalbody, guarded)
+                elif isinstance(node, (ast.If, ast.With, ast.ClassDef)):
+                    visit(node.body, guarded)
+                    visit(getattr(node, "orelse", []), guarded)
+                elif isinstance(node, (ast.Import, ast.ImportFrom)) and not guarded:
+                    mods = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                            else [node.module or ""])
+                    problems.extend(f"line {node.lineno}: import {m}" for m in mods
+                                    if m.split(".")[0] in MAC_MODULES)
+        visit(self.tree.body, False)
+        return problems
+
+    def mac_uses(self, qual: str) -> list[str]:
+        out = set()
+        for n in ast.walk(self.funcs[qual]):
+            if isinstance(n, ast.Import):
+                out |= {f"import {a.name}" for a in n.names
+                        if a.name.split(".")[0] in MAC_MODULES}
+            elif isinstance(n, ast.ImportFrom):
+                if (n.module or "").split(".")[0] in MAC_MODULES:
+                    out.add(f"from {n.module} import …")
+            elif isinstance(n, ast.Name):
+                if MAC_NAME.match(n.id):
+                    out.add(n.id)
+                elif n.id in self.mac_globals and n.id not in self.rebound:
+                    out.add(f"{n.id} (from {self.mac_globals[n.id]})")
+            elif isinstance(n, ast.Attribute) and MAC_NAME.match(n.attr):
+                out.add("." + n.attr)
+            elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                v = n.value.strip()
+                if v in MAC_COMMANDS or v.startswith(MAC_PATH_PREFIXES):
+                    out.add(repr(v))
+        return sorted(out)
+
+    def methods_of(self, cls: str) -> list[str]:
+        return [k for k in self.funcs if k.startswith(cls + ".")]
+
+    def _edges(self, qual: str):
+        cls = qual.split(".", 1)[0] if "." in qual else None
+        for n in ast.walk(self.funcs[qual]):
+            if (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+                    and n.value.id in ("self", "cls") and cls is not None):
+                if cls == "FlowApp" and self.flowapp_impl is not None:
+                    target = self.flowapp_impl(n.attr)
+                else:
+                    target = f"{cls}.{n.attr}"
+                if target in self.funcs:
+                    yield target
+            elif isinstance(n, ast.Name) and n.id not in self.rebound:
+                if n.id in self.funcs:
+                    yield n.id
+                elif n.id in self.classes and n.id != "FlowApp":
+                    yield from self.methods_of(n.id)
+
+    def reach(self, seeds) -> dict:
+        """qualname -> the function it was reached from (None for a seed)."""
+        seen = {s: None for s in seeds if s in self.funcs}
+        todo = list(seen)
+        while todo:
+            q = todo.pop()
+            for e in self._edges(q):
+                if e not in seen:
+                    seen[e] = q
+                    todo.append(e)
+        return seen
+
+    @staticmethod
+    def chain(seen, qual) -> str:
+        path = [qual]
+        while seen.get(path[-1]) is not None and len(path) < 12:
+            path.append(seen[path[-1]])
+        return " <- ".join(path)
+
+
+def _windows_rebound() -> set[str]:
+    return (set(platform_bind.REBOUND) | _assigned_attrs(hotkeys.install, "f")
+            | _assigned_attrs(platform_bind.install, "f"))
+
+
+def _flowapp_impl(name: str):
+    """The qualname of the FlowApp method a WinFlowApp really runs for
+    `name`, or None when the Windows build overrides it."""
+    from frutflow_win.app import WinFlowApp
+    fn = inspect.getattr_static(WinFlowApp, name, None)
+    if inspect.isfunction(fn) and fn.__module__ == "flow":
+        return fn.__qualname__
+    return None
+
+
+def _windows_seeds(reach: MacReach) -> set[str]:
+    """Where the Windows build enters flow.py: every FlowApp method WinFlowApp
+    inherits, every FlowApp method it calls through super(), and every flow
+    function or class the Windows package names as flow.<name>."""
+    from frutflow_win.app import WinFlowApp
+    seeds = {fn.__qualname__ for n, fn in inspect.getmembers(flow.FlowApp, inspect.isfunction)
+             if getattr(WinFlowApp, n) is fn and fn.__module__ == "flow"}
+    app_tree = ast.parse((WIN_PKG / "app.py").read_text(encoding="utf-8"))
+    for node in ast.walk(app_tree):
+        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name) and node.value.func.id == "super"):
+            seeds.add(f"FlowApp.{node.attr}")
+    for path in WIN_PKG.rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                    and node.value.id == "flow" and node.attr not in reach.rebound):
+                if node.attr in reach.funcs:
+                    seeds.add(node.attr)
+                elif node.attr in reach.classes and node.attr != "FlowApp":
+                    seeds.update(reach.methods_of(node.attr))
+    return seeds
+
+
+class SharedCodeStaysPortable(unittest.TestCase):
+    """The flow.py code the Windows build runs must not reach a macOS API that
+    platform_bind doesn't rebind — a Mac-side edit would otherwise break the
+    Windows build silently, and nobody here can run it on Windows."""
+
+    def test_every_rebound_name_exists_in_flow(self):
+        # Checked against flow.py's source, i.e. as it is BEFORE install() ran:
+        # a renamed helper would otherwise just be re-added under its old name
+        # by install(), and the Windows build would quietly run the Mac one.
+        defined = _top_level_names(ast.parse(FLOW_SOURCE))
+        self.assertEqual(sorted(_windows_rebound() - defined), [],
+                         "platform_bind / hotkeys rebind names flow.py no longer defines")
+
+    def test_rebound_lists_every_function_install_replaces(self):
+        tree = ast.parse(FLOW_SOURCE)
+        flow_funcs = {n.name for n in tree.body
+                      if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        replaced = _assigned_attrs(platform_bind.install, "f") & flow_funcs
+        self.assertEqual(sorted(replaced - set(platform_bind.REBOUND)), [],
+                         "add these to platform_bind.REBOUND")
+
+    def test_flow_imports_without_macos(self):
+        self.assertEqual(MacReach(FLOW_SOURCE, ()).unguarded_mac_imports(), [])
+
+    def test_code_reachable_from_windows_never_touches_macos(self):
+        reach = MacReach(FLOW_SOURCE, _windows_rebound(), _flowapp_impl)
+        seeds = _windows_seeds(reach)
+        self.assertGreater(len(seeds), 20)          # the walk really starts somewhere
+        seen = reach.reach(seeds)
+        for must in ("FlowApp._process", "FlowApp.__init__", "clean", "Recorder.start"):
+            self.assertIn(must, seen)
+        problems = [f"{MacReach.chain(seen, q)}: {', '.join(uses)}"
+                    for q in sorted(seen) if (uses := reach.mac_uses(q))]
+        self.assertEqual(problems, [], "\n" + "\n".join(problems))
+
+    def test_the_walk_finds_macos_use_down_a_call_chain(self):
+        # The guard itself: a Mac call two hops down, a module-level Mac import
+        # and a Mac tool are caught; a rebound helper and an override are not.
+        src = textwrap.dedent('''
+            try:
+                from AppKit import NSPasteboard
+            except ImportError:
+                NSPasteboard = None
+            import Quartz
+
+            def _beep():
+                import subprocess
+                subprocess.run(["afplay", "x.aiff"])
+
+            def _deep():
+                return Quartz.CGEventSourceCreate(0)
+
+            def _middle():
+                return _deep()
+
+            def _clip():
+                return NSPasteboard
+
+            def _rebound_helper():
+                from Cocoa import NSWorkspace
+
+            class FlowApp:
+                def reused(self):
+                    _middle()
+                    _clip()
+                    _beep()
+                    _rebound_helper()
+                    self.overridden()
+
+                def overridden(self):
+                    import objc
+        ''')
+        r = MacReach(src, {"_rebound_helper"},
+                     lambda name: None if name == "overridden" else f"FlowApp.{name}")
+        seen = r.reach({"FlowApp.reused"})
+        self.assertEqual({q for q in seen if r.mac_uses(q)}, {"_deep", "_clip", "_beep"})
+        self.assertNotIn("FlowApp.overridden", seen)
+        self.assertNotIn("_rebound_helper", seen)
+        self.assertEqual(r.unguarded_mac_imports(), ["line 6: import Quartz"])
 
 
 class ModelPins(unittest.TestCase):
@@ -257,6 +702,120 @@ class Chunking(unittest.TestCase):
             self.assertLess(float(np.abs(p[-400:]).max()), 1e-6)
 
 
+class HudLevel(unittest.TestCase):
+    """The HUD's waveform needs flow.Recorder to offer the live level:
+    current_level() (today), .level (older flow.py) or the recorded blocks."""
+
+    def test_real_recorder_offers_current_level(self):
+        import numpy as np
+        from frutflow_win.meter import recorder_level
+        try:
+            rec = flow.Recorder()
+        except ImportError as e:                         # pragma: no cover
+            self.skipTest(f"sounddevice missing: {e}")
+        self.assertTrue(callable(getattr(rec, "current_level", None)),
+                        "flow.Recorder.current_level() is gone: the Windows HUD "
+                        "waveform falls back to older sources — update meter.py")
+        rec.recording = True
+        block = np.full((512, 1), 0.1, np.float32)
+        rec._callback(block, len(block), None, None)
+        self.assertAlmostEqual(rec.current_level(), 0.1, places=3)
+        self.assertAlmostEqual(recorder_level(rec), 0.1, places=3,
+                               msg="the Windows HUD waveform reads no level from "
+                                   "flow.Recorder")
+        rec.recording = False
+        self.assertEqual(recorder_level(rec), 0.0)       # nothing recording: flat
+
+    def test_sources_in_order_and_none_is_an_error(self):
+        from types import SimpleNamespace
+        import numpy as np
+        from frutflow_win.meter import recorder_level
+        loud = np.full((256, 1), 0.2, np.float32)
+        both = SimpleNamespace(current_level=lambda: 0.4, level=0.3, _frames=[loud])
+        self.assertAlmostEqual(recorder_level(both), 0.4)
+        self.assertAlmostEqual(recorder_level(SimpleNamespace(level=0.3, _frames=[loud])), 0.3)
+        self.assertAlmostEqual(recorder_level(SimpleNamespace(_frames=[loud])), 0.2, places=5)
+        self.assertEqual(recorder_level(SimpleNamespace(_frames=[])), 0.0)
+        self.assertEqual(recorder_level(SimpleNamespace(current_level=lambda: float("nan"))), 0.0)
+        with self.assertRaises(LookupError):
+            recorder_level(SimpleNamespace())
+
+
+class BlockedPaste(unittest.TestCase):
+
+    def _patched(self, sent=None, blocked=None):
+        calls = []
+
+        def fake_send(inputs):
+            calls.append(len(inputs))
+            return len(inputs) if sent is None else sent
+        return calls, [
+            mock.patch.object(winplat, "paste_blocked_reason", return_value=blocked),
+            mock.patch.object(winplat, "_held_modifiers", return_value=[]),
+            mock.patch.object(winplat, "_key_input", side_effect=lambda vk, up=False: (vk, up)),
+            mock.patch.object(winplat, "_send", side_effect=fake_send),
+        ]
+
+    def _run(self, **kw):
+        calls, patches = self._patched(**kw)
+        for p in patches:
+            p.start()
+        try:
+            return winplat.send_paste(), calls
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_delivered_paste_is_true(self):
+        self.assertEqual(self._run(), (True, [4]))
+
+    def test_short_send_is_false(self):
+        self.assertEqual(self._run(sent=2), (False, [4]))
+        self.assertEqual(self._run(sent=0), (False, [4]))
+
+    def test_secure_desktop_or_admin_window_is_false_without_sending(self):
+        self.assertEqual(self._run(blocked="the focused app runs as administrator"),
+                         (False, []))
+
+    def test_blocked_reason_checks_desktop_then_integrity(self):
+        with mock.patch.object(winplat, "on_secure_desktop", return_value=True):
+            self.assertIn("secure desktop", winplat.paste_blocked_reason())
+        with mock.patch.object(winplat, "on_secure_desktop", return_value=False), \
+                mock.patch.object(winplat, "foreground_elevated", return_value=True):
+            self.assertIn("administrator", winplat.paste_blocked_reason())
+        with mock.patch.object(winplat, "on_secure_desktop", side_effect=OSError), \
+                mock.patch.object(winplat, "foreground_elevated", return_value=True):
+            self.assertIsNone(winplat.paste_blocked_reason())      # unsure: try it
+
+
+@unittest.skipUnless(importlib.util.find_spec("PySide6"), "needs PySide6 (Windows CI)")
+class CleanupSetting(unittest.TestCase):
+    """Settings ▸ Model ▸ Cleanup mirrors the Mac: None · Basic · Light · Full,
+    Light and Full both being cleanup "local" with local_repair_strength."""
+
+    def test_current_value_shows_light_or_full(self):
+        from frutflow_win.ui.settings import _cleanup_choice
+        self.assertEqual(_cleanup_choice({"cleanup": "none"}), "none")
+        self.assertEqual(_cleanup_choice({"cleanup": "basic"}), "basic")
+        self.assertEqual(_cleanup_choice({"cleanup": "local"}), "full")
+        self.assertEqual(_cleanup_choice({"cleanup": "local",
+                                          "local_repair_strength": "light"}), "light")
+        self.assertEqual(_cleanup_choice({"cleanup": "local",
+                                          "local_repair_strength": "full"}), "full")
+
+    def test_choosing_saves_cleanup_and_strength(self):
+        from frutflow_win.ui.settings import SettingsWindow
+        for choice, want in (("light", [("local_repair_strength", "light"), ("cleanup", "local")]),
+                             ("full", [("local_repair_strength", "full"), ("cleanup", "local")]),
+                             ("basic", [("cleanup", "basic")]),
+                             ("none", [("cleanup", "none")])):
+            saved = []
+            fake = mock.Mock()
+            fake._save = lambda k, v: saved.append((k, v))
+            SettingsWindow._apply_cleanup(fake, choice)
+            self.assertEqual(saved, want, choice)
+
+
 class SharedTextHelpers(unittest.TestCase):
 
     def test_grapheme_count_never_overcounts(self):
@@ -265,6 +824,16 @@ class SharedTextHelpers(unittest.TestCase):
         self.assertEqual(f("é"), 1)                      # decomposed é
         self.assertEqual(f("👍🏽"), 1)                           # emoji + skin tone
         self.assertEqual(f("👨‍👩‍👧"), 1)              # ZWJ family
+
+    def test_stop_hang_diagnostics_log_python_stacks_only(self):
+        self.assertIs(flow._stop_hang_diagnostics, platform_bind._stop_hang_diagnostics)
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), \
+                mock.patch("subprocess.run") as run:
+            flow._stop_hang_diagnostics()
+        run.assert_not_called()                          # no /usr/bin/sample
+        self.assertIn("thread stacks while the microphone stop hangs", out.getvalue())
+        self.assertIn("--- thread MainThread", out.getvalue())
 
     def test_relative_time_dates_work_with_windows_strftime(self):
         import time
