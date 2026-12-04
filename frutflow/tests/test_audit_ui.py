@@ -1,0 +1,614 @@
+"""Regression tests for the audited UI defects: Settings, History, Transcribe,
+Onboarding and FlowApp._transcribe_path.
+
+Every on-disk path flow.py writes is pointed at a temp dir first, so the real
+~/.flowdictate is never touched. Nothing here writes the general pasteboard
+(Copy is exercised only through its "Copied" feedback), runs a modal alert, or
+opens System Settings: those calls are patched out. The AppKit tests build
+real controllers offscreen and are skipped where Cocoa is unavailable.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from contextlib import ExitStack, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import flow  # noqa: E402
+
+try:
+    from Cocoa import NSApplication, NSDate, NSPasteboard, NSRunLoop
+    HAVE_COCOA = True
+except Exception:  # noqa: BLE001
+    HAVE_COCOA = False
+
+SR = flow.SAMPLE_RATE
+
+
+def _spin(seconds=0.05):
+    """Let queued main-queue blocks and timers run."""
+    NSRunLoop.currentRunLoop().runUntilDate_(
+        NSDate.dateWithTimeIntervalSinceNow_(seconds))
+
+
+class _TempHome:
+    """Point every path flow.py persists to at a temp dir."""
+
+    def __init__(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self._stack = ExitStack()
+
+    def __enter__(self):
+        for name in ("CONFIG_DIR",):
+            self._stack.enter_context(mock.patch.object(flow, name, self.dir))
+        for name, fname in (("CONFIG_PATH", "config.json"),
+                            ("HISTORY_PATH", "history.json"),
+                            ("STATS_PATH", "stats.json"),
+                            ("CORRECTIONS_PATH", "corrections.json"),
+                            ("CORRECTION_EXAMPLES_PATH", "correction_examples.json"),
+                            ("VOCAB_PATH", "vocab.json")):
+            self._stack.enter_context(
+                mock.patch.object(flow, name, self.dir / fname))
+        return self
+
+    def __exit__(self, *exc):
+        self._stack.close()
+        self._tmp.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# FlowApp._transcribe_path: pieces, lock released between them, cancel
+# ---------------------------------------------------------------------------
+class FilePiecesTests(unittest.TestCase):
+    def test_short_file_is_one_piece(self):
+        audio = np.ones(SR * 30, dtype=np.float32)
+        pieces = flow.FlowApp._file_pieces(audio)
+        self.assertEqual(len(pieces), 1)
+        self.assertEqual(len(pieces[0]), len(audio))
+
+    def test_long_file_is_cut_at_the_quiet_moment_and_covers_everything(self):
+        rng = np.random.default_rng(1)
+        audio = (rng.standard_normal(SR * 300) * 0.3).astype(np.float32)
+        quiet = int(86.0 * SR)
+        audio[quiet:quiet + SR // 2] = 0.0          # a pause 86 s in
+        pieces = flow.FlowApp._file_pieces(audio)
+        self.assertGreater(len(pieces), 2)
+        self.assertEqual(sum(len(p) for p in pieces), len(audio))
+        first = len(pieces[0]) / SR
+        self.assertTrue(86.0 <= first <= 86.5, first)
+        for p in pieces:
+            self.assertLessEqual(len(p) / SR, 100.0 + 1e-6)
+
+
+class TranscribePathTests(unittest.TestCase):
+    def _app(self, calls):
+        app = flow.FlowApp.__new__(flow.FlowApp)
+        app.cfg = {**flow.DEFAULT_CONFIG, "learn_vocab": False}
+        app._transcribe_lock = threading.Lock()
+        test = self
+
+        class _Tr:
+            def transcribe(self, audio, prompt=None, hotwords=None):
+                # The lock is held for exactly one piece at a time.
+                test.assertTrue(app._transcribe_lock.locked())
+                calls.append(len(audio))
+                return f"part{len(calls)}"
+        app.transcriber = _Tr()
+        return app
+
+    def _run(self, app, seconds, **kw):
+        audio = np.ones(int(SR * seconds), dtype=np.float32) * 0.1
+        with mock.patch.object(flow, "_load_audio_file", return_value=audio), \
+                mock.patch.object(flow, "clean", side_effect=lambda t, c, **k: t), \
+                mock.patch.object(flow.time, "sleep"):
+            return app._transcribe_path("/x/a.m4a", **kw)
+
+    def test_long_file_releases_the_lock_between_pieces(self):
+        calls, seen = [], []
+        app = self._app(calls)
+
+        def progress(i, n):
+            # Between pieces nothing holds the GPU lock: a dictation can run.
+            seen.append((i, n, app._transcribe_lock.locked()))
+        text, err = self._run(app, 400, progress=progress)
+        self.assertIsNone(err)
+        self.assertGreater(len(calls), 3)
+        self.assertEqual(text, " ".join(f"part{i + 1}" for i in range(len(calls))))
+        self.assertEqual([s[0] for s in seen], list(range(1, len(calls) + 1)))
+        self.assertFalse(any(s[2] for s in seen))
+
+    def test_cancel_stops_between_pieces(self):
+        calls = []
+        app = self._app(calls)
+        cancel = threading.Event()
+
+        def progress(i, n):
+            if i == 2:
+                cancel.set()
+        text, err = self._run(app, 400, cancel=cancel, progress=progress)
+        self.assertIsNone(text)
+        self.assertEqual(err, "Cancelled.")
+        self.assertEqual(len(calls), 1)
+
+    def test_short_file_is_one_call_without_progress(self):
+        calls, seen = [], []
+        app = self._app(calls)
+        text, err = self._run(app, 20, progress=lambda i, n: seen.append(i))
+        self.assertEqual((text, err), ("part1", None))
+        self.assertEqual(seen, [])
+
+
+# ---------------------------------------------------------------------------
+# AppKit controllers
+# ---------------------------------------------------------------------------
+@unittest.skipUnless(HAVE_COCOA, "needs AppKit")
+class _CocoaCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        NSApplication.sharedApplication().setActivationPolicy_(2)  # no Dock icon
+
+    def setUp(self):
+        self.home = _TempHome().__enter__()
+        self.addCleanup(self.home.__exit__, None, None, None)
+        # Never open System Settings / Finder from a test.
+        p = mock.patch.object(flow.subprocess, "Popen")
+        self.popen = p.start()
+        self.addCleanup(p.stop)
+
+
+class _FakeApp:
+    def __init__(self, **cfg):
+        self.cfg = {**flow.DEFAULT_CONFIG, **cfg}
+        self.hotkey_name = self.cfg["hotkey"]
+        self.transcriber = None
+        self._transcribe_lock = threading.Lock()
+        self.preloads = 0
+        self.hotkeys = []
+        self._history_ctrl = None
+
+    def request_repair_preload(self):
+        self.preloads += 1
+
+    def apply_hotkey(self, name):
+        self.hotkeys.append(name)
+        self.hotkey_name = name
+        return True
+
+    def _invalidate_popover(self):
+        pass
+
+
+def _parakeet(language="en", model="mlx-community/parakeet-tdt-0.6b-v2"):
+    tr = flow.ParakeetTranscriber.__new__(flow.ParakeetTranscriber)
+    tr.language, tr.model_name = language, model
+    return tr
+
+
+def _whisper(language=None):
+    tr = flow.LocalTranscriber.__new__(flow.LocalTranscriber)
+    tr.language = language
+    return tr
+
+
+class SettingsTests(_CocoaCase):
+    def _ctrl(self, app=None):
+        app = app or _FakeApp()
+        with redirect_stdout(io.StringIO()):
+            ctrl = flow._settings_controller_class().alloc().initWithApp_(app)
+        self.addCleanup(ctrl._win.close)
+        return ctrl, app
+
+    @staticmethod
+    def _seg_labels(seg):
+        return [str(seg.labelForSegment_(i)) for i in range(seg.segmentCount())]
+
+    # -- 1. config.json that can't be read ------------------------------------
+    def test_failed_save_warns_once_and_reset_backs_up_and_writes(self):
+        flow.CONFIG_PATH.write_text('{"mode": "hold",}')        # trailing comma
+        ctrl, app = self._ctrl()
+        cls = type(ctrl)
+        with mock.patch.object(cls, "_config_not_saved") as warn, \
+                redirect_stdout(io.StringIO()):
+            ctrl._save("play_sounds", False)
+        warn.assert_called_once_with()
+        self.assertFalse(app.cfg["play_sounds"])              # live this session
+        reason, can_reset = ctrl._config_problem()
+        self.assertTrue(can_reset)
+        self.assertIn("line 1", reason)
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(ctrl._reset_config_file())
+        backups = list(flow.CONFIG_DIR.glob("config.json.bak-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(), '{"mode": "hold",}')
+        saved = json.loads(flow.CONFIG_PATH.read_text())
+        self.assertIs(saved["play_sounds"], False)
+        self.assertEqual(set(saved), set(flow.DEFAULT_CONFIG))
+        # …and from now on changes are kept.
+        with mock.patch.object(cls, "_config_not_saved") as warn:
+            ctrl._save("show_hud", True)
+        warn.assert_not_called()
+        self.assertIs(json.loads(flow.CONFIG_PATH.read_text())["show_hud"], True)
+
+    def test_unreadable_config_alert_is_shown_once(self):
+        flow.CONFIG_PATH.write_text("{oops")
+        ctrl, _app = self._ctrl()
+        shown = []
+
+        class _Alert:
+            @classmethod
+            def alloc(cls):
+                return cls()
+
+            def init(self):
+                return self
+
+            def setMessageText_(self, t):
+                shown.append(t)
+
+            def setInformativeText_(self, t):
+                pass
+
+            def addButtonWithTitle_(self, t):
+                pass
+
+            def runModal(self):
+                return 1002                                    # Not Now
+
+        # NSAlert is bound in the factory's closure; swap it through the
+        # function's closure cell for the duration of the test.
+        fn = type(ctrl).__dict__["_config_not_saved"]
+        fn = getattr(fn, "__wrapped__", None) or getattr(fn, "callable", fn)
+        cell = dict(zip(fn.__code__.co_freevars, fn.__closure__))["NSAlert"]
+        old = cell.cell_contents
+        cell.cell_contents = _Alert
+        try:
+            with redirect_stdout(io.StringIO()):
+                ctrl._save("play_sounds", False)
+                ctrl._save("show_hud", True)
+        finally:
+            cell.cell_contents = old
+        self.assertEqual(shown, ["config.json can't be read, so changes won't be kept"])
+
+    # -- 2. hotkey capture ------------------------------------------------------
+    CMD_L_DOWN = (1 << 20) | 0x08
+    SHIFT_L_DOWN = (1 << 17) | 0x02
+    ALT_R_DOWN = (1 << 19) | 0x40
+
+    def test_cmd_w_while_listening_binds_nothing(self):
+        ctrl, app = self._ctrl()
+        ctrl._start_hotkey_capture()
+        ctrl._hotkey_capture_step(12, 55, self.CMD_L_DOWN)     # ⌘ down
+        ctrl._hotkey_capture_step(10, 13, self.CMD_L_DOWN)     # W
+        _spin()
+        self.assertEqual(app.hotkeys, [])
+        self.assertIsNone(ctrl._hotkey_capture_monitor)
+        self.assertEqual(str(ctrl._hotkey_value_label.stringValue()),
+                         "Shortcut ignored")
+
+    def test_two_modifiers_together_are_a_shortcut(self):
+        ctrl, app = self._ctrl()
+        ctrl._start_hotkey_capture()
+        ctrl._hotkey_capture_step(12, 55, self.CMD_L_DOWN)
+        ctrl._hotkey_capture_step(12, 56, self.CMD_L_DOWN | self.SHIFT_L_DOWN)
+        _spin()
+        self.assertEqual(app.hotkeys, [])
+
+    def test_right_option_binds_on_release_without_asking(self):
+        ctrl, app = self._ctrl()
+        cls = type(ctrl)
+        with mock.patch.object(cls, "_confirm_modifier_hotkey") as ask, \
+                redirect_stdout(io.StringIO()):
+            ctrl._start_hotkey_capture()
+            ctrl._hotkey_capture_step(12, 61, self.ALT_R_DOWN)
+            self.assertEqual(app.hotkeys, [])                   # not on press
+            ctrl._hotkey_capture_step(12, 61, 0)
+            _spin()
+        ask.assert_not_called()
+        self.assertEqual(app.hotkeys, ["alt_r"])
+
+    def test_plain_command_needs_confirmation(self):
+        ctrl, app = self._ctrl()
+        cls = type(ctrl)
+        for answer, expected in ((False, []), (True, ["cmd_l"])):
+            with mock.patch.object(cls, "_confirm_modifier_hotkey",
+                                   return_value=answer) as ask, \
+                    redirect_stdout(io.StringIO()):
+                ctrl._start_hotkey_capture()
+                ctrl._hotkey_capture_step(12, 55, self.CMD_L_DOWN)
+                ctrl._hotkey_capture_step(12, 55, 0)
+                _spin()
+            ask.assert_called_once_with("cmd_l")
+            self.assertEqual(app.hotkeys, expected)
+
+    def test_typing_key_still_refused_and_function_key_binds(self):
+        ctrl, app = self._ctrl()
+        with redirect_stdout(io.StringIO()):
+            ctrl._start_hotkey_capture()
+            ctrl._hotkey_capture_step(10, 0, 0)                 # "A"
+            self.assertIsNotNone(ctrl._hotkey_capture_monitor)  # still listening
+            ctrl._hotkey_capture_step(10, 105, 1 << 23)         # F13
+        self.assertEqual(app.hotkeys, ["vk:105"])
+
+    # -- 3. Grant asks macOS first ----------------------------------------------
+    def test_grant_prompts_before_opening_the_pane(self):
+        ctrl, _app = self._ctrl()
+        order = []
+        with mock.patch.object(flow, "_prompt_permission",
+                               side_effect=lambda k: order.append(("prompt", k))):
+            self.popen.side_effect = lambda argv: order.append(("open", argv[-1]))
+            for key in ("ax", "input"):
+                btn = ctrl._perm_rows[key]["button"]
+                ctrl.permClicked_(btn)
+        self.assertEqual([o[0] for o in order], ["prompt", "open", "prompt", "open"])
+        self.assertEqual([o[1] for o in order if o[0] == "prompt"], ["ax", "input"])
+
+    # -- 9. Model pane shows what runs --------------------------------------------
+    def test_model_pane_shows_fallback_engine_and_other_language(self):
+        app = _FakeApp(transcribe_backend="parakeet", language="de")
+        app.transcriber = _whisper("de")
+        ctrl, app = self._ctrl(app)
+        engine = [v for v in ctrl._seg_meta.values()
+                  if v[2] == "apply_backend"]
+        seg = next(s for s in ctrl._panes["Model"].subviews()[0].subviews()
+                   if hasattr(s, "segmentCount") and s.segmentCount() == 2
+                   and str(s.labelForSegment_(1)) == "Whisper")
+        self.assertTrue(engine)
+        self.assertEqual(seg.selectedSegment(), 1)              # Whisper runs
+        self.assertEqual(self._seg_labels(ctrl._lang_seg),
+                         ["Auto", "English", "Español", "Deutsch"])
+        self.assertEqual(ctrl._lang_seg.selectedSegment(), 3)
+        self.assertEqual(app.cfg["language"], "de")             # untouched
+        self.assertEqual(str(ctrl._model_note.stringValue()),
+                         ctrl.MODEL_NOTE_DEFAULT)
+
+    # -- 10. restart note follows the value -----------------------------------------
+    def test_restart_note_clears_when_value_is_back_to_running(self):
+        app = _FakeApp(transcribe_backend="parakeet", language="en")
+        app.transcriber = _parakeet("en")
+        ctrl, app = self._ctrl(app)
+        note = ctrl._model_note
+        with redirect_stdout(io.StringIO()):
+            ctrl.apply_backend("local")
+            self.assertIn("Restart", str(note.stringValue()))
+            ctrl.apply_backend("parakeet")
+            self.assertEqual(str(note.stringValue()), ctrl.MODEL_NOTE_DEFAULT)
+            ctrl.apply_language("auto")                         # needs v3
+            self.assertIn("Restart", str(note.stringValue()))
+            ctrl.apply_pkmodel("v2")                            # back to v2 + en
+            self.assertEqual(str(note.stringValue()), ctrl.MODEL_NOTE_DEFAULT)
+
+    def test_language_change_on_running_v3_needs_no_restart(self):
+        app = _FakeApp(language="en",
+                       parakeet_model="mlx-community/parakeet-tdt-0.6b-v3")
+        app.transcriber = _parakeet("en", "mlx-community/parakeet-tdt-0.6b-v3")
+        ctrl, app = self._ctrl(app)
+        with redirect_stdout(io.StringIO()):
+            ctrl.apply_language("es")
+        self.assertEqual(str(ctrl._model_note.stringValue()),
+                         ctrl.MODEL_NOTE_DEFAULT)
+
+    # -- 10. tag tables do not grow on rebuild ----------------------------------------
+    def test_rebuilding_apps_and_corrections_does_not_grow_tables(self):
+        ctrl, _app = self._ctrl()
+        sizes = lambda: (len(ctrl._switch_meta), len(ctrl._seg_meta),  # noqa: E731
+                         len(ctrl._profile_rows), len(ctrl._correction_edit_rows))
+        before = sizes()
+        for _ in range(3):
+            ctrl._show_pane("Apps")
+            ctrl._show_pane("Corrections")
+        self.assertEqual(sizes(), before)
+
+    # -- 10. cleanup model status -----------------------------------------------------
+    def _wait_prep(self, ctrl):
+        for _ in range(100):
+            t = ctrl._cleanup_thread
+            if t is None:
+                return
+            t.join(0.05)
+            _spin(0.02)
+        self.fail("cleanup model preparation did not finish")
+
+    def test_cleanup_model_download_failure_is_shown_with_retry(self):
+        ctrl, app = self._ctrl()
+        lbl, retry = ctrl._cleanup_views["Model"]
+        fake_utils = types.SimpleNamespace(
+            _download=mock.Mock(side_effect=OSError("network is down")))
+        with mock.patch.object(flow, "needs_local_model", return_value=True), \
+                mock.patch.object(flow, "_LOCAL_REPAIRER", None), \
+                mock.patch.object(flow, "_hf_cached_snapshot", return_value=None), \
+                mock.patch.dict(sys.modules, {"mlx_lm.utils": fake_utils}), \
+                redirect_stdout(io.StringIO()):
+            ctrl.apply_cleanup("light")
+            self.assertIn("Downloading", str(lbl.stringValue()))
+            self._wait_prep(ctrl)
+        self.assertIn("Couldn't download the on-device model: network is down",
+                      str(lbl.stringValue()))
+        self.assertFalse(retry.isHidden())
+        self.assertEqual(app.preloads, 0)
+
+        loaded = types.SimpleNamespace(repo_id="x")
+        fake_utils = types.SimpleNamespace(_download=mock.Mock())
+        with mock.patch.object(flow, "needs_local_model", return_value=True), \
+                mock.patch.object(flow, "_LOCAL_REPAIRER", None), \
+                mock.patch.object(flow, "_hf_cached_snapshot", return_value=None), \
+                mock.patch.object(flow, "_get_local_repairer",
+                                  return_value=loaded) as get, \
+                mock.patch.dict(sys.modules, {"mlx_lm.utils": fake_utils}), \
+                redirect_stdout(io.StringIO()):
+            ctrl.retryCleanupModel_(retry)
+            self._wait_prep(ctrl)
+        get.assert_called_once()
+        self.assertEqual(str(lbl.stringValue()), "")
+        self.assertTrue(retry.isHidden())
+        self.assertEqual(app.preloads, 1)
+
+
+class OnboardingTests(_CocoaCase):
+    def _ctrl(self, **cfg):
+        app = _FakeApp(**cfg)
+        ctrl = flow._onboarding_controller_class().alloc().initWithApp_(app)
+        self.addCleanup(ctrl._win.close)
+        return ctrl, app
+
+    def test_done_copy_by_mode_and_accessibility(self):
+        ctrl, _app = self._ctrl()
+        head, para = ctrl._done_copy("hold", "⌥ Right Option", True)
+        self.assertEqual(head, "You're all set")
+        self.assertTrue(para.startswith("Hold ⌥ Right Option"))
+        head, para = ctrl._done_copy("toggle", "⌥ Right Option", True)
+        self.assertIn("press it again", para)
+        head, para = ctrl._done_copy("hold", "⌥ Right Option", False)
+        self.assertNotEqual(head, "You're all set")
+        self.assertIn("⌘V", para)
+
+    def test_last_step_is_reworded_when_shown(self):
+        ctrl, app = self._ctrl(mode="hold")
+        app.cfg["mode"] = "toggle"
+        app.hotkey_name = "f13"
+        ctrl._step = 2
+        ctrl._apply_step()
+        para = str(ctrl._done_para.stringValue())
+        self.assertTrue(para.startswith("Press "), para)
+        self.assertIn(flow._hotkey_display_name("f13"), para)
+
+
+class HistoryTests(_CocoaCase):
+    def _write(self, entries):
+        flow.HISTORY_PATH.write_text(json.dumps(entries))
+
+    def _ctrl(self):
+        ctrl = flow._history_controller_class().alloc().initWithApp_(_FakeApp())
+        self.addCleanup(ctrl._win.close)
+        return ctrl
+
+    def test_search_ignores_hidden_as_spoken_words(self):
+        now = time.time()
+        self._write([
+            {"text": "Lunch at noon.", "ts": now - 60, "original": "zebra lunch"},
+            {"text": "The zebra crossing.", "ts": now - 30},
+        ])
+        ctrl = self._ctrl()
+        ctrl._reload(keep_place=False)
+        ctrl._rebuild("zebra")
+        self.assertEqual([k[1] for k, _r, _b in ctrl._row_index],
+                         ["The zebra crossing."])
+
+    def test_new_dictation_keeps_scroll_position(self):
+        now = time.time() - 3600
+        entries = [{"text": f"Dictation number {i}. " * 12, "ts": now + i}
+                   for i in range(9)]
+        self._write(entries)
+        ctrl = self._ctrl()
+        ctrl._reload(keep_place=False)
+        key, row, _body = ctrl._row_index[2]
+        top = ctrl._row_top(row)
+        ctrl._doc.scrollPoint_((0, top + 5))
+        entries.append({"text": "A brand new one. " * 12, "ts": now + 100})
+        self._write(entries)
+        ctrl._reload()
+        rows = {k: r for k, r, _b in ctrl._row_index}
+        y = ctrl._scroll.contentView().bounds().origin.y
+        self.assertAlmostEqual(y, ctrl._row_top(rows[key]) + 5, delta=1.0)
+
+    def test_reload_at_top_stays_at_top(self):
+        now = time.time() - 3600
+        entries = [{"text": f"Entry {i}. " * 12, "ts": now + i} for i in range(6)]
+        self._write(entries)
+        ctrl = self._ctrl()
+        ctrl._reload(keep_place=False)
+        entries.append({"text": "Newest.", "ts": now + 50})
+        self._write(entries)
+        ctrl._reload()
+        self.assertEqual(ctrl._scroll.contentView().bounds().origin.y, 0.0)
+
+
+class TranscribeWindowTests(_CocoaCase):
+    def _ctrl(self, app):
+        ctrl = flow._transcribe_controller_class().alloc().initWithApp_(app)
+        self.addCleanup(ctrl._win.close)
+        return ctrl
+
+    def _wait(self, cond, what):
+        for _ in range(200):
+            if cond():
+                return
+            _spin(0.02)
+        self.fail(what)
+
+    def test_cancel_returns_to_the_drop_zone(self):
+        started = threading.Event()
+
+        class _App:
+            def _transcribe_path(self, path, cancel=None, progress=None):
+                started.set()
+                progress(1, 3)
+                cancel.wait(5)
+                return None, "Cancelled."
+        ctrl = self._ctrl(_App())
+        ctrl._begin("/tmp/memo.m4a")
+        self.assertEqual(ctrl._state, "loading")
+        self.assertIn("dictation keeps working",
+                      str(ctrl._loading_sub.stringValue()))
+        started.wait(2)
+        ctrl.cancelTranscribe_(None)
+        self._wait(lambda: not ctrl._busy, "transcription never stopped")
+        self.assertEqual(ctrl._state, "empty")
+        self.assertEqual(str(ctrl._empty_title.stringValue()),
+                         ctrl._EMPTY_TITLE_DEFAULT)
+
+    def test_closing_the_window_cancels(self):
+        class _App:
+            def _transcribe_path(self, path, cancel=None, progress=None):
+                cancel.wait(5)
+                return None, "Cancelled."
+        ctrl = self._ctrl(_App())
+        ctrl._begin("/tmp/memo.m4a")
+        ctrl.windowWillClose_(None)
+        self.assertTrue(ctrl._cancel.is_set())
+        self._wait(lambda: not ctrl._busy, "close did not cancel")
+
+    def test_transcript_refuses_file_drops(self):
+        ctrl = self._ctrl(types.SimpleNamespace())
+        pb = NSPasteboard.pasteboardWithUniqueName()     # never the general one
+        self.addCleanup(pb.releaseGlobally)
+        pb.declareTypes_owner_(["public.file-url"], None)
+        pb.setString_forType_("file:///tmp/memo.m4a", "public.file-url")
+        sender = types.SimpleNamespace(draggingPasteboard=lambda: pb)
+        self.assertEqual(ctrl._tv.draggingEntered_(sender), 0)
+        self.assertFalse(ctrl._tv.performDragOperation_(sender))
+        self.assertNotIn("public.file-url",
+                         [str(t) for t in ctrl._tv.acceptableDragTypes()])
+
+    def test_drop_zone_accepts_file_promises(self):
+        ctrl = self._ctrl(types.SimpleNamespace())
+        from Cocoa import NSFilePromiseReceiver
+        types_ = [str(t) for t in ctrl._drag_types()]
+        for t in NSFilePromiseReceiver.readableDraggedTypes():
+            self.assertIn(str(t), types_)
+
+    def test_copied_feedback_on_the_button(self):
+        ctrl = self._ctrl(types.SimpleNamespace())
+        ctrl._flash_copied()                 # the feedback only; no clipboard
+        self.assertIn("Copied", str(ctrl._copy_btn.attributedTitle().string()))
+        self._wait(lambda: "Copy" in str(ctrl._copy_btn.attributedTitle().string())
+                   and "Copied" not in str(ctrl._copy_btn.attributedTitle().string()),
+                   "Copy button never restored")
+
+
+if __name__ == "__main__":
+    unittest.main()
