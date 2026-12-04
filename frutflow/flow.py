@@ -281,6 +281,13 @@ DEFAULT_CONFIG = {
     "local_repair_temperature": 0.0,   # 0.0 = greedy/deterministic (safest, reproducible)
     "local_repair_max_input_chars": 2000,  # above this length, skip the model and return
                                  # the basic-cleaned text (bounds worst-case latency).
+    "local_repair_strength": "full",  # how far cleanup=="local" may go:
+                                 #   "full"  = the model's whole repair, as long as
+                                 #             it stays close to what you said (it
+                                 #             can drop or swap the odd word).
+                                 #   "light" = only grammar, punctuation, spelling
+                                 #             and sound-alike fixes; every other
+                                 #             word stays exactly as you said it.
     "style": "verbatim",         # HOW the dictation gets written down:
                                  #   "verbatim" = your words as spoken, tidied per
                                  #                "cleanup" above (DEFAULT).
@@ -370,9 +377,8 @@ DEFAULT_CONFIG = {
     "play_sounds": True,
     "show_hud": True,            # floating waveform pill near the bottom of the screen
                                  # while you dictate (menu-bar/app mode only). Cosmetic.
-                                 # Waveform is GPU-animated (CALayer/CABasicAnimation) so
-                                 # it never touches the main thread / hotkey event tap;
-                                 # confirmed smooth in real use. Set false to disable.
+                                 # The bars follow your live mic level (a 20 Hz timer that
+                                 # only sets CALayer transforms). Set false to disable.
     "ding_volume": 0.25,         # volume (0.0–1.0) of the success ding; lower = quieter
     "min_seconds": 0.2,          # ignore accidental sub-200ms taps
     "max_record_seconds": 120,   # safety cap: auto-stop a capture this long (guards a
@@ -444,6 +450,7 @@ _CONFIG_ENUMS = {
     "normalize_method": {"rms", "peak"},
     "vocab_biasing": {"hotwords", "prompt", "off"},
     "cleanup": {"none", "basic", "local"},
+    "local_repair_strength": {"light", "full"},
     "style": {"verbatim", "polish", "email", "message", "notes"},
     "insert_method": {"paste", "type", "clipboard"},
 }
@@ -804,6 +811,10 @@ class Recorder:
         self._frames_lock = threading.Lock()
         self._audio_flowing = threading.Event()
         self.recording = False
+        # Loudness of the latest audio block (RMS, 0..1), written by the audio
+        # thread and read by the HUD's waveform. A plain float: assignment is
+        # atomic, so neither side needs a lock.
+        self.level = 0.0
         # Set once a stream's stop/close never returned (a CoreAudio deadlock).
         # The process can't use the mic again after that; FlowApp restarts.
         self.wedged = False
@@ -812,6 +823,10 @@ class Recorder:
     def _callback(self, indata, frames, time_info, status):  # noqa: ARG002
         # status carries xrun warnings; we just keep grabbing audio.
         self._audio_flowing.set()
+        try:
+            self.level = float(np.sqrt(np.mean(np.square(indata))))
+        except Exception:  # noqa: BLE001  cosmetic only; never hurt the capture
+            pass
         with self._frames_lock:
             if self.recording:
                 self._frames.append(indata.copy())
@@ -3472,6 +3487,218 @@ def _preserve_source_terminal_punctuation(src: str, out: str) -> str:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Light correction  (cleanup == "local", local_repair_strength == "light")
+# ---------------------------------------------------------------------------
+# "Full" types the model's repair whenever it stays close to what you said, and
+# a 1.5B model still rewords now and then: "could maybe go" -> "could go",
+# "standup" -> "standup meeting", "then on weekdays" -> "compared to weekdays".
+# "Light" runs the same model, then keeps ONLY the edits that cannot change
+# what you said, and puts your own words back everywhere else:
+#   - punctuation and capitalization;
+#   - apostrophes, hyphens and spacing ("dont" -> "don't", "alot" -> "a lot");
+#   - a sound-alike swap (their/there/they're, your/you're, then/than,
+#     "should of" -> "should have");
+#   - grammar: agreement inside a closed set of small words, or the same word
+#     inflected ("results was" -> "were", "he don't" -> "doesn't", "he want"
+#     -> "wants");
+#   - a stuttered repeat dropped ("the the", "I was, I was thinking").
+# A dropped, added, reordered or different word reverts to yours. The filter is
+# deterministic, so tests pin exactly what it keeps.
+
+_LIGHT_SWAP_GROUPS = (
+    # sound-alikes: what was said, spelled the way the sentence needs
+    "there their theyre", "your youre yore", "to too two", "then than",
+    "were where wear", "whose whos", "hear here", "know no", "knew new",
+    "right write rite", "affect effect", "accept except", "lose loose",
+    "weather whether", "piece peace", "break brake", "buy by bye", "for four",
+    "one won", "passed past", "principal principle", "through threw",
+    "wait weight", "week weak", "which witch", "would wood", "of have",
+    "aloud allowed", "cite site sight", "complement compliment", "fair fare",
+    "flour flower", "hole whole", "hour our", "mail male", "meat meet",
+    "pair pear", "peer pier", "plain plane", "pole poll", "rain reign rein",
+    "role roll", "sale sail", "scene seen", "sole soul", "son sun",
+    "stair stare", "steal steel", "tail tale", "waist waste", "ad add",
+    "aisle isle", "ate eight", "bare bear", "board bored", "cell sell",
+    "cent scent sent", "die dye", "due dew", "heal heel", "lead led",
+    "loan lone", "made maid", "missed mist", "pause paws", "peak peek pique",
+    "pray prey", "real reel", "read red", "road rode", "sea see", "seam seem",
+    "some sum", "stationary stationery", "suite sweet", "tide tied", "vain vein",
+    "war wore", "way weigh", "whine wine", "wrap rap",
+    # grammar: agreement / number / tense among small closed sets
+    "is are was were am be been", "isnt arent wasnt werent", "has have had",
+    "hasnt havent hadnt", "do does did done", "dont doesnt didnt", "a an",
+    "this these", "that those", "who whom", "go goes went gone",
+    "buy bought buyed", "bring brought bringed", "catch caught catched",
+    "teach taught teached", "think thought thinked", "run ran runned",
+    "see saw seen", "come came", "give gave given gived", "take took taken",
+    "get got gotten", "say said sayed", "tell told telled", "write wrote written",
+    "eat ate eaten", "drive drove driven", "speak spoke spoken", "begin began begun",
+    "drink drank drunk", "know knew known knowed", "feel felt", "keep kept",
+    "leave left", "mean meant", "meet met", "pay paid", "send sent", "spend spent",
+    "find found", "hold held", "stand stood", "understand understood",
+    "fall fell fallen", "forget forgot forgotten", "choose chose chosen",
+)
+_LIGHT_SWAPS: "dict[str, frozenset[int]]" = {}
+for _gi, _group in enumerate(_LIGHT_SWAP_GROUPS):
+    for _w in _group.split():
+        _LIGHT_SWAPS[_w] = _LIGHT_SWAPS.get(_w, frozenset()) | {_gi}
+del _gi, _group, _w
+
+_LIGHT_FILLERS = frozenset("um umm uh uhh uhm er erm ah hmm mm".split())
+_LIGHT_TOKEN_RE = re.compile(r"\n|[^\s]+")
+_LIGHT_PARTS_RE = re.compile(r"^(\W*)(.*?)(\W*)$", re.S)
+
+
+def _light_core(tok: str) -> str:
+    """What a token SAYS: lowercase letters and digits only, so 'Don't', 'dont'
+    and 'dont,' are the same word and only real word changes show in the diff."""
+    if tok == "\n":
+        return tok
+    core = re.sub(r"[\W_]+", "", _fold(tok))
+    return core or tok          # a bare dash or ellipsis aligns only with itself
+
+
+def _light_parts(tok: str) -> "tuple[str, str, str]":
+    m = _LIGHT_PARTS_RE.match(tok)
+    return (m.group(1), m.group(2), m.group(3)) if m else ("", tok, "")
+
+
+def _light_roots(w: str) -> set:
+    roots = {w}
+    for suf in ("ing", "ies", "ied", "es", "ed", "ly", "s", "d"):
+        if not w.endswith(suf):
+            continue
+        r = w[: -len(suf)]
+        if suf in ("ies", "ied") and len(r) >= 2:
+            roots.add(r + "y")                           # tries -> try
+        if len(r) >= 3:
+            roots.add(r)
+            if suf in ("ing", "ed"):
+                roots.add(r + "e")                       # making -> make
+                if len(r) >= 4 and r[-1] == r[-2]:
+                    roots.add(r[:-1])                    # stopped -> stop
+    return roots
+
+
+def _light_word_ok(a: str, b: str) -> bool:
+    """May the said word `a` be written as `b` without changing what was said?"""
+    if a == b:
+        return True
+    if _LIGHT_SWAPS.get(a, frozenset()) & _LIGHT_SWAPS.get(b, frozenset()):
+        return True
+    if len(a) >= 3 and len(b) >= 3 and _light_roots(a) & _light_roots(b):
+        return True              # same word, other inflection: want -> wants
+    return False
+
+
+def _light_is_repeat(cores: list, i1: int, i2: int) -> bool:
+    """Is cores[i1:i2] a stutter: a filler, or a repeat of the words beside it?"""
+    run = cores[i1:i2]
+    if not run or "\n" in run:
+        return False             # a line break you dictated is never a stutter
+    if all(c in _LIGHT_FILLERS for c in run):
+        return True
+    n = len(run)
+    return cores[max(0, i1 - n):i1] == run or cores[i2:i2 + n] == run
+
+
+def _light_keep_marks(s_tok: str, o_tok: str) -> str:
+    """The model's spelling of a word you said, minus the two changes it must
+    not make: losing your question mark, or re-casing a mixed-case name."""
+    s_lead, s_body, s_trail = _light_parts(s_tok)
+    o_lead, o_body, o_trail = _light_parts(o_tok)
+    if any(c.isupper() for c in s_body[1:]) and s_body.lower() == o_body.lower():
+        o_body = s_body                                   # GitHub, iOS, McKay
+    if "?" in s_trail and "?" not in o_trail:
+        o_trail = s_trail
+    return o_lead + o_body + o_trail
+
+
+def _light_join(tokens: list) -> str:
+    out = ""
+    for tok in tokens:
+        if tok == "\n":
+            out = out.rstrip(" ") + "\n"
+        elif not out or out.endswith("\n"):
+            out += tok
+        else:
+            out += " " + tok
+    return out
+
+
+def _light_merge(src: str, out: str) -> str:
+    """`src` with only the light edits from the model's `out` applied (see the
+    section comment). Never returns words that were not said."""
+    import difflib
+    s_toks = _LIGHT_TOKEN_RE.findall(src or "")
+    o_toks = _LIGHT_TOKEN_RE.findall(out or "")
+    if not s_toks or not o_toks:
+        return src
+    s_core = [_light_core(t) for t in s_toks]
+    o_core = [_light_core(t) for t in o_toks]
+    sm = difflib.SequenceMatcher(None, s_core, o_core, autojunk=False)
+    if sm.ratio() < 0.5:
+        return src               # an answer or a rewrite, not an edit of this text
+
+    # Each kept token: [text, came-from-the-model?, the source token it spells].
+    res: list = []
+    edges: list = []             # res positions with a refused edit on their left
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                res.append([_light_keep_marks(s_toks[i1 + k], o_toks[j1 + k]),
+                            True, s_toks[i1 + k]])
+            continue
+        if tag == "replace" and i2 - i1 == j2 - j1:
+            for k in range(i2 - i1):
+                s_tok, o_tok = s_toks[i1 + k], o_toks[j1 + k]
+                if _light_word_ok(s_core[i1 + k], o_core[j1 + k]):
+                    res.append([_light_keep_marks(s_tok, o_tok), True, s_tok])
+                else:
+                    edges.append(len(res))
+                    res.append([s_tok, False, s_tok])
+                    edges.append(len(res))
+            continue
+        if tag == "replace" and "".join(s_core[i1:i2]) == "".join(o_core[j1:j2]):
+            res.extend([t, True, None] for t in o_toks[j1:j2])   # alot -> a lot
+            continue
+        if tag == "delete" and _light_is_repeat(s_core, i1, i2):
+            continue
+        # Refused: an added word (insert), a dropped one (delete), or a reworded
+        # stretch (replace). What you said goes back in, as you said it — minus
+        # any single stuttered word the model dropped along with the rest.
+        edges.append(len(res))
+        for k in range(i1, i2):
+            c = s_core[k]
+            stutter = c != "\n" and (c in _LIGHT_FILLERS or s_core[k + 1:k + 2] == [c])
+            if not (tag == "delete" and stutter):
+                res.append([s_toks[k], False, s_toks[k]])
+        edges.append(len(res))
+
+    # Where a refused edit meets the model's text, the model's punctuation and
+    # casing at that seam were made for words that are no longer there ("store.
+    # Then" around a dropped "and"): use yours on both sides of the seam.
+    for p in sorted(set(edges)):
+        if 0 < p <= len(res):
+            left = res[p - 1]
+            if left[1] and left[2] is not None:
+                lead, body, _trail = _light_parts(left[0])
+                left[0] = lead + body + _light_parts(left[2])[2]
+        if 0 <= p < len(res):
+            right = res[p]
+            if right[1] and right[2] is not None:
+                lead, body, trail = _light_parts(right[0])
+                s_body = _light_parts(right[2])[1]
+                prev = res[p - 1][0] if p > 0 else ""
+                if (body and s_body and body[0] != s_body[0]
+                        and body[0].lower() == s_body[0].lower()
+                        and not prev.rstrip().endswith((".", "?", "!"))):
+                    right[0] = lead + s_body[0] + body[1:] + trail
+    merged = _light_join([t for t, _m, _s in res])
+    return _preserve_source_terminal_punctuation(src, merged)
+
+
 def local_repair(text: str, cfg: dict, context: dict | None = None,
                  gpu_lock=None) -> str:
     """Conservative, on-device, context-aware repair of misheard words. Returns the
@@ -3508,6 +3735,8 @@ def local_repair(text: str, cfg: dict, context: dict | None = None,
     if len(out) >= 2 and out[0] in "\"'`" and out[-1] == out[0]:
         out = out[1:-1].strip()
     out = _preserve_source_terminal_punctuation(text, out)
+    if cfg.get("local_repair_strength", "full") == "light":
+        return _light_merge(text, out)
     return out if _repair_output_ok(text, out) else text
 
 
@@ -7117,6 +7346,7 @@ def _hud_controller_class():
 
     import math
     import objc
+    from Quartz import CATransform3DMakeScale
     from Cocoa import (
         NSObject, NSPanel, NSView, NSVisualEffectView, NSTextField, NSButton,
         NSColor, NSFont, NSScreen,
@@ -7145,6 +7375,10 @@ def _hud_controller_class():
         )
     except ImportError:  # pragma: no cover
         _LEVEL, _CB_ALL, _CB_STATIONARY, _CB_FSAUX = 25, 1, 16, 256
+    try:
+        from Cocoa import NSWindowOcclusionStateVisible as _OCC_VISIBLE
+    except ImportError:  # pragma: no cover
+        _OCC_VISIBLE = 2
 
     D = G.dark                             # always-dark surface: static colours
     PILL_BG = NSColor.colorWithSRGBRed_green_blue_alpha_(
@@ -7160,6 +7394,7 @@ def _hud_controller_class():
     # bottom, so the circle sits concentric in the rounded end cap.
     PAD_L, PAD_R, GAP = 16.0, (PILL_H - STOP) / 2.0, 12.0
     WAVE_H, BAR_W, BAR_PITCH = 20.0, 2.0, 6.0
+    BAR_MIN, WAVE_DT = 0.14, 0.05           # silent bar height (fraction); update period
     STOP_X = PILL_W - PAD_R - STOP
     CLOCK_X = STOP_X - GAP - CLOCK_W
     WAVE_X = PAD_L + DOT + GAP
@@ -7181,6 +7416,9 @@ def _hud_controller_class():
             self._dot = None                # set by _build; read by _stop_anim
             self._timer = None
             self._anim_on = False
+            self._wave_timer = None
+            self._hist = [0.0] * NBARS      # recent loudness, oldest first
+            self._env = 0.0                 # smoothed level (fast attack, slow release)
             self._state = "hidden"          # hidden | listening | transcribing
             self._t0 = 0.0
             return self
@@ -7196,8 +7434,10 @@ def _hud_controller_class():
             panel.setOpaque_(False)
             panel.setBackgroundColor_(NSColor.clearColor())
             panel.setHasShadow_(True)               # server shadow follows the pill shape
-            panel.setLevel_(_LEVEL)
             panel.setFloatingPanel_(True)
+            # AFTER setFloatingPanel_: it resets the level to NSFloatingWindowLevel
+            # (3), where any other app's floating window or panel can cover the pill.
+            panel.setLevel_(_LEVEL)
             panel.setBecomesKeyOnlyIfNeeded_(True)
             panel.setHidesOnDeactivate_(False)
             panel.setReleasedWhenClosed_(False)
@@ -7268,31 +7508,27 @@ def _hud_controller_class():
             pill.addSubview_(label)
             self._label = label
 
-            # waveform: NBARS thin bars as raw CALayers (NOT NSViews) so they're
-            # unmanaged by AppKit layout and animate purely on the render server —
-            # zero per-frame main-thread work, so the event tap / dictation never
-            # competes with the animation. Each bar has a static base height (a
-            # sine-of-index profile, scaled to the box) and pulses via scale.y.
+            # waveform: NBARS thin bars as raw CALayers, scaled on y by the live
+            # microphone level (see _wave_tick): the newest sample enters on the
+            # right and scrolls left, so the bars trace your voice as you speak.
             from Quartz import CALayer
             wave = NSView.alloc().initWithFrame_(
                 NSMakeRect(WAVE_X, (PILL_H - WAVE_H) / 2.0, WAVE_W, WAVE_H))
             wave.setWantsLayer_(True)
             pill.addSubview_(wave)
             bar_color = G.ACCENT.colorWithAlphaComponent_(0.85).CGColor()
-            self._bars = []                 # list of (CALayer, half_period, phase)
+            self._bars = []                 # list of CALayer
             for i in range(NBARS):
-                base_h = max(4.0, round(
-                    (9.0 + 17.0 * abs(math.sin(i * 0.9 + 0.3))) * WAVE_H / 26.0))
                 bl = CALayer.layer()
-                bl.setBounds_(NSMakeRect(0, 0, BAR_W, base_h))
+                bl.setBounds_(NSMakeRect(0, 0, BAR_W, WAVE_H))
                 bl.setPosition_((WAVE_INSET + i * BAR_PITCH + BAR_W / 2.0,
                                  WAVE_H / 2.0))   # anchor (0.5, 0.5)
                 bl.setCornerRadius_(BAR_W / 2.0)
                 bl.setBackgroundColor_(bar_color)
+                bl.setTransform_(CATransform3DMakeScale(1.0, BAR_MIN, 1.0))
                 if wave.layer() is not None:
                     wave.layer().addSublayer_(bl)
-                half = (0.6 + (i % 5) * 0.13) / 2.0   # full ping-pong period
-                self._bars.append((bl, half, (i % 7) * 0.09))
+                self._bars.append(bl)
             self._wave = wave
 
             # running clock (m:ss, tabular figures so it doesn't jitter).
@@ -7426,11 +7662,79 @@ def _hud_controller_class():
             y = vf.origin.y + 24.0
             self._panel.setFrameOrigin_((x, y))
 
+        def _present(self):
+            # Place the pill on the current screen and order it in. Safe to
+            # repeat: ordering a window that is already in front only re-raises it.
+            self._position()
+            self._panel.orderFrontRegardless()
+            # A moment later, ask the window server whether any of it is
+            # actually on screen (see checkVisible_).
+            self.performSelector_withObject_afterDelay_("checkVisible:", None, 0.4)
+
+        def checkVisible_(self, _arg):
+            # The pill was ordered in but the window server shows none of it:
+            # log what is in the way (so a miss can be explained from flow.log)
+            # and order it in once more.
+            try:
+                if self._state == "hidden" or self._panel is None:
+                    return
+                if self._panel.occlusionState() & _OCC_VISIBLE:
+                    return
+                print(f"[flow] HUD not visible after showing it: "
+                      f"{self._visibility_report()}", flush=True)
+                self._panel.orderFrontRegardless()
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _visibility_report(self):
+            p = self._panel
+            parts = []
+            try:
+                from Cocoa import NSApplication, NSWorkspace
+                front = NSWorkspace.sharedWorkspace().frontmostApplication()
+                parts.append("front app=%s" % (
+                    front.localizedName() if front is not None else "?"))
+                policy = NSApplication.sharedApplication().activationPolicy()
+                parts.append("policy=%s" % {0: "regular", 1: "accessory"}.get(
+                    policy, policy))
+                f = p.frame()
+                parts.append("visible=%s active-space=%s level=%d at (%.0f,%.0f)" % (
+                    bool(p.isVisible()), bool(p.isOnActiveSpace()), p.level(),
+                    f.origin.x, f.origin.y))
+                scr = p.screen()
+                parts.append("screens=%d, on=%s" % (
+                    len(NSScreen.screens()),
+                    "none" if scr is None else "%.0fx%.0f" % (
+                        scr.frame().size.width, scr.frame().size.height)))
+                if not (p.isVisible() and p.isOnActiveSpace()):
+                    return "; ".join(parts)
+                # Windows above the pill that overlap it (CG coordinates are
+                # top-left based, on the primary screen's height).
+                import Quartz
+                top_h = NSScreen.screens()[0].frame().size.height
+                x0, y0 = f.origin.x, top_h - f.origin.y - f.size.height
+                x1, y1 = x0 + f.size.width, y0 + f.size.height
+                above = Quartz.CGWindowListCopyWindowInfo(
+                    Quartz.kCGWindowListOptionOnScreenAboveWindow,
+                    p.windowNumber()) or []
+                covers = []
+                for w in above:
+                    b = w.get("kCGWindowBounds") or {}
+                    bx, by = b.get("X", 0), b.get("Y", 0)
+                    if (w.get("kCGWindowAlpha", 1) > 0
+                            and bx < x1 and bx + b.get("Width", 0) > x0
+                            and by < y1 and by + b.get("Height", 0) > y0):
+                        covers.append("%s (layer %s)" % (
+                            w.get("kCGWindowOwnerName"), w.get("kCGWindowLayer")))
+                parts.append("covered by: %s" % (", ".join(covers) or "nothing"))
+            except Exception as e:  # noqa: BLE001
+                parts.append("report failed: %s" % e)
+            return "; ".join(parts)
+
         # -- state transitions (main thread) --------------------------------
         def showListening(self):
             try:
                 self._build()
-                fresh = self._state == "hidden"
                 new_capture = self._state != "listening"
                 self._state = "listening"
                 self._set_listening(True)
@@ -7445,9 +7749,12 @@ def _hud_controller_class():
                     # the hint so it never shows the old key/verb.
                     self._hint.setStringValue_(self._hint_text())
                     self._apply_hint_shadow(self._hint)
-                if fresh:
-                    self._position()
-                    self._panel.orderFrontRegardless()
+                if new_capture or not self._panel.isVisible():
+                    # Re-place and re-raise the pill for every new clip, not only
+                    # one that starts from hidden: a clip begun while the last
+                    # one was still transcribing used to keep whatever pill was
+                    # there, even one that had been covered or ordered out.
+                    self._present()
                 self._start_anim()
                 self._ensure_timer()
             except Exception:  # noqa: BLE001
@@ -7455,16 +7762,16 @@ def _hud_controller_class():
 
         def showTranscribing(self):
             try:
-                if not self._built or self._state == "hidden":
+                self._build()
+                if self._state == "hidden":
                     # Transcribing a queued clip while nothing is actively
                     # recording — surface the pill so state stays visible.
-                    self._build()
                     self._t0 = time.monotonic()
-                    self._position()
-                    self._panel.orderFrontRegardless()
                 self._state = "transcribing"
                 self._set_listening(False)
                 self._stop_anim()           # still: no waveform, no breathing dot
+                if not self._panel.isVisible():
+                    self._present()
                 self._ensure_timer()
             except Exception:  # noqa: BLE001
                 pass
@@ -7485,16 +7792,6 @@ def _hud_controller_class():
                 return
             try:
                 from Quartz import CABasicAnimation
-                for bl, half, phase in self._bars:
-                    a = CABasicAnimation.animationWithKeyPath_("transform.scale.y")
-                    a.setFromValue_(0.30)
-                    a.setToValue_(1.0)
-                    a.setDuration_(half)
-                    a.setAutoreverses_(True)
-                    a.setRepeatCount_(1.0e9)
-                    a.setTimeOffset_(phase)
-                    a.setRemovedOnCompletion_(False)
-                    bl.addAnimation_forKey_(a, "wave")
                 dl = self._dot.layer() if self._dot is not None else None
                 if dl is not None:
                     d = CABasicAnimation.animationWithKeyPath_("opacity")
@@ -7508,20 +7805,60 @@ def _hud_controller_class():
                 self._anim_on = True
             except Exception:  # noqa: BLE001
                 pass
+            self._hist = [0.0] * NBARS
+            self._env = 0.0
+            self._ensure_wave_timer()
 
         def _stop_anim(self):
             self._anim_on = False
+            self._stop_wave_timer()
             try:
-                for bl, _half, _phase in self._bars:
-                    bl.removeAnimationForKey_("wave")
                 dl = self._dot.layer() if self._dot is not None else None
                 if dl is not None:
                     dl.removeAnimationForKey_("breathe")
             except Exception:  # noqa: BLE001
                 pass
 
-        # A LIGHT 1-second timer for the clock label only (the waveform + dot are
-        # GPU-animated above, so the main thread stays idle while you dictate).
+        # The waveform follows the microphone: ~20 light updates a second, each
+        # one reading a float and setting NBARS layer transforms (no drawing).
+        def _ensure_wave_timer(self):
+            if self._wave_timer is not None:
+                return
+            from Cocoa import NSTimer
+            self._wave_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                WAVE_DT, self, "waveTick:", None, True)
+            _timer_in_common_modes(self._wave_timer)
+
+        def _stop_wave_timer(self):
+            if self._wave_timer is not None:
+                try:
+                    self._wave_timer.invalidate()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._wave_timer = None
+
+        def waveTick_(self, _timer):
+            try:
+                from Quartz import CATransaction
+                raw = float(getattr(self._app.recorder, "level", 0.0))
+                # RMS -> 0..1 on a dB scale: -52 dBFS (room hiss) is flat, -16 dBFS
+                # (loud speech) is full height.
+                db = 20.0 * math.log10(max(raw, 1e-6))
+                x = min(1.0, max(0.0, (db + 52.0) / 36.0))
+                # Fast attack, slower release: syllables snap up and ease down.
+                self._env = x if x > self._env else self._env * 0.6 + x * 0.4
+                self._hist.pop(0)
+                self._hist.append(self._env)
+                CATransaction.begin()
+                CATransaction.setAnimationDuration_(WAVE_DT)
+                for bl, v in zip(self._bars, self._hist):
+                    bl.setTransform_(CATransform3DMakeScale(
+                        1.0, BAR_MIN + (1.0 - BAR_MIN) * v, 1.0))
+                CATransaction.commit()
+            except Exception:  # noqa: BLE001
+                pass
+
+        # A LIGHT 1-second timer for the clock label only.
         def _ensure_timer(self):
             if self._timer is not None:
                 return
@@ -8271,11 +8608,16 @@ def _settings_controller_class():
                 apply_name="apply_pkmodel")
             self._row(card, "Language model",
                       "v2 English, or v3 for 25 languages", self._pkmodel_seg)
-            self._row(card, "Cleanup", "How much to tidy the text",
-                      self._segment(("None", "Basic", "On-device"),
-                                    ("none", "basic", "local"),
-                                    self._cfg("cleanup", "basic"),
-                                    apply_name="apply_cleanup"))
+            # Light and Full are both cleanup "local" (the on-device model);
+            # local_repair_strength says how far that model may go.
+            cur_cleanup = str(self._cfg("cleanup", "basic"))
+            if cur_cleanup == "local":
+                cur_cleanup = ("light" if self._cfg("local_repair_strength", "full")
+                               == "light" else "full")
+            self._row(card, "Cleanup", "Light keeps every word you say",
+                      self._segment(("None", "Basic", "Light", "Full"),
+                                    ("none", "basic", "light", "full"),
+                                    cur_cleanup, apply_name="apply_cleanup"))
             self._row(card, "Normalize audio", "Boost quiet or whispered speech",
                       self._switch("normalize_audio",
                                    bool(self._cfg("normalize_audio", True)),
@@ -8638,8 +8980,12 @@ def _settings_controller_class():
                  "“new paragraph” a blank line, “question mark” a ?, "
                  "and in Spanish “abrir comillas”, “punto y aparte”, "
                  "“signo de interrogación” and friends. "
-                 "“On-device” uses a local model to fix misheard words "
-                 "from context — no cloud, no API key, still private."),
+                 "“Light” and “Full” add a model that runs on this Mac — "
+                 "no cloud, no API key, still private. “Light” fixes "
+                 "grammar, punctuation and sound-alike words (their/there, "
+                 "“should of” → “should have”) and never changes, adds "
+                 "or drops any other word you said. “Full” lets the model "
+                 "correct more freely, so now and then it rewords a phrase."),
                 ("Normalize audio",
                  "Boosts quiet or whispered speech before transcription so soft "
                  "talking is still picked up clearly. Leave it on unless your "
@@ -8655,7 +9001,8 @@ def _settings_controller_class():
                  "what you actually said. “Message” is Polish for chat, "
                  "with no closing period. “Notes” condenses what you say into "
                  "“- ” bullets. All of it runs on this Mac with the same "
-                 "on-device model as On-device cleanup — no cloud, no API key."),
+                 "on-device model as Light and Full cleanup — no cloud, no API "
+                 "key."),
                 ("If a rewrite goes wrong",
                  "Every rewrite is checked before it is typed. If the model "
                  "answered your question instead of writing it down, added or "
@@ -9290,8 +9637,11 @@ def _settings_controller_class():
 
         @objc.python_method
         def apply_cleanup(self, value):
+            if value in ("light", "full"):
+                self._save("local_repair_strength", value)
+                value = "local"
             self._save("cleanup", value)
-            # "On-device" needs the ~1 GB repair model. Start loading it NOW in
+            # Light/Full need the ~1 GB repair model. Start loading it NOW in
             # the background rather than inside the user's next dictation, where
             # it used to hold the GPU lock with the HUD stuck on "Transcribing".
             if value == "local":
@@ -12185,7 +12535,9 @@ class FlowApp:
         print(f"  {verb} [{_hotkey_display_name(self.hotkey_name)}] "
               "to dictate. Ctrl-C to quit.")
         print(f"  backend={backend} model={shown_model} "
-              f"cleanup={self.cfg['cleanup']}")
+              f"cleanup={self.cfg['cleanup']}"
+              + (f" ({self.cfg.get('local_repair_strength', 'full')})"
+                 if self.cfg["cleanup"] == "local" else ""))
         feats = []
         if self.cfg.get("learn_vocab", True):
             feats.append(f"biasing={self.cfg.get('vocab_biasing', 'hotwords')}")

@@ -233,6 +233,7 @@ Edit `~/.flowdictate/config.json` (see `config.example.json`, or use the in-app
 | `context_awareness` | `true` | Let that repair also use the names visible in the focused text field and window title (see layer 3 above). Read for one dictation; never stored or logged. |
 | `learn_from_edits` | `true` | Auto-learn corrections by watching the field you paste into |
 | `cleanup` | `"basic"` | `"none"` (raw) · `"basic"` (fillers, spacing, caps + spoken punctuation like "quote … end quote") · `"local"` (on-device misheard-word repair — no cloud, no key) |
+| `local_repair_strength` | `"full"` | How far `cleanup: "local"` may go: `"full"` (the model's whole repair; it can reword the odd phrase) · `"light"` (only grammar, punctuation and sound-alike fixes — every other word stays as you said it). **Light** / **Full** in Settings ▸ Model. |
 | `style` | `"verbatim"` | How the dictation is written: `"verbatim"` · `"polish"` · `"email"` · `"message"` · `"notes"`. See [Writing styles](#writing-styles-and-app-profiles). |
 | `app_profiles` | `[]` | Per-app overrides, e.g. `{"app": "Mail", "bundle_id": "com.apple.mail", "style": "email"}`. See [Writing styles](#writing-styles-and-app-profiles). |
 | `insert_method` | `"paste"` | `"paste"` (clipboard+Cmd-V), `"type"` (key-by-key), or `"clipboard"` (copy only — you press Cmd-V; needs **no** Accessibility permission) |
@@ -299,12 +300,21 @@ optional extra is a **fully on-device** cleanup step:
   *pier/peer*, or a garbled term the sentence makes obvious). It's conservative:
   it never paraphrases, answers, or touches a word that was already right. No
   cloud, no account, no API key. Everything it needs is already installed by
-  `requirements.txt` — just set `"cleanup": "local"` (or pick **On-device** in
-  Settings ▸ Model). The repair model (~0.9 GB) downloads once on first use,
+  `requirements.txt` — just set `"cleanup": "local"` (or pick **Light** or
+  **Full** in Settings ▸ Model). The repair model (~0.9 GB) downloads once on first use,
   then runs entirely on your Apple-Silicon GPU. It is loaded in the background
   right after launch, and the unchanging part of its prompt (instructions +
   examples, ~600 tokens) stays cached on the GPU between dictations, so each
   dictation only pays for its own words (~0.3 s saved per dictation).
+- **Light or Full.** *Full* (`"local_repair_strength": "full"`, the default)
+  types the model's repair whenever it stays close to what you said — and a
+  small model still rewords now and then ("could maybe go" → "could go").
+  *Light* (`"light"`) runs the same model but keeps only the edits that can't
+  change what you said: punctuation and capitals, apostrophes (*dont* →
+  *don't*), sound-alikes (*their/there*, *should of* → *should have*), grammar
+  agreement (*the results was* → *were*, *he don't* → *doesn't*) and stutters
+  (*the the*). Any dropped, added, reordered or different word goes back to
+  yours.
 
 ## Writing styles and app profiles
 

@@ -23,6 +23,7 @@
   "local_repair_model": "mlx-community/Qwen2.5-1.5B-Instruct-4bit",
   "local_repair_temperature": 0.0,
   "local_repair_max_input_chars": 2000,
+  "local_repair_strength": "full",
   "style": "verbatim",
   "fuzzy_correct": true,
   "fuzzy_threshold": 0.74,
