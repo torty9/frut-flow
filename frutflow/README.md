@@ -50,7 +50,7 @@ Four layers stack so you rarely have to fix anything — all **on-device, automa
 
 - macOS 14 (Sonoma)+ on Apple Silicon
 - [Homebrew](https://brew.sh) (used to install the PortAudio audio library)
-- Python 3.10+
+- Python 3.10–3.14 (3.12 recommended; the installer uses it)
 
 ## Easiest install for friends
 
@@ -62,7 +62,7 @@ Build the unsigned installer disk image:
 
 Send the generated `dist/frut-flow-mac-installer-YYYY-MM-DD.dmg`. Your friend
 opens the disk image and double-clicks **`Install frut Flow.command`**. It
-offers to install Homebrew and Python when needed, installs the local
+offers to install Homebrew and Python 3.12 when needed, installs the local
 dependencies, creates `~/Applications/frutflow.app`, enables on-device repair
 cleanup, and downloads the local models once:
 
@@ -75,7 +75,14 @@ signed or notarized, macOS may require the one-time **System Settings ▸ Privac
 
 For the smallest possible attachment, send **`Install frut Flow from
 GitHub.command`** instead. It downloads the latest app from the GitHub `main`
-branch, so commit and push the current repo before sending it.
+branch at the moment it runs, so commit and push the current repo before
+sending it. (Once there is a tagged release, set `FRUTFLOW_REF` at the top of
+that file to `tags/<tag>` to pin it.)
+
+Re-running either installer upgrades in place. It keeps a working `.venv`, and
+it deletes app files that an earlier install copied but the new version no
+longer ships (tracked in `~/Applications/frut-flow/.installed-files`); anything
+else in that folder is left alone.
 
 ## Quick start
 
@@ -86,7 +93,10 @@ chmod +x run.sh
 ./run.sh             # creates a venv, installs deps, and runs
 ```
 
-`run.sh` makes a `.venv`, installs the Python deps, and launches the app. The
+`run.sh` makes a `.venv` (from Homebrew's `python@3.12` when it is installed,
+otherwise any Python 3.10–3.14 it finds; it refuses 3.15+, for which
+onnxruntime has no macOS build yet), installs the Python deps, and launches the
+app. An existing `.venv` on a supported Python is reused, never rebuilt. The
 **first run downloads the speech model once** (~600 MB for the default Parakeet
 model); after that it works fully offline.
 
@@ -115,9 +125,9 @@ notarized `.dmg` or `.pkg` with an Apple Developer account.
 ### Manual install (if you prefer)
 
 ```bash
-brew install portaudio
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.lock   # exact, tested-together versions (Python 3.12)
+brew install portaudio python@3.12
+"$(brew --prefix python@3.12)/bin/python3.12" -m venv .venv && source .venv/bin/activate
+pip install -r requirements.lock   # exact, tested-together, hash-checked versions (Python 3.12)
                                    # …or requirements.txt for the ">=" floors
 python flow.py --setup
 python flow.py
@@ -126,7 +136,9 @@ python flow.py
 `requirements.txt` says *what* früt Flow needs; `requirements.lock` records the
 exact versions it is developed against. `run.sh` installs from the lock whenever
 the venv's Python matches the one named in the lock's header, so a new install
-gets a known-good combination rather than whatever resolves that day.
+gets a known-good combination rather than whatever resolves that day. Every pin
+in the lock carries its PyPI sha256 hashes, so pip refuses a download that does
+not match; after changing pins, run `python3 hash-lock.py` to refresh them.
 
 ## Grant macOS permissions (one-time)
 

@@ -14,7 +14,10 @@ cd "$SCRIPT_DIR"
 
 # Same floors the installers enforce; failing here is friendlier than a
 # cryptic pip resolution error minutes later. mlx publishes wheels only for
-# macOS 14+ (Sonoma), and numpy/parakeet floors need Python 3.10+.
+# macOS 14+ (Sonoma); numpy/parakeet floors need Python 3.10+, and onnxruntime
+# (via parakeet) publishes macOS wheels only up to 3.14, so on Homebrew's newest
+# "python" (3.15) pip has nothing to install. 3.12 is what requirements.lock was
+# verified on, so it is preferred whenever it is present.
 MACOS_MAJOR="$(/usr/bin/sw_vers -productVersion | cut -d. -f1)"
 if [ "${MACOS_MAJOR:-0}" -lt 14 ]; then
   echo "[run] früt Flow needs macOS 14 (Sonoma) or newer — this Mac runs" \
@@ -37,20 +40,78 @@ if [ ! -e "$BREW_PREFIX/opt/portaudio/lib/libportaudio.dylib" ] &&
   brew install portaudio
 fi
 
-if [ ! -x "$VENV_PY" ]; then
-  if [ -d "$VENV_DIR" ]; then
+PY_MIN=3.10          # inclusive
+PY_MAX=3.15          # exclusive: no onnxruntime wheels for it yet
+PIP_VERSION=26.2.2   # pinned rather than "latest"; supports Python 3.10-3.15
+
+# Exit 0 if interpreter $1 runs and is a supported version (PY_MIN <= v < PY_MAX).
+python_supported() {
+  "$1" - "$PY_MIN" "$PY_MAX" >/dev/null 2>&1 <<'PY'
+import sys
+lo, hi = (tuple(int(p) for p in a.split(".")) for a in sys.argv[1:3])
+raise SystemExit(0 if lo <= sys.version_info[:2] < hi else 1)
+PY
+}
+
+python_version() {
+  "$1" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null || echo "unknown"
+}
+
+# Print the first supported interpreter, 3.12 first. FRUTFLOW_PYTHON is how the
+# installers hand over the python@3.12 they just installed; .runtime/ holds a
+# standalone Python that some installs keep next to the code.
+find_python() {
+  local cand
+  for cand in \
+      "${FRUTFLOW_PYTHON:-}" \
+      "$SCRIPT_DIR/.runtime/bin/python3" \
+      /opt/homebrew/opt/python@3.12/bin/python3.12 \
+      /usr/local/opt/python@3.12/bin/python3.12 \
+      /opt/homebrew/bin/python3.12 \
+      /usr/local/bin/python3.12 \
+      "$(command -v python3.12 2>/dev/null || true)" \
+      "$(command -v python3 2>/dev/null || true)" \
+      "$(command -v python3.13 2>/dev/null || true)" \
+      "$(command -v python3.14 2>/dev/null || true)" \
+      "$(command -v python3.11 2>/dev/null || true)" \
+      "$(command -v python3.10 2>/dev/null || true)"; do
+    [ -n "$cand" ] && [ -x "$cand" ] || continue
+    if python_supported "$cand"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+    if [ "$cand" = "${FRUTFLOW_PYTHON:-}" ]; then
+      echo "[run] ignoring FRUTFLOW_PYTHON=$cand: it is Python" \
+           "$(python_version "$cand"), outside 3.10-3.14." >&2
+    fi
+  done
+  return 1
+}
+
+# Never rebuild a venv that works: one on a supported Python is kept as it is,
+# whatever interpreter it was made from.
+if [ ! -x "$VENV_PY" ] || ! python_supported "$VENV_PY"; then
+  # Look for an interpreter BEFORE removing anything, so a failed lookup leaves
+  # the old venv where it was.
+  if ! PYTHON="$(find_python)"; then
+    found="not installed"
+    command -v python3 >/dev/null 2>&1 && found="$(python_version python3)"
+    echo "[run] früt Flow needs Python 3.10 to 3.14 (3.12 recommended); python3 on" >&2
+    echo "      this Mac is $found. Older than 3.10 lacks what the speech packages" >&2
+    echo "      need, and 3.15+ has no onnxruntime build yet. Install 3.12 with:" >&2
+    echo "        brew install python@3.12   (then re-run ./run.sh)" >&2
+    exit 1
+  fi
+  if [ -x "$VENV_PY" ]; then
+    echo "[run] existing virtualenv runs Python $(python_version "$VENV_PY")," \
+         "which früt Flow does not support; recreating it..."
+    rm -rf "$VENV_DIR"
+  elif [ -e "$VENV_DIR" ] || [ -L "$VENV_DIR" ]; then
     echo "[run] existing virtualenv is stale; recreating..."
     rm -rf "$VENV_DIR"
   fi
-  # Reject a too-old interpreter BEFORE building the venv: a 3.9 venv fails
-  # later with a baffling "no matching distribution" from pip instead.
-  if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'; then
-    echo "[run] python3 is $(python3 -V 2>&1 | cut -d' ' -f2) but früt Flow needs 3.10+." >&2
-    echo "      brew install python@3.12   (then re-run ./run.sh)" >&2
-    exit 1
-  fi
-  echo "[run] creating virtualenv..."
-  python3 -m venv "$VENV_DIR"
+  echo "[run] creating virtualenv with Python $(python_version "$PYTHON") ($PYTHON)..."
+  "$PYTHON" -m venv "$VENV_DIR"
 fi
 
 # Prefer the lock file (exact, verified-together versions) when this venv's
@@ -72,7 +133,7 @@ fi
 REQ_HASH="$(/usr/bin/shasum -a 256 "$REQ_FILE" | /usr/bin/awk '{print $1}')"
 if [ ! -f "$REQ_STAMP" ] || [ "$(cat "$REQ_STAMP")" != "$REQ_HASH" ]; then
   echo "[run] installing python deps from $(basename "$REQ_FILE")..."
-  "$VENV_PY" -m pip install --quiet --upgrade pip
+  "$VENV_PY" -m pip install --quiet "pip==$PIP_VERSION"
   "$VENV_PY" -m pip install --quiet -r "$REQ_FILE"
   printf '%s\n' "$REQ_HASH" > "$REQ_STAMP"
 else
