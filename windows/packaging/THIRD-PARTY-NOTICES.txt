@@ -1,0 +1,34 @@
+früt Flow for Windows — third-party software
+=============================================
+
+früt Flow is MIT-licensed (LICENSE.txt). It ships with, or downloads on first
+use, the following components under their own licenses.
+
+Shipped in this folder
+----------------------
+Python 3.13 .................. PSF License Agreement — https://docs.python.org/3/license.html
+Qt 6 / PySide6 6.12 .......... LGPL v3 — https://www.qt.io/licensing, source: https://code.qt.io
+                               (the Qt libraries are separate DLLs in _internal\PySide6 and
+                               may be replaced with compatible builds)
+NumPy ........................ BSD 3-Clause — https://numpy.org
+ONNX Runtime ................. MIT — https://github.com/microsoft/onnxruntime
+onnx-asr ..................... MIT — https://github.com/istupakov/onnx-asr
+sounddevice / PortAudio ...... MIT — https://github.com/spatialaudio/python-sounddevice, http://www.portaudio.com
+cffi ......................... MIT — https://cffi.readthedocs.io
+RapidFuzz .................... MIT — https://github.com/rapidfuzz/RapidFuzz
+jellyfish .................... MIT — https://github.com/jamesturk/jellyfish
+comtypes ..................... MIT — https://github.com/enthought/comtypes
+PyAV / FFmpeg ................ BSD 3-Clause / LGPL v2.1+ — https://github.com/PyAV-Org/PyAV, https://ffmpeg.org
+llama.cpp (llama\) ........... MIT — https://github.com/ggml-org/llama.cpp (llama\LICENSE-llama.cpp.txt)
+LLVM OpenMP runtime .......... Apache 2.0 with LLVM exception (llama\LICENSE-LLVM-OpenMP)
+Microsoft Visual C++ runtime . Microsoft Software License Terms (redistributable files)
+Phosphor Icons ............... MIT — https://phosphoricons.com
+web2 word list ............... Public domain (Webster's Second International, 1934)
+
+Downloaded on first use (not part of this folder)
+-------------------------------------------------
+NVIDIA Parakeet TDT 0.6B v2/v3 (ONNX export by istupakov)
+                               CC-BY-4.0 — https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2
+Qwen2.5 1.5B Instruct ....... Apache 2.0 — https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct
+Qwen2.5 3B Instruct .......... Qwen Research License (only if chosen in Settings)
+Llama 3.2 1B Instruct ........ Llama 3.2 Community License (only if chosen in Settings)

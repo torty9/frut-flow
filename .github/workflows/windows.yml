@@ -1,0 +1,179 @@
+# früt Flow for Windows: test on a real Windows desktop, build the app and its
+# installer, prove the built app works, and publish a release for windows-v* tags.
+#
+# The macOS app doesn't use any of this; it only runs when the Windows code or
+# the shared dictation core (frutflow/flow.py) changes.
+
+name: Windows
+
+on:
+  push:
+    branches: [main, windows-port]
+    tags: ["windows-v*"]
+    paths:
+      - "windows/**"
+      - "frutflow/flow.py"
+      - "frutflow/assets/phosphor/**"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    paths:
+      - "windows/**"
+      - "frutflow/flow.py"
+      - "frutflow/assets/phosphor/**"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: windows/requirements-build.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r windows/requirements-build.txt
+
+      - name: Restore downloaded models
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\frutflow\models
+          key: models-${{ hashFiles('windows/frutflow_win/models.py') }}
+
+      - name: Fetch llama-server (pinned, checksummed)
+        run: python windows/packaging/fetch_llama.py
+
+      - name: Tests that run anywhere
+        working-directory: windows
+        run: python -m unittest tests.test_core -v
+
+      - name: Live tests (clipboard, keyboard hook, Notepad, UI Automation)
+        working-directory: windows
+        run: python -m unittest tests.test_live_windows -v
+
+      - name: Build the app and the installer
+        run: python windows/packaging/build.py
+
+      - name: Record a test sentence with Windows text-to-speech
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Add-Type -AssemblyName System.Speech
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          "Voices: " + (($s.GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name }) -join ", ")
+          $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo 16000, ([System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen), ([System.Speech.AudioFormat.AudioChannel]::Mono)
+          $s.SetOutputToWaveFile("$env:RUNNER_TEMP\speech.wav", $fmt)
+          $s.Rate = -1
+          $s.Speak("Hey Henrik, can we move the meeting to Thursday at three? I want to go over the deployment and the GitHub issues before Friday.")
+          $s.Dispose()
+
+      - name: Self-test the built app (download models, transcribe, clean up, restyle)
+        shell: pwsh
+        run: |
+          $wav = "$env:RUNNER_TEMP\speech.wav"
+          $extra = @()
+          if (-not (Test-Path $wav)) {
+            # No text-to-speech voice on this runner: still exercise the whole
+            # pipeline on noise, just don't expect words back.
+            python -c "import wave,numpy as n; w=wave.open(r'$wav','wb'); w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes((n.random.default_rng(0).standard_normal(48000)*800).astype('<i2').tobytes()); w.close()"
+            $extra = @("--no-speech")
+          }
+          $p = Start-Process -FilePath windows\dist\frutflow\frutflow.exe -ArgumentList @("--selftest", $wav, "--out", "$PWD\selftest.json") -Wait -PassThru
+          Get-Content selftest.json
+          python windows/tests/check_selftest.py selftest.json @extra
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+
+      - name: Render every window with Windows fonts
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath windows\dist\frutflow\frutflow.exe -ArgumentList @("--selftest-ui", "$PWD\shots") -Wait -PassThru
+          Get-ChildItem shots | Select-Object Name, Length
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+
+      - name: Install, launch and uninstall like a user would
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem windows\dist\frutflow-setup-*.exe | Select-Object -First 1
+          Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=" -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\frutflow\frutflow.exe"
+          if (-not (Test-Path $exe)) { throw "not installed at $exe" }
+          $log = "$env:USERPROFILE\.flowdictate\flow.log"
+          Start-Process -FilePath $exe
+          $ok = $false
+          for ($i = 0; $i -lt 90; $i++) {
+            Start-Sleep -Seconds 2
+            if ((Test-Path $log) -and (Select-String -Path $log -Pattern "keyboard hook installed=True" -Quiet)) { $ok = $true; break }
+          }
+          Get-Content $log -Tail 60
+          Stop-Process -Name frutflow -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+          if (Get-Process llama-server -ErrorAction SilentlyContinue) { throw "llama-server outlived the app" }
+          Start-Process -FilePath "$env:LOCALAPPDATA\Programs\frutflow\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait
+          if (-not $ok) { throw "the installed app never finished starting" }
+
+      - name: Collect logs
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force logs | Out-Null
+          Copy-Item "$env:USERPROFILE\.flowdictate\*.log" logs -ErrorAction SilentlyContinue
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frutflow-windows
+          path: |
+            windows/dist/frutflow-setup-*.exe
+            selftest.json
+            shots/
+            logs/
+          if-no-files-found: warn
+          retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/windows-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: frutflow-windows
+      - name: Publish the installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" windows/dist/frutflow-setup-*.exe \
+            --repo "${{ github.repository }}" \
+            --title "früt Flow for Windows ${TAG#windows-v}" \
+            --notes-file - <<'EOF'
+          **früt Flow for Windows** — local, private push-to-talk dictation.
+
+          1. Download **frutflow-setup-….exe** below and run it. Windows may say
+             "Windows protected your PC" because the app isn't code-signed yet:
+             click **More info → Run anyway**.
+          2. früt Flow opens a welcome window and downloads its speech model
+             (~660 MB) and cleanup model (~1.1 GB) once. Everything runs on
+             your PC afterwards; your voice never leaves it.
+          3. Hold **Ctrl + Win**, speak, let go — the text appears where your
+             cursor is. The früt Flow icon is in the tray by the clock
+             (click **^** if it's hidden).
+          EOF

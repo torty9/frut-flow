@@ -1,0 +1,4 @@
+# Building the installer (CI): the runtime set plus the packager.
+-r requirements.txt
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.8

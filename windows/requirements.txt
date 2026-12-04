@@ -1,0 +1,27 @@
+# früt Flow for Windows — runtime dependencies (Python 3.13, 64-bit).
+#
+# Pinned exactly: the installer is built from these and what a friend runs
+# should be what CI tested. Everything runs on the PC; nothing here talks to a
+# server except the one-time model download (models.py, pinned + checksummed).
+
+numpy==2.5.4
+# Speech-to-text: NVIDIA Parakeet (the Mac's default engine) on ONNX Runtime.
+onnxruntime==1.31.0
+onnx-asr==0.12.0
+# Microphone (bundles PortAudio).
+sounddevice==0.5.6
+cffi==2.1.1
+# UI. Essentials only (Widgets, Gui, Network) — the full PySide6 adds ~250 MB
+# of Qt modules the app never loads. Qt 6.12 is the last to support Windows 10.
+PySide6-Essentials==6.12.0
+shiboken6==6.12.0
+# Proper-noun repair, shared with the Mac (flow.py's fuzzy corrector).
+rapidfuzz==3.14.6
+jellyfish==1.3.0
+# UI Automation: reading the field you dictate into (context awareness,
+# learning from your edits, the "never mind" safety check).
+comtypes==1.4.17
+# Transcribe Audio File: decodes m4a/mp3/flac/ogg/… (FFmpeg's libraries).
+av==19.0.1
+# The cleanup model runs in llama.cpp's own server (build/llama, fetched by
+# packaging/fetch_llama.py), not a Python package.

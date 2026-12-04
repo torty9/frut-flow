@@ -43,11 +43,19 @@ Restart, Open Log, and Quit**.
   typed — but only while your cursor is still in the app you dictated into.
   Configurable in `~/.flowdictate/config.json` (`undo_phrases`).
 
+## Windows
+
+There's a Windows version too, built on the same dictation core: hold
+**Ctrl + Win**, speak, let go. Download the installer from the
+[releases](https://github.com/torty9/frut-flow/releases) and see
+[`windows/README.md`](windows/README.md).
+
 ## Layout
 
 | Path | What it is |
 |---|---|
 | [`frutflow/flow.py`](frutflow/flow.py) | The whole app (transcription, hotkey, paste, learning, menu bar). |
+| [`windows/`](windows/README.md) | The Windows version: a layer around `flow.py` (keyboard hook, tray, Qt windows, ONNX/llama.cpp engines). |
 | [`frutflow/README.md`](frutflow/README.md) | Full setup, permissions, and configuration docs. |
 | `frutflow/*.command` / `*.sh` | Launchers, the self‑heal watchdog, and helpers. |
 | `frutflow/config.example.json` | Template for `~/.flowdictate/config.json`. |
