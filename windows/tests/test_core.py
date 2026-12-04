@@ -201,6 +201,67 @@ class HookLogic(unittest.TestCase):
         with mock.patch.object(winplat, "key_is_down", side_effect=OSError):
             self.assertTrue(app._hotkey_physically_down())    # unsure: still held
 
+    def _recording(self, cfg):
+        import time
+        app = _app(cfg)
+        app._on_key(ev(winplat.VK_RCONTROL))                    # the hook saw it go down
+        app.recorder.recording = True
+        app._capture_requested = True
+        app._record_started = time.monotonic() - 2.0
+        app._hook = mock.Mock()
+        return app
+
+    def test_lost_key_up_stops_after_two_up_reads_once_seen_down(self):
+        app = self._recording({"hotkey": "ctrl_r", "mode": "hold"})
+        self.assertEqual(app._requests, [True])
+        with mock.patch.object(winplat, "key_is_down", return_value=True):
+            self.assertFalse(app._check_lost_key_up_win())     # seen down: armed
+        with mock.patch.object(winplat, "key_is_down", return_value=False):
+            self.assertFalse(app._check_lost_key_up_win())     # 1st "up": wait
+            self.assertTrue(app._check_lost_key_up_win())      # 2nd "up": stop
+        self.assertEqual(app._requests, [True, False])
+        self.assertFalse(app._key_down)
+        self.assertEqual(app._held, set())
+        app._hook.forget_held_keys.assert_called_once()
+
+    def test_lost_key_up_needs_the_key_seen_down_and_consecutive_ups(self):
+        app = self._recording({"hotkey": "ctrl_r", "mode": "hold"})
+        with mock.patch.object(winplat, "key_is_down", return_value=False):
+            for _ in range(5):                                  # never seen down
+                self.assertFalse(app._check_lost_key_up_win())
+        reads = iter([True, False, True, False, True])          # never 2 ups in a row
+        with mock.patch.object(winplat, "key_is_down", side_effect=lambda vk: next(reads)):
+            for _ in range(5):
+                self.assertFalse(app._check_lost_key_up_win())
+        self.assertEqual(app._requests, [True])
+
+    def test_lost_key_up_is_hold_mode_only_and_respects_hands_free(self):
+        app = self._recording({"hotkey": "ctrl_r", "mode": "toggle"})
+        with mock.patch.object(winplat, "key_is_down", side_effect=[True, False, False]):
+            for _ in range(3):
+                self.assertFalse(app._check_lost_key_up_win())
+        app = self._recording({"hotkey": "ctrl_r", "mode": "hold"})
+        app._locked = True
+        with mock.patch.object(winplat, "key_is_down", side_effect=[True, False, False]):
+            for _ in range(3):
+                self.assertFalse(app._check_lost_key_up_win())
+
+    def test_the_windows_watchdog_runs_the_backstop(self):
+        app = _app({"hotkey": "ctrl_r"})
+        calls = []
+        for name in ("_check_hook_health", "_check_secure_desktop", "_check_lost_key_up_win"):
+            setattr(app, name, lambda n=name: calls.append(n))
+        sleeps = []
+
+        def fake_sleep(_s):            # one full tick, then stop at the next sleep
+            sleeps.append(_s)
+            if len(sleeps) > 1:
+                app._stopping = True
+        import time
+        with mock.patch.object(time, "sleep", side_effect=fake_sleep):
+            app._watchdog_loop()
+        self.assertIn("_check_lost_key_up_win", calls)
+
     def test_lock_screen_or_uac_forgets_held_keys(self):
         app = _app({"hotkey": "ctrl+cmd"})
         app._on_key(ev(winplat.VK_LCONTROL))

@@ -334,6 +334,25 @@ class WinFlowApp(flow.FlowApp):
         except Exception:  # noqa: BLE001
             return True
 
+    def _check_lost_key_up_win(self) -> bool:
+        """The Mac's lost-key-up backstop, one watchdog tick: in hold mode,
+        once this capture's hotkey has been seen physically down, two
+        consecutive "up" reads stop the capture (FlowApp._check_lost_key_up,
+        asking _hotkey_physically_down above). A key-up the hook never got —
+        a hook Windows skipped for being slow, a release in another session —
+        would otherwise record until the cap. When it fires, the hook's view
+        of held keys is stale too, so it is dropped.
+
+        A regular (non-modifier) hotkey is swallowed by the hook, so Windows
+        never marks it down: the backstop then simply never arms."""
+        stopped = self._check_lost_key_up()
+        if stopped:
+            self._held = set()
+            hook = self._hook
+            if hook is not None:
+                hook.forget_held_keys()
+        return stopped
+
     def _reinstall_hook(self, reason: str) -> bool:
         if self._stopping or not self._hook_lock.acquire(blocking=False):
             return False
@@ -420,6 +439,10 @@ class WinFlowApp(flow.FlowApp):
                 pass
             try:
                 self._check_secure_desktop()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._check_lost_key_up_win()
             except Exception:  # noqa: BLE001
                 pass
             with self._state_lock:

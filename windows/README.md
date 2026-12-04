@@ -123,7 +123,11 @@ Hotkey internals worth knowing: the hook ignores only events tagged with
 Ctrl Windows sends with AltGr (scan code 0x21D), and drops a held key that
 `GetAsyncKeyState` says is up when a combo turns on — key-ups on the secure
 desktop (Win+L, Ctrl+Alt+Del, UAC) never reach it; the watchdog also forgets
-held keys when the secure desktop takes or returns the keyboard.
+held keys when the secure desktop takes or returns the keyboard. In hold
+mode it also runs the Mac's lost-key-up backstop (`FlowApp._check_lost_key_up`
+via `GetAsyncKeyState`): once a capture's hotkey has been seen physically
+down, two consecutive "up" reads stop it. (A regular-key hotkey is swallowed
+by the hook, so Windows never marks it down and the backstop stays idle.)
 `send_paste()` returns False (text stays on the clipboard) when the secure
 desktop has the keyboard, the focused app is elevated, or SendInput delivers
 fewer events than asked. The HUD waveform reads `Recorder.current_level()` (falling back to an
