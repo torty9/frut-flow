@@ -895,8 +895,16 @@ class RecorderStopDeadlockTests(unittest.TestCase):
 
         rec = self._recording(HungStream())
         rec.STOP_TIMEOUT = 0.05
+        # Past STOP_TIMEOUT the clip comes back and the stop is still watched;
+        # only one still stuck at STOP_GIVE_UP marks the recorder wedged.
+        rec.STOP_GIVE_UP = 0.2
         try:
-            audio = rec.stop()
+            with redirect_stdout(io.StringIO()):
+                audio = rec.stop()
+                self.assertTrue(rec.closing)
+                deadline = time.monotonic() + 3.0
+                while not rec.wedged and time.monotonic() < deadline:
+                    time.sleep(0.01)
         finally:
             hang.set()
         self.assertTrue(rec.wedged)

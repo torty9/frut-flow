@@ -49,6 +49,68 @@ APP_BUNDLE_ID = "com.frutflow.dictation"
 _APP_CHILD_ENV = "FRUTFLOW_APP_CHILD"   # set only in the child: its parent-watch fd
 
 
+class _TimestampedStream:
+    """Prefix every log LINE with the local time (HH:MM:SS.mmm).
+
+    frutflow.app redirects stdout/stderr into ~/.flowdictate/flow.log, and a log
+    without times cannot say how long a microphone stop really took or what
+    happened next to it. Only the start of a line is stamped, so a print
+    without a newline or a progress bar's \\r is left alone. One lock keeps the
+    worker threads' prints from interleaving stamps mid-line.
+    """
+
+    def __init__(self, raw):
+        self._raw = raw
+        self._at_line_start = True
+        self._write_lock = threading.Lock()
+
+    @staticmethod
+    def _stamp() -> str:
+        now = time.time()
+        return "%s.%03d " % (time.strftime("%H:%M:%S", time.localtime(now)),
+                             int(now % 1 * 1000))
+
+    def write(self, s):
+        if not s:
+            return 0
+        with self._write_lock:
+            out = []
+            for piece in str(s).splitlines(keepends=True):
+                if self._at_line_start and piece.strip():
+                    out.append(self._stamp())
+                out.append(piece)
+                self._at_line_start = piece.endswith("\n")
+            self._raw.write("".join(out))
+        return len(s)
+
+    def flush(self):
+        return self._raw.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+def _timestamp_log_streams() -> None:
+    """Stamp stdout/stderr lines when they are NOT a terminal (i.e. the app is
+    writing flow.log). Interactive runs and piped CLI output stay plain."""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None or isinstance(stream, _TimestampedStream):
+            continue
+        try:
+            if stream.isatty():
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        setattr(sys, name, _TimestampedStream(stream))
+
+
+def _child_exit_status(code: int) -> int:
+    """The launcher's exit status for the app child's Popen return code: a
+    child killed by signal N (code -N) exits 128+N, as a shell would report."""
+    return 128 - code if code < 0 else code
+
+
 def _macos_major() -> int:
     import platform
     try:
@@ -90,6 +152,7 @@ def _run_app_in_child_if_needed() -> None:
             or "--no-menubar" in sys.argv
             or _macos_major() < 27):
         return
+    _timestamp_log_streams()
     # The child sees EOF on watch_r once we are gone; nothing is ever written.
     watch_r, watch_w = os.pipe()
     try:
@@ -110,7 +173,7 @@ def _run_app_in_child_if_needed() -> None:
     print(f"[flow] macOS 27+: running the app as child pid {child.pid} so its "
           "menu-bar icon can appear.", flush=True)
     code = child.wait()
-    sys.exit(128 - code if code < 0 else code)
+    sys.exit(_child_exit_status(code))
 
 
 if __name__ == "__main__":
@@ -797,9 +860,30 @@ class Recorder:
     """Records mono 16 kHz float32 audio between start() and stop()."""
 
     # How long stop() waits for the first audio buffer of a just-started stream,
-    # and for PortAudio's stop/close to return, before calling CoreAudio wedged.
+    # and for the audio thread to take a stop request (see _stop_stream).
     FIRST_BUFFER_WAIT = 0.5
+    CALLBACK_STOP_WAIT = 0.5
+    # After the audio thread ended the stream, how long to wait for PortAudio's
+    # "no longer running" notification before closing anyway.
+    CALLBACK_FINISH_WAIT = 1.0
+    # A stop still running after STOP_TIMEOUT is slow: the clip is handed back,
+    # diagnostics are logged, and a watcher keeps waiting. Only a stop still
+    # stuck at STOP_GIVE_UP counts as a CoreAudio deadlock (FlowApp restarts).
     STOP_TIMEOUT = 3.0
+    STOP_GIVE_UP = 15.0
+
+    # Class-level defaults, so a recorder built without __init__ (tests) works.
+    wedged = False
+    closing = False         # a timed-out stop is still being waited for
+    needs_reinit = False    # the last stop/close raised: refresh PortAudio first
+    on_stop_hang = None     # called once when a stop passes STOP_TIMEOUT
+    on_wedged = None        # called once when a stop passes STOP_GIVE_UP
+    last_stop_ms = None
+    last_stop_how = ""
+    _abandoned = ()
+    _cb_stop = False        # guarded by _frames_lock; read by the audio thread
+    _stream_events = None   # (stop taken by the callback, PortAudio finished)
+    _last_block = None
 
     def __init__(self, sample_rate: int = SAMPLE_RATE):
         import sounddevice as sd  # imported lazily so --setup works without it
@@ -811,38 +895,70 @@ class Recorder:
         self._frames_lock = threading.Lock()
         self._audio_flowing = threading.Event()
         self.recording = False
-        # Loudness of the latest audio block (RMS, 0..1), written by the audio
-        # thread and read by the HUD's waveform. A plain float: assignment is
-        # atomic, so neither side needs a lock.
-        self.level = 0.0
+        # The newest audio block, for the HUD's waveform (see current_level). A
+        # plain reference: assignment is atomic, so neither side needs a lock.
+        self._last_block = None
         # Set once a stream's stop/close never returned (a CoreAudio deadlock).
         # The process can't use the mic again after that; FlowApp restarts.
         self.wedged = False
-        self._abandoned = []   # wedged streams, kept alive so GC never closes them
+        self._abandoned = []   # stuck streams, kept alive so GC never closes them
 
     def _callback(self, indata, frames, time_info, status):  # noqa: ARG002
-        # status carries xrun warnings; we just keep grabbing audio.
+        # status carries xrun warnings; we just keep grabbing audio. This is the
+        # real-time audio thread: copy the block and get out. The HUD computes
+        # its loudness on the main thread (current_level).
         self._audio_flowing.set()
-        try:
-            self.level = float(np.sqrt(np.mean(np.square(indata))))
-        except Exception:  # noqa: BLE001  cosmetic only; never hurt the capture
-            pass
+        block = indata.copy()
+        self._last_block = block
         with self._frames_lock:
             if self.recording:
-                self._frames.append(indata.copy())
+                self._frames.append(block)
+            if self._cb_stop:
+                # stop() asked this thread to end the stream (see _stop_stream).
+                # Acknowledged under the lock, so stop() can never also stop the
+                # unit from outside while this one is on its way down.
+                events = self._stream_events
+                if events is not None:
+                    events[0].set()
+                raise self._sd.CallbackStop
+
+    def current_level(self) -> float:
+        """Loudness (RMS, 0..1) of the newest audio block, for the HUD's
+        waveform; 0.0 when nothing is recording. Runs on the caller's thread."""
+        block = self._last_block
+        if block is None or not self.recording:
+            return 0.0
+        try:
+            return float(np.sqrt(np.mean(np.square(block))))
+        except Exception:  # noqa: BLE001  cosmetic only
+            return 0.0
 
     def _open_stream(self):
         # Timed separately so flow.log can answer "how long does the mic take to
         # come up?" with data: device open (CoreAudio/PortAudio setup) vs start.
         t0 = time.monotonic()
+        events = (threading.Event(), threading.Event())
+        self._cb_stop = False
         stream = self._sd.InputStream(
             samplerate=self.sample_rate,
             channels=CHANNELS,
             dtype="float32",
             callback=self._callback,
+            finished_callback=events[1].set,
         )
         t1 = time.monotonic()
-        stream.start()
+        self._stream_events = events
+        try:
+            stream.start()
+        except Exception:
+            # Opened but would not start: close it rather than leak a stream
+            # (and its CoreAudio unit) on every failed attempt.
+            self._stream_events = None
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
         self.last_open_ms = (t1 - t0) * 1000.0
         self.last_start_ms = (time.monotonic() - t1) * 1000.0
         return stream
@@ -863,11 +979,14 @@ class Recorder:
         """Refresh idle audio state after a *visible* wake.
 
         Returns ``True`` when PortAudio was refreshed and ``False`` when a capture
-        was already active (the next ``start`` still has its retry path).  Never
-        tears the global audio library down underneath a live stream.
+        was already active (the next ``start`` still has its retry path) or a
+        stream is stuck closing — terminating PortAudio under it would hang on
+        the same CoreAudio lock.  Never tears the global audio library down
+        underneath a live stream.
         """
         with self._lock:
-            if self.recording or self._stream is not None:
+            if (self.recording or self._stream is not None or self.closing
+                    or self.wedged or self._abandoned):
                 return False
             try:
                 self._reinitialize_locked()
@@ -879,9 +998,23 @@ class Recorder:
         with self._lock:
             if self.recording:
                 return
+            if self.closing or self.wedged:
+                # The last stream's stop is still inside CoreAudio; opening
+                # another would block on the same lock.
+                raise RuntimeError("the previous microphone stream is still "
+                                   "closing")
             with self._frames_lock:
                 self._frames = []
+            self._last_block = None   # the waveform must not open on the last clip
             self._audio_flowing.clear()
+            if self.needs_reinit:
+                # The last stop/close raised (a device vanished mid-stop), so
+                # PortAudio's device state is suspect: refresh it first.
+                self.needs_reinit = False
+                try:
+                    self._reinitialize_locked()
+                except Exception:  # noqa: BLE001  the retry below tries again
+                    pass
             try:
                 self._stream = self._open_stream()
             except Exception:  # noqa: BLE001
@@ -895,8 +1028,9 @@ class Recorder:
                 self._stream = self._open_stream()   # raises to caller if still bad
             self.recording = True
 
-    def _stop_stream(self, stream) -> bool:
-        """Stop and close ``stream``; False if PortAudio never returned.
+    def _stop_stream(self, stream, t0: float) -> bool:
+        """Stop and close ``stream``; False if PortAudio hasn't returned within
+        STOP_TIMEOUT (a watcher then tells a slow stop from a deadlock).
 
         Stopping a stream whose IO thread is still delivering CoreAudio's
         "started" notification deadlocks inside PortAudio (FinishStoppingStream
@@ -904,53 +1038,185 @@ class Recorder:
         holds that and waits for the AudioUnit lock in startStopCallback). A
         quick tap of the hotkey hit it on 2026-09-30 and left the app
         "listening" forever. The first audio buffer means the IO thread is past
-        that notification, so wait for it; and stop on a helper thread so a
-        deadlock that still happens can't take the capture worker with it.
+        that notification, so wait for it.
+
+        CoreAudio sends the same notification on the IO thread whenever it
+        restarts the unit (an overloaded IO cycle, a device change), so a stop
+        from outside can still collide with it on an ordinary clip. The stream
+        is therefore ended FROM the audio thread: the callback raises
+        CallbackStop, PortAudio's IO proc stops its own unit (which never waits
+        on itself), and the finished callback fires once the unit has reported
+        it is no longer running. stop()/close() then find a unit that is
+        already stopped, so nothing waits on the IO thread with the lock held.
+        (abort() would not help: for an input-only stream PortAudio's abort and
+        stop both go straight to FinishStoppingStream.) A stream whose callback
+        no longer arrives (device gone) falls back to the direct stop. Either
+        way the stop runs on a helper thread, so a deadlock that still happens
+        can't take the capture worker with it.
         """
         self._audio_flowing.wait(self.FIRST_BUFFER_WAIT)
-
-        def stop_and_close():
-            try:
-                stream.stop()
-            finally:
-                stream.close()
-
+        events = self._stream_events
+        how = ["direct"]
         errors = []
 
         def run():
             try:
-                stop_and_close()
+                if events is not None and self._audio_flowing.is_set():
+                    taken, finished = events
+                    with self._frames_lock:
+                        self._cb_stop = True
+                    if not taken.wait(self.CALLBACK_STOP_WAIT):
+                        # No callback came: withdraw the request before stopping
+                        # from outside, so the two can never run at once.
+                        with self._frames_lock:
+                            self._cb_stop = False
+                    if taken.is_set():
+                        how[0] = ("callback" if finished.wait(
+                            self.CALLBACK_FINISH_WAIT) else "callback, unconfirmed")
+                try:
+                    stream.stop()
+                finally:
+                    stream.close()
             except Exception as e:  # noqa: BLE001  re-raised on the caller
                 errors.append(e)
 
         worker = threading.Thread(target=run, name="audio-stop", daemon=True)
         worker.start()
         worker.join(self.STOP_TIMEOUT)
+        self.last_stop_how = how[0]
         if worker.is_alive():
             self._abandoned.append(stream)
+            self.closing = True
+            self.last_stop_how = "still closing"
+            self._watch_slow_stop(worker, stream, t0, errors)
             return False
         if errors:
             raise errors[0]
         return True
+
+    def _watch_slow_stop(self, worker, stream, t0: float, errors: list) -> None:
+        """A stop passed STOP_TIMEOUT. Log diagnostics now, then keep waiting
+        off the capture path: a stop that is merely slow comes back and nothing
+        else happens; one still stuck at STOP_GIVE_UP is a CoreAudio deadlock."""
+        print(f"[flow] the microphone stop has not returned after "
+              f"{self.STOP_TIMEOUT:.1f}s — keeping the clip and waiting up to "
+              f"{self.STOP_GIVE_UP:.0f}s before calling CoreAudio stuck.",
+              flush=True)
+        hook = self.on_stop_hang
+        if hook is not None:
+            try:
+                hook()
+            except Exception:  # noqa: BLE001  diagnostics only
+                pass
+
+        def watch():
+            worker.join(max(0.0, self.STOP_GIVE_UP - (time.monotonic() - t0)))
+            took = time.monotonic() - t0
+            if worker.is_alive():
+                print(f"[flow] the microphone stop never returned ({took:.0f}s) "
+                      "— CoreAudio is deadlocked.", flush=True)
+                self.wedged = True
+                self.closing = False
+                hook = self.on_wedged
+                if hook is not None:
+                    try:
+                        hook()
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[flow] wedge handler failed: {e}", flush=True)
+                return
+            try:
+                self._abandoned.remove(stream)
+            except ValueError:
+                pass
+            if errors:
+                self.needs_reinit = True
+            print(f"[flow] the slow microphone stop returned after {took:.1f}s"
+                  + (f" with {errors[0]!r}" if errors else "")
+                  + " — no restart needed.", flush=True)
+            self.closing = False
+
+        threading.Thread(target=watch, name="audio-stop-watch",
+                         daemon=True).start()
 
     def stop(self) -> np.ndarray | None:
         with self._lock:
             if not self.recording:
                 return None
             stream = self._stream
+            t0 = time.monotonic()
             try:
-                if stream is not None and not self._stop_stream(stream):
-                    self.wedged = True
+                if stream is not None:
+                    self._stop_stream(stream, t0)
+            except Exception as e:  # noqa: BLE001
+                # stop/close can raise when the device vanished mid-stop
+                # (AirPods disconnecting). The audio is already captured: keep
+                # it, and refresh PortAudio before the next open.
+                self.needs_reinit = True
+                print(f"[flow] stopping the microphone failed ({e!r}) — keeping "
+                      "the clip; audio is re-initialised before the next "
+                      "recording.", flush=True)
             finally:
                 self._stream = None
-                self.recording = False
-            with self._frames_lock:
-                frames = list(self._frames)
-                self._frames = []
-            if not frames:
-                return None
-            return np.concatenate(frames, axis=0).flatten()
+                with self._frames_lock:
+                    self.recording = False
+                    frames = self._frames
+                    self._frames = []
+                self.last_stop_ms = (time.monotonic() - t0) * 1000.0
+        if not frames:
+            return None
+        return np.concatenate(frames, axis=0).flatten()
 
+
+# Marks keystrokes früt Flow synthesizes itself (CGEventSourceSetUserData on the
+# event source), so the hotkey tap can tell them from the user's own keys.
+FLOW_SYNTHETIC_TAG = 0x66727574   # "frut"
+
+# Newest stop-hang-*.txt native samples kept in ~/.flowdictate.
+_STOP_HANG_KEEP = 3
+
+
+def _stop_hang_diagnostics() -> None:
+    """A microphone stop passed Recorder.STOP_TIMEOUT: write every Python
+    thread's stack to the log, and have /usr/bin/sample record the native stacks
+    (where PortAudio/CoreAudio is actually waiting) to
+    ~/.flowdictate/stop-hang-<time>.txt, keeping the newest _STOP_HANG_KEEP.
+    Best-effort; never raises."""
+    try:
+        import faulthandler
+        print("[flow] thread stacks while the microphone stop hangs:", flush=True)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        sys.stderr.flush()
+    except Exception as e:  # noqa: BLE001
+        print(f"[flow] couldn't dump the thread stacks ({e}).", flush=True)
+    try:
+        old = sorted(CONFIG_DIR.glob("stop-hang-*.txt"))
+        for stale in old[:max(0, len(old) - (_STOP_HANG_KEEP - 1))]:
+            stale.unlink(missing_ok=True)
+        out = CONFIG_DIR / time.strftime("stop-hang-%Y%m%d-%H%M%S.txt")
+
+        def run_sample():
+            try:
+                r = subprocess.run(
+                    ["/usr/bin/sample", str(os.getpid()), "1", "-file", str(out)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=60)
+                if r.returncode == 0 and out.exists():
+                    print(f"[flow] native stacks of the hanging stop: {out}",
+                          flush=True)
+                else:
+                    print(f"[flow] sample couldn't record the hanging stop "
+                          f"(exit {r.returncode}).", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"[flow] sample couldn't record the hanging stop ({e}).",
+                      flush=True)
+
+        threading.Thread(target=run_sample, name="stop-hang-sample",
+                         daemon=True).start()
+    except Exception as e:  # noqa: BLE001
+        print(f"[flow] couldn't start sample for the hanging stop ({e}).",
+              flush=True)
 
 # ---------------------------------------------------------------------------
 # Transcription back-ends
@@ -4421,6 +4687,7 @@ def _send_paste() -> None:
     import Quartz
     V_KEYCODE = 9  # 'v' on the US layout; layout-independent for Cmd-V chords.
     src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+    Quartz.CGEventSourceSetUserData(src, FLOW_SYNTHETIC_TAG)   # hotkey tap skips it
     down = Quartz.CGEventCreateKeyboardEvent(src, V_KEYCODE, True)
     up = Quartz.CGEventCreateKeyboardEvent(src, V_KEYCODE, False)
     Quartz.CGEventSetFlags(down, Quartz.kCGEventFlagMaskCommand)
@@ -7682,7 +7949,17 @@ def _hud_controller_class():
                     return
                 print(f"[flow] HUD not visible after showing it: "
                       f"{self._visibility_report()}", flush=True)
-                self._panel.orderFrontRegardless()
+                # Over a full-screen app the pill was ordered in on another
+                # Space (active-space=False). Re-assert that it joins every
+                # Space, including full-screen ones, then order it out and in
+                # again: re-raising a window the server already placed on the
+                # wrong Space leaves it there.
+                p = self._panel
+                p.setCollectionBehavior_(int(p.collectionBehavior())
+                                         | _CB_ALL | _CB_STATIONARY | _CB_FSAUX)
+                p.orderOut_(None)
+                self._position()
+                p.orderFrontRegardless()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -7840,7 +8117,10 @@ def _hud_controller_class():
         def waveTick_(self, _timer):
             try:
                 from Quartz import CATransaction
-                raw = float(getattr(self._app.recorder, "level", 0.0))
+                # The audio thread only stores its newest block; the RMS is
+                # computed here, on the main thread.
+                level = getattr(self._app.recorder, "current_level", None)
+                raw = float(level()) if callable(level) else 0.0
                 # RMS -> 0..1 on a dB scale: -52 dBFS (room hiss) is flat, -16 dBFS
                 # (loud speech) is full height.
                 db = 20.0 * math.log10(max(raw, 1e-6))
@@ -10929,10 +11209,22 @@ def _display_is_awake() -> bool:
 
 
 class FlowApp:
+    # Class-level defaults (tests build FlowApp without __init__).
+    _mic_stopping = False        # _end is inside recorder.stop() (guarded by _state_lock)
+    _wedge_restart_started = False
+    # Hold-mode release backstop: [capture generation, key seen down, misses].
+    _release_watch = None
+    _RELEASE_MIN_HELD_SECONDS = 0.5
+    _RELEASE_CONFIRM_CHECKS = 2
+
     def __init__(self, cfg: dict, transcriber):
         self.cfg = cfg
         self.transcriber = transcriber
         self.recorder = Recorder()
+        # A stop past Recorder.STOP_TIMEOUT logs stacks + a native sample; one
+        # still stuck at STOP_GIVE_UP restarts the app once the clip is pasted.
+        self.recorder.on_stop_hang = _stop_hang_diagnostics
+        self.recorder.on_wedged = self._restart_after_audio_wedge
         self.hotkey_name = cfg["hotkey"]
         self.target_vks = resolve_target_vks(cfg["hotkey"])
         self.debug = bool(cfg.get("debug", False))
@@ -11121,11 +11413,17 @@ class FlowApp:
 
     # -- recording lifecycle -------------------------------------------------
 
-    def _request_capture(self, begin: bool) -> None:
-        """Queue a capture transition without blocking the event-tap callback."""
+    def _request_capture(self, begin: bool, *, force: bool = False) -> None:
+        """Queue a capture transition without blocking the event-tap callback.
+
+        ``force`` queues a stop even when the desired state already says
+        "stopped": the runaway guard uses it so a recorder that somehow outlived
+        its request is closed instead of being re-reported every second.
+        """
         begin = bool(begin)
         with self._state_lock:
-            if begin == self._capture_requested:
+            if begin == self._capture_requested and not (
+                    force and not begin and self.recorder.recording):
                 return
             self._capture_requested = begin
             self._capture_generation += 1
@@ -11152,6 +11450,19 @@ class FlowApp:
             except Exception as e:  # noqa: BLE001  keep control worker alive
                 print(f"[flow] capture worker error: {e}", flush=True)
 
+    def _drop_failed_begin(self, generation: int | None) -> None:
+        """Roll back a begin that never opened the mic: the desired state, and
+        the hands-free latch a backtick may have set while the open was pending
+        (left on, it made the NEXT ordinary hold keep recording after release,
+        because _on_key_up skips the stop while locked). Only when this failed
+        transition is still the newest one: a later release/re-press may already
+        be queued while CoreAudio was blocking."""
+        with self._state_lock:
+            if (generation is None
+                    or generation == self._capture_generation):
+                self._capture_requested = False
+                self._locked = False
+
     def _begin(self, *, generation: int | None = None) -> None:
         with self._state_lock:
             if self.recorder.recording:
@@ -11159,13 +11470,18 @@ class FlowApp:
         if self.recorder.wedged:
             # Opening another stream would block on the same stuck CoreAudio
             # lock; the restart scheduled in _end brings the mic back.
-            with self._state_lock:
-                if (generation is None
-                        or generation == self._capture_generation):
-                    self._capture_requested = False
+            self._drop_failed_begin(generation)
             print("[flow] the microphone is stuck — früt Flow is restarting.",
                   flush=True)
             play("Basso", self.cfg)
+            return
+        if getattr(self.recorder, "closing", False):
+            # The last stop is still inside CoreAudio (see Recorder._stop_stream);
+            # a press that slipped in before it started is dropped quietly.
+            self._drop_failed_begin(generation)
+            print("[flow] hotkey ignored: the microphone is still closing.",
+                  flush=True)
+            self._reflect_pipeline_status()
             return
         # CoreAudio may block while devices settle after wake. The capture worker
         # already serializes start/stop, so do not hold the app-state lock that the
@@ -11173,13 +11489,7 @@ class FlowApp:
         try:
             self.recorder.start()
         except Exception as e:  # noqa: BLE001  mic failed even after reinit
-            with self._state_lock:
-                # Only roll back the desired state if this failed transition is
-                # still the newest one. A later release/re-press may already be
-                # queued while CoreAudio was blocking.
-                if (generation is None
-                        or generation == self._capture_generation):
-                    self._capture_requested = False
+            self._drop_failed_begin(generation)
             print(f"[flow] could not open the microphone: {e} — try again "
                   "in a moment (if it persists, check System Settings ▸ "
                   "Privacy ▸ Microphone or restart früt Flow).", flush=True)
@@ -11217,8 +11527,11 @@ class FlowApp:
         """
         with self._state_lock:
             busy = self._processing_started is not None
-        if self.recorder.recording:
+            stopping = self._mic_stopping
+        if self.recorder.recording and not stopping:
             self._set_status("🔴", "● Listening…")
+        elif stopping:
+            self._set_status("⏳", "● Transcribing…")
         elif busy or not self._work_q.empty():
             self._set_status("⏳", "● Transcribing…")
         else:
@@ -11240,11 +11553,26 @@ class FlowApp:
         if idle:
             self._refresh_audio_if_pending()
             return
+        # The key is up: say so BEFORE the stop. CoreAudio can take seconds to
+        # let go of the mic, and a pill still saying "Listening" through that
+        # made people press again, losing that dictation. Presses are ignored
+        # until the stop is done (_on_key_down).
+        with self._state_lock:
+            self._mic_stopping = True
+        self._set_status("⏳", "● Transcribing…")
         # stream.stop/close and the final NumPy concatenate can both be slow; keep
         # them off the state lock for the same event-tap responsiveness reason.
-        audio = self.recorder.stop()
-        with self._state_lock:
-            self._record_started = 0.0
+        try:
+            audio = self.recorder.stop()
+        finally:
+            with self._state_lock:
+                self._mic_stopping = False
+                self._record_started = 0.0
+        stop_ms = getattr(self.recorder, "last_stop_ms", None)
+        if isinstance(stop_ms, (int, float)):
+            print(f"[flow] ■ mic stopped in {stop_ms:.0f} ms "
+                  f"({getattr(self.recorder, 'last_stop_how', '') or 'direct'}).",
+                  flush=True)
         if self.recorder.wedged:
             # Queue the clip first, so the restart waits for its paste.
             try:
@@ -11286,9 +11614,10 @@ class FlowApp:
         normal quit would hang in PortAudio's exit handler on the same lock, so
         this schedules a fresh launch and then leaves with os._exit.
         """
-        if getattr(self, "_wedge_restart_started", False):
-            return
-        self._wedge_restart_started = True
+        with self._state_lock:
+            if self._wedge_restart_started:
+                return
+            self._wedge_restart_started = True
         print("[flow] CoreAudio deadlocked while stopping the microphone — "
               "restarting früt Flow once this clip is pasted.", flush=True)
 
@@ -11849,15 +12178,36 @@ class FlowApp:
     # These stay trivial — they only flip flags / kick off a worker thread, so
     # the Quartz callback never blocks (which would make macOS disable the tap).
 
+    def _mic_unavailable(self) -> str | None:
+        """Why a new capture can't start right now (None when it can): the
+        last stop is still running or stuck, or a restart is on its way."""
+        rec = self.recorder
+        with self._state_lock:
+            if self._mic_stopping:
+                return "the microphone is still stopping"
+            if self._wedge_restart_started or getattr(rec, "wedged", False):
+                return "früt Flow is restarting the stuck microphone"
+        if getattr(rec, "closing", False):
+            return "the microphone is still closing"
+        return None
+
     def _on_key_down(self) -> None:
         if self.cfg["mode"] == "hold":
-            self._request_capture(True)
+            begin = True
         else:  # toggle
             now = time.monotonic()
             if now - self._last_toggle < 0.3:   # debounce key auto-repeat
                 return
             self._last_toggle = now
-            self._request_capture(not self._capture_requested)
+            begin = not self._capture_requested
+        if begin:
+            # Quietly, with no Basso: the pill already says "Transcribing", and
+            # a capture queued behind a stuck stop was only ever rejected.
+            why = self._mic_unavailable()
+            if why:
+                print(f"[flow] hotkey ignored: {why}.", flush=True)
+                return
+        self._request_capture(begin)
 
     def _on_key_up(self) -> None:
         # When LOCKED, releasing the hotkey must NOT stop the capture — that's the
@@ -11866,6 +12216,78 @@ class FlowApp:
         # so the latch guard lives here (not at the call sites).
         if self.cfg["mode"] == "hold" and not self._locked:
             self._request_capture(False)
+
+    # -- lost key-up backstop (hold mode, driven by the watchdog) -------------
+    #
+    # The event tap is the primary release signal, but not a guaranteed one:
+    # macOS disables a tap it considers slow and delivers that window's events
+    # without us (secure input does the same). A key-up lost that way kept the
+    # mic open until the record cap. So each watchdog tick asks the window
+    # server whether the hotkey is physically held. Trust is earned per
+    # capture: it may only act after the key was seen DOWN during this very
+    # capture and then reads up on consecutive checks. A keyboard the HID state
+    # can't see (a remote or synthetic source) never confirms, so it never cuts
+    # a live dictation short; the record cap still applies there.
+
+    def _hotkey_physically_down(self) -> bool:
+        """Is any key of the hotkey held right now, per the HID system state?
+        Conservative: for a modifier hotkey a set class flag also counts as
+        down, and a failed query counts as down."""
+        try:
+            import Quartz
+            state = Quartz.kCGEventSourceStateHIDSystemState
+            vks = [int(vk) for vk in self.target_vks]
+            for vk in vks:
+                if Quartz.CGEventSourceKeyState(state, vk):
+                    return True
+            masks = {_MODIFIER_CLASS_MASK_BY_VK.get(vk) for vk in vks}
+            masks.discard(None)
+            if masks:
+                flags = int(Quartz.CGEventSourceFlagsState(state))
+                if any(flags & mask for mask in masks):
+                    return True
+            return False
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _check_lost_key_up(self) -> bool:
+        """One watchdog tick of the backstop; True when it stopped a capture."""
+        with self._state_lock:
+            live = bool(self.cfg.get("mode") == "hold"
+                        and self.recorder.recording
+                        and self._capture_requested
+                        and not self._locked
+                        and not self._mic_stopping
+                        and self._record_started)
+            generation = self._capture_generation
+            held_for = (time.monotonic() - self._record_started) if live else 0.0
+        watch = self._release_watch
+        if not live:
+            self._release_watch = None
+            return False
+        if watch is None or watch[0] != generation:
+            watch = self._release_watch = [generation, False, 0]
+        if held_for < self._RELEASE_MIN_HELD_SECONDS:
+            return False
+        if self._hotkey_physically_down():
+            watch[1], watch[2] = True, 0
+            return False
+        if not watch[1]:
+            return False
+        watch[2] += 1
+        if watch[2] < self._RELEASE_CONFIRM_CHECKS:
+            return False
+        self._release_watch = None
+        with self._state_lock:   # re-entrant: _request_capture takes it too
+            if (generation != self._capture_generation or self._locked
+                    or not self._capture_requested):
+                return False     # released, re-pressed or latched meanwhile
+            print("[flow] the hotkey is up but its key-up never reached the "
+                  "event tap — stopping the capture from the physical key "
+                  "state.", flush=True)
+            self._key_down = False
+            self._request_capture(False)
+        return True
 
     def _watchdog_loop(self) -> None:
         """Background guardian on its own daemon thread. Jobs:
@@ -11931,9 +12353,18 @@ class FlowApp:
                 print("[flow] recording exceeded "
                       f"{self._MAX_RECORD_SECONDS:.0f}s — auto-stopping.",
                       flush=True)
-                self._key_down = False
-                self._locked = False   # a runaway LOCKED capture is still capped (belt-and-suspenders; _end clears it too)
-                self._request_capture(False)
+                with self._state_lock:
+                    self._key_down = False
+                    self._locked = False   # a runaway LOCKED capture is still capped (belt-and-suspenders; _end clears it too)
+                # force: close the mic even if the desired state already says
+                # "stopped" — otherwise a desynced recorder would be reported
+                # as runaway every second and never actually stop.
+                self._request_capture(False, force=True)
+            # (1b) hold mode: a key-up the tap never saw (see _check_lost_key_up)
+            try:
+                self._check_lost_key_up()
+            except Exception:  # noqa: BLE001  never let the watchdog die
+                pass
             # Event taps are expected to be disabled during lid-closed DarkWakes.
             # Do not re-enable/rebuild them until a visible wake is coalesced above.
             if not display_awake:
@@ -12092,6 +12523,18 @@ class FlowApp:
 
             keycode = Quartz.CGEventGetIntegerValueField(
                 event, Quartz.kCGKeyboardEventKeycode)
+            # Never react to keystrokes we synthesized ourselves (the Cmd-V
+            # paste, the "never mind" backspaces): with V or Delete bound as
+            # the hotkey they would start a capture and be swallowed, so the
+            # dictation never landed. Ours carry FLOW_SYNTHETIC_TAG or our pid.
+            if keycode in self.target_vks and (
+                    Quartz.CGEventGetIntegerValueField(
+                        event, Quartz.kCGEventSourceUserData)
+                    == FLOW_SYNTHETIC_TAG
+                    or Quartz.CGEventGetIntegerValueField(
+                        event, Quartz.kCGEventSourceUnixProcessID)
+                    == os.getpid()):
+                return event
             handled = False
             if et == int(Quartz.kCGEventKeyDown):
                 handled = self._handle_event(et, keycode, True)
@@ -13084,9 +13527,14 @@ def transcribe_file(cfg: dict, path: str, *, copy: bool = False) -> int:
         elif cfg.get("vocab_biasing", "hotwords") == "hotwords":
             hotwords = build_hotwords(cfg)
 
-    raw = tb.transcribe(audio, prompt=prompt, hotwords=hotwords)
-    # A transcript is a record of what was said — never restyle it.
-    text = str(clean(raw, {**cfg, "style": "verbatim"}))
+    try:
+        raw = tb.transcribe(audio, prompt=prompt, hotwords=hotwords)
+        # A transcript is a record of what was said — never restyle it.
+        text = str(clean(raw, {**cfg, "style": "verbatim"}))
+    except Exception as e:  # noqa: BLE001  a clear message, not a traceback
+        print(f"[flow] couldn't transcribe {Path(path).name}: {e}",
+              file=sys.stderr)
+        return 1
     if not text:
         print("[flow] (no speech detected)", file=sys.stderr)
         return 0
@@ -13392,6 +13840,11 @@ def main() -> int:
         return 0
 
     cfg = load_config()
+    # Only the long-running app reaches this point; every one-shot command above
+    # has returned, so timestamps never leak into piped CLI output.
+    _timestamp_log_streams()
+    print(time.strftime("[flow] starting — %Y-%m-%d %Z; log lines are stamped "
+                        "with local time."), flush=True)
 
     # Single-instance guard for the LONG-RUNNING app only (one-shot commands
     # like --transcribe stay usable while the app runs). Launching from
