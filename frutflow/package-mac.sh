@@ -62,7 +62,7 @@ Requirements:
 - macOS 14 (Sonoma) or newer
 - An internet connection and ~3-5 GB free disk space for the one-time setup
 
-The installer puts Homebrew and Python 3.10+ in place itself if they are
+The installer puts Homebrew and Python 3.12 in place itself if they are
 missing; it asks before installing Homebrew.
 
 First run:
@@ -102,8 +102,10 @@ Manual fallback:
 2. cd into the unzipped "frut-flow" folder.
 3. Run:
    chmod +x *.sh *.command
+   brew install python@3.12
    ./run.sh --setup
    ./run.sh
+(run.sh needs Homebrew and Python 3.10 to 3.14; it uses 3.12 when present.)
 README
 
 chmod +x "$STAGE"/*.sh "$STAGE"/*.command

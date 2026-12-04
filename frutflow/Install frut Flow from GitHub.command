@@ -3,7 +3,13 @@
 # from GitHub before running the normal macOS installer.
 set -euo pipefail
 
-REPO_ZIP_URL="${FRUTFLOW_REPO_ZIP_URL:-https://github.com/torty9/frut-flow/archive/refs/heads/main.zip}"
+# WHAT gets installed. There are no tagged releases yet, so this follows the
+# tip of the main branch: whoever runs this file gets whatever main holds at
+# that moment, including changes made after the file was sent. To pin a
+# release once one is tagged, change this to "tags/<tag>" (e.g. "tags/v1.0");
+# GitHub serves branches and tags alike at archive/refs/<ref>.zip.
+FRUTFLOW_REF="${FRUTFLOW_REF:-heads/main}"
+REPO_ZIP_URL="${FRUTFLOW_REPO_ZIP_URL:-https://github.com/torty9/frut-flow/archive/refs/$FRUTFLOW_REF.zip}"
 TMP_ROOT=""
 
 cleanup() {
@@ -31,14 +37,6 @@ load_homebrew_path() {
   fi
 }
 
-python_is_new_enough() {
-  command -v python3 >/dev/null 2>&1 || return 1
-  python3 - <<'PY'
-import sys
-raise SystemExit(0 if sys.version_info >= (3, 10) else 1)
-PY
-}
-
 ensure_homebrew() {
   load_homebrew_path
   if command -v brew >/dev/null 2>&1; then
@@ -54,23 +52,22 @@ ensure_homebrew() {
     *) fail "Homebrew was not installed." ;;
   esac
 
-  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  # Download first, then run: with the download inline, a failed curl handed
+  # bash an EMPTY script, which "succeeded", and the user was told Homebrew had
+  # been installed but was missing from PATH.
+  local installer
+  installer="$(curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" ||
+    fail "Could not download the Homebrew installer (no network connection?)."
+  [ -n "$installer" ] || fail "The Homebrew installer download was empty."
+  /bin/bash -c "$installer"
   load_homebrew_path
-  command -v brew >/dev/null 2>&1 || fail "Homebrew installed, but brew is not on PATH."
+  command -v brew >/dev/null 2>&1 ||
+    fail "Homebrew installed, but brew is not available on PATH."
 }
 
-ensure_python() {
-  if python_is_new_enough; then
-    return 0
-  fi
-
-  echo "Python 3.10 or newer is required."
-  echo "Installing Python with Homebrew..."
-  echo
-  brew install python
-  load_homebrew_path
-  python_is_new_enough || fail "Python 3.10 or newer is still not available."
-}
+# Python is NOT installed here: the downloaded "Install frut Flow.command" run
+# below installs Homebrew's python@3.12 (or keeps a working existing venv), and
+# keeping that logic in one place stops the two installers drifting apart.
 
 clear || true
 echo "frut Flow one-file installer"
@@ -81,7 +78,6 @@ if [ "$(uname -m)" != "arm64" ]; then
 fi
 
 ensure_homebrew
-ensure_python
 
 TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/frut-flow-install.XXXXXX")"
 ZIP_PATH="$TMP_ROOT/frut-flow.zip"
@@ -92,18 +88,37 @@ echo
 echo "Downloading frut Flow from GitHub..."
 echo "  $REPO_ZIP_URL"
 echo
-curl -fL "$REPO_ZIP_URL" -o "$ZIP_PATH" || fail "Could not download the GitHub zip."
+curl --proto '=https' --tlsv1.2 -fL --retry 3 --retry-delay 2 --connect-timeout 30 \
+  -o "$ZIP_PATH" "$REPO_ZIP_URL" ||
+  fail "Could not download frut Flow from GitHub (no network connection?)."
+[ -s "$ZIP_PATH" ] || fail "The frut Flow download was empty."
+/usr/bin/unzip -tqq "$ZIP_PATH" >/dev/null 2>&1 ||
+  fail "The frut Flow download is not a complete zip file. Please try again."
 
 ditto -x -k "$ZIP_PATH" "$EXTRACT_DIR" || fail "Could not unpack the GitHub zip."
-SOURCE_DIR="$(find "$EXTRACT_DIR" -maxdepth 1 -type d -name 'frut-flow-*' -print -quit)"
-[ -n "$SOURCE_DIR" ] || fail "Could not find the app folder inside the GitHub zip."
 
-INSTALLER="$SOURCE_DIR/frutflow/Install frut Flow.command"
-if [ ! -f "$INSTALLER" ]; then
-  # Backward-compatible fallback for archives that put the app directly at root.
-  INSTALLER="$SOURCE_DIR/Install frut Flow.command"
+# A GitHub archive holds exactly one folder, "frut-flow-<ref>", with the app in
+# its frutflow/ subfolder. Anything else is not the download we asked for.
+shopt -s nullglob dotglob
+top=("$EXTRACT_DIR"/*)
+shopt -u nullglob dotglob
+if [ "${#top[@]}" -ne 1 ] || [ ! -d "${top[0]}" ]; then
+  fail "The GitHub zip does not contain the expected single frut-flow folder."
 fi
-[ -f "$INSTALLER" ] || fail "The downloaded repo does not contain the macOS installer."
+SOURCE_DIR="${top[0]}"
+case "$(basename "$SOURCE_DIR")" in
+  frut-flow-*) ;;
+  *) fail "The GitHub zip contains '$(basename "$SOURCE_DIR")', not a frut-flow folder." ;;
+esac
+
+APP_DIR="$SOURCE_DIR/frutflow"
+if [ ! -f "$APP_DIR/Install frut Flow.command" ]; then
+  # Backward-compatible fallback for archives that put the app directly at root.
+  APP_DIR="$SOURCE_DIR"
+fi
+INSTALLER="$APP_DIR/Install frut Flow.command"
+[ -f "$INSTALLER" ] && [ -f "$APP_DIR/flow.py" ] && [ -f "$APP_DIR/run.sh" ] ||
+  fail "The downloaded repo does not contain the macOS installer and app files."
 chmod +x "$INSTALLER"
 
 export FRUTFLOW_ENABLE_LOCAL_REPAIR="${FRUTFLOW_ENABLE_LOCAL_REPAIR:-1}"

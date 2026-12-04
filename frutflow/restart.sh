@@ -80,18 +80,70 @@ find_flow_pids() {
   done
 }
 
-stop_flow_processes() {
-  local pid
-  find_flow_pids | while read -r pid; do
-    kill "$pid" 2>/dev/null || true
+signal_pids() {  # $1 = signal name, rest = pids
+  local sig="$1"
+  shift
+  [ "$#" -gt 0 ] || return 0
+  kill "-$sig" "$@" 2>/dev/null || true
+}
+pause() { sleep "$1"; }
+
+# Of the pids given, print those that are still running früt Flow. Checking
+# against find_flow_pids (not just kill -0) means a recycled pid never counts,
+# and an instance the watchdog starts meanwhile is never mistaken for one that
+# refuses to quit.
+still_running() {
+  local current pid
+  current=" $(find_flow_pids | tr '\n' ' ') "
+  for pid in "$@"; do
+    case "$current" in
+      *" $pid "*) printf '%s\n' "$pid" ;;
+    esac
   done
 }
 
-prepare_flowdictate_dir
-stop_flow_processes
-sleep 1
-rotate_log_if_needed
-/usr/bin/open -g "$APP"
-sleep 6
-echo "früt Flow restarted (menu-bar app). Recent log:"
-{ grep -v "\[flow\]\[debug\]" "$LOG" 2>/dev/null || true; } | tail -6
+# Stop every running instance and return only once all are gone. On macOS 27
+# the app runs as a parent plus a child process; both match and both are
+# signalled. `open` while the old instance is still shutting down merely
+# re-activates the dying process (LSMultipleInstancesProhibited), and the app
+# then stays down — so wait for the exit, up to ~10 s, then SIGKILL what is
+# left.
+stop_flow_processes() {
+  local pids left i
+  pids="$(find_flow_pids | tr '\n' ' ')"
+  [ -n "${pids// /}" ] || return 0
+  # shellcheck disable=SC2086  # pids is a space-separated list of numbers
+  signal_pids TERM $pids
+  for ((i = 0; i < 20; i++)); do
+    # shellcheck disable=SC2086
+    left="$(still_running $pids | tr '\n' ' ')"
+    [ -n "${left// /}" ] || return 0
+    pause 0.5
+  done
+  echo "früt Flow did not quit within 10 s; forcing it to stop (pid ${left% })."
+  # shellcheck disable=SC2086
+  signal_pids KILL $left
+  for ((i = 0; i < 10; i++)); do
+    # shellcheck disable=SC2086
+    left="$(still_running $left | tr '\n' ' ')"
+    [ -n "${left// /}" ] || return 0
+    pause 0.2
+  done
+  echo "Warning: pid ${left% } is still running after SIGKILL." >&2
+}
+
+main() {
+  prepare_flowdictate_dir
+  stop_flow_processes
+  sleep 1   # let LaunchServices register the exit before `open`
+  rotate_log_if_needed
+  /usr/bin/open -g "$APP"
+  sleep 6
+  echo "früt Flow restarted (menu-bar app). Recent log:"
+  { grep -v "\[flow\]\[debug\]" "$LOG" 2>/dev/null || true; } | tail -6
+}
+
+# Run only when executed, not when sourced by the test-suite.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main
+fi

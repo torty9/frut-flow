@@ -11,6 +11,10 @@ AGENT="$HOME/Library/LaunchAgents/com.frutflow.dictation.plist"
 LABEL="com.frutflow.dictation"
 ENABLE_LOCAL_REPAIR="${FRUTFLOW_ENABLE_LOCAL_REPAIR:-1}"
 PRELOAD_MODELS="${FRUTFLOW_PRELOAD_MODELS:-1}"
+# Lists the files this installer copied into INSTALL_DIR, so the next install
+# can delete the ones a newer version no longer ships (see below).
+MANIFEST_NAME=".installed-files"
+MANIFEST="$INSTALL_DIR/$MANIFEST_NAME"
 
 enabled() {
   case "${1:-}" in
@@ -31,17 +35,77 @@ fail() {
   exit 1
 }
 
+# The payload's files, relative to SOURCE_DIR, one per line, with the same
+# exclusions as the rsync that copies them.
+payload_files() {
+  (cd "$SOURCE_DIR" && find . \
+      \( -name .venv -o -name __pycache__ -o -name dist \) -prune -o \
+      \( -type f -o -type l \) ! -name .DS_Store ! -name "$MANIFEST_NAME" -print) |
+    sed 's|^\./||' | LC_ALL=C sort
+}
+
+# rsync copies new and changed files but never deletes, so a file dropped from
+# a later version used to linger in the install folder forever. A blanket
+# --delete is not an option: that folder also holds things the installer never
+# copied (.venv, .runtime, flow.py.bak.*, run.original.sh, ...). So delete only
+# what the PREVIOUS install's manifest says it copied and the new payload no
+# longer contains. An install from before the manifest existed has none, and
+# nothing is deleted that time.
+remove_files_dropped_from_payload() {
+  [ -f "$MANIFEST" ] || return 0
+  local rel
+  while IFS= read -r rel; do
+    case "$rel" in
+      ""|/*|..|../*|*/..|*/../*) continue ;;          # never leave INSTALL_DIR
+      .venv|.venv/*|.runtime|.runtime/*) continue ;;  # never touch the interpreter
+    esac
+    # Still shipped? Checked as a path lookup rather than by comparing lists,
+    # so an NFC vs NFD spelling of "früt" counts as the same file, as it does
+    # on disk.
+    if [ -e "$SOURCE_DIR/$rel" ] || [ -L "$SOURCE_DIR/$rel" ]; then
+      continue
+    fi
+    if [ -f "$INSTALL_DIR/$rel" ] || [ -L "$INSTALL_DIR/$rel" ]; then
+      rm -f "$INSTALL_DIR/$rel"
+      echo "  removed $rel (no longer part of frut Flow)"
+      case "$rel" in
+        */*) (cd "$INSTALL_DIR" && rmdir -p "${rel%/*}" 2>/dev/null) || true ;;
+      esac
+    fi
+  done < "$MANIFEST"
+}
+
+write_payload_manifest() {
+  payload_files > "$MANIFEST.tmp"
+  mv -f "$MANIFEST.tmp" "$MANIFEST"
+}
+
+# Copy SOURCE_DIR's app files into INSTALL_DIR, then prune what was dropped.
+install_payload() {
+  mkdir -p "$INSTALL_DIR"
+  rsync -a \
+    --exclude ".DS_Store" \
+    --exclude ".venv" \
+    --exclude "__pycache__" \
+    --exclude "dist" \
+    --exclude "$MANIFEST_NAME" \
+    "$SOURCE_DIR"/ "$INSTALL_DIR"/
+  remove_files_dropped_from_payload
+  write_payload_manifest
+}
+
 load_homebrew_path() {
   if [ -x /opt/homebrew/bin/brew ]; then
     eval "$(/opt/homebrew/bin/brew shellenv)"
   fi
 }
 
-python_is_new_enough() {
-  command -v python3 >/dev/null 2>&1 || return 1
-  python3 - <<'PY'
+# Exit 0 if interpreter $1 runs and is 3.10-3.14 (run.sh enforces the same range).
+python_supported() {
+  [ -x "$1" ] || return 1
+  "$1" - >/dev/null 2>&1 <<'PY'
 import sys
-raise SystemExit(0 if sys.version_info >= (3, 10) else 1)
+raise SystemExit(0 if (3, 10) <= sys.version_info[:2] < (3, 15) else 1)
 PY
 }
 
@@ -64,7 +128,7 @@ ensure_homebrew() {
   # bash an EMPTY script, which "succeeded", and the user was told Homebrew had
   # been installed but was missing from PATH.
   local installer
-  installer="$(curl -fsSL --proto '=https' https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" ||
+  installer="$(curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" ||
     fail "Could not download the Homebrew installer (no network connection?)."
   [ -n "$installer" ] || fail "The Homebrew installer download was empty."
   /bin/bash -c "$installer"
@@ -73,17 +137,48 @@ ensure_homebrew() {
     fail "Homebrew installed, but brew is not available on PATH."
 }
 
+# Install Homebrew's python@3.12 and hand it to run.sh (FRUTFLOW_PYTHON), which
+# builds the venv from it. Not plain "python": that formula tracks the newest
+# release (3.15 by late 2026), and onnxruntime/mlx ship no wheels for it yet,
+# so pip failed every fresh install. 3.12 is also what requirements.lock pins.
 ensure_python() {
-  if python_is_new_enough; then
+  # An existing venv on a supported Python is kept (run.sh never rebuilds a
+  # working one), so there is nothing to install for it.
+  if python_supported "$INSTALL_DIR/.venv/bin/python"; then
     return 0
   fi
 
-  echo "Installing Python 3.10 or newer with Homebrew..."
-  echo
-  brew install python
-  load_homebrew_path
-  python_is_new_enough || fail "Python 3.10 or newer is still not available."
+  local py312
+  py312="$(brew --prefix python@3.12 2>/dev/null || echo /opt/homebrew/opt/python@3.12)/bin/python3.12"
+  if ! python_supported "$py312"; then
+    echo "Installing Python 3.12 with Homebrew..."
+    echo
+    brew install python@3.12 || fail "Homebrew could not install Python 3.12."
+    load_homebrew_path
+  fi
+  python_supported "$py312" || fail "Python 3.12 is still not available at $py312."
+  export FRUTFLOW_PYTHON="$py312"
 }
+
+# The interpreter the venv was built from. The app bundle needs a copy of THAT
+# binary: the launcher runs it against the venv's site-packages, so a different
+# Python version (e.g. whatever python3 is on PATH) crashes on import.
+venv_base_python() {
+  "$INSTALL_DIR/.venv/bin/python" - <<'PY'
+import os, sys
+cands = [getattr(sys, "_base_executable", ""), os.path.realpath(sys.executable)]
+print(next(c for c in cands if c and os.path.isfile(c) and os.access(c, os.X_OK)))
+PY
+}
+
+venv_python_version() {
+  "$INSTALL_DIR/.venv/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])'
+}
+
+# Sourced (by the test-suite) rather than run: stop after the definitions.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+  return 0
+fi
 
 clear || true
 echo "frut Flow installer"
@@ -109,13 +204,7 @@ if [ "$SOURCE_DIR" != "$INSTALL_DIR" ]; then
   echo "Installing app files to:"
   echo "  $INSTALL_DIR"
   echo
-  mkdir -p "$INSTALL_DIR"
-  rsync -a \
-    --exclude ".DS_Store" \
-    --exclude ".venv" \
-    --exclude "__pycache__" \
-    --exclude "dist" \
-    "$SOURCE_DIR"/ "$INSTALL_DIR"/
+  install_payload
 else
   echo "App files are already in $INSTALL_DIR"
   echo
@@ -152,15 +241,15 @@ fi
 create_app_bundle() {
   if [ -d "$APP" ]; then
     # Keep the permissioned bundle, but refresh its embedded Python when the
-    # system Python moved on: after a brew upgrade the old copied binary would
-    # otherwise run against a NEWER venv's site-packages — an ABI mismatch
+    # venv's Python moved on: the old copied binary would otherwise run
+    # against the venv's site-packages for ANOTHER version — an ABI mismatch
     # that crashes at launch and feeds the watchdog's relaunch loop.
     local want have python_path
-    want="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+    want="$(venv_python_version)"
     have="$("$APP/Contents/MacOS/python3" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || echo missing)"
     if [ "$have" != "$want" ]; then
       echo "Updating the app bundle's Python ($have -> $want)..."
-      python_path="$(python3 -c 'import sys; print(sys.executable)')"
+      python_path="$(venv_base_python)"
       cp -f "$python_path" "$APP/Contents/MacOS/python3"
       chmod +x "$APP/Contents/MacOS/python3"
       # set-icon.py attaches the app icon as a Finder custom icon (an "Icon^M"
@@ -289,7 +378,7 @@ exec /usr/bin/arch -arm64 "$BUNDLE_PY" "$CODE_DIR/flow.py" >> "$LOG" 2>&1
 LAUNCHER
 
   chmod +x "$APP/Contents/MacOS/frutflow"
-  python_path="$(python3 -c 'import sys; print(sys.executable)')"
+  python_path="$(venv_base_python)"
   cp "$python_path" "$APP/Contents/MacOS/python3"
   chmod +x "$APP/Contents/MacOS/python3"
 
@@ -300,7 +389,7 @@ LAUNCHER
 
 create_launch_agent() {
   mkdir -p "$HOME/Library/LaunchAgents"
-  python3 - "$AGENT" "$INSTALL_DIR/watchdog.sh" "$APP" <<'PY'
+  "$INSTALL_DIR/.venv/bin/python" - "$AGENT" "$INSTALL_DIR/watchdog.sh" "$APP" <<'PY'
 import plistlib
 import sys
 from pathlib import Path
