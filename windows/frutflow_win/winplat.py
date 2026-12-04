@@ -1068,15 +1068,20 @@ def autostart_enabled() -> bool:
 def set_autostart(enabled: bool) -> bool:
     import winreg
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
-                            winreg.KEY_SET_VALUE) as k:
-            if enabled:
+        if enabled:
+            # CreateKeyEx opens the Run key, or creates it: a fresh profile
+            # (or a stripped image like the CI runner's) may not have one yet,
+            # and OpenKey would fail with "file not found".
+            with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                                    winreg.KEY_SET_VALUE) as k:
                 winreg.SetValueEx(k, RUN_VALUE, 0, winreg.REG_SZ, autostart_command())
-            else:
-                try:
+        else:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                                    winreg.KEY_SET_VALUE) as k:
                     winreg.DeleteValue(k, RUN_VALUE)
-                except FileNotFoundError:
-                    pass
+            except FileNotFoundError:
+                pass             # no Run key or no value: already off
         if enabled:
             # Turning it on here also clears a "disabled" left by Task Manager.
             try:

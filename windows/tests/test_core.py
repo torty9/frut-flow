@@ -868,3 +868,54 @@ class FrozenAppRunsInUtf8Mode(unittest.TestCase):
         spec = (Path(__file__).resolve().parents[1] / "packaging" / "frutflow.spec").read_text(
             encoding="utf-8")
         self.assertIn('copy_metadata("onnx-asr")', spec)
+
+
+class AutostartWithoutARunKey(unittest.TestCase):
+    """A profile without HKCU\\...\\Run (seen on a CI runner): turning
+    start-at-sign-in on must create the key, turning it off is a no-op."""
+
+    def fake_winreg(self):
+        store = {}
+        wr = mock.MagicMock()
+        wr.HKEY_CURRENT_USER = "HKCU"
+        wr.KEY_SET_VALUE = 2
+        wr.REG_SZ = 1
+
+        class Key:
+            def __init__(self, path):
+                self.path = path
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def open_key(root, path, *a):
+            if path not in store:
+                raise FileNotFoundError(2, "The system cannot find the file specified")
+            return Key(path)
+
+        def create_key(root, path, *a):
+            store.setdefault(path, {})
+            return Key(path)
+
+        wr.OpenKey.side_effect = open_key
+        wr.CreateKeyEx.side_effect = create_key
+        wr.SetValueEx.side_effect = lambda k, name, _r, _t, val: store[k.path].__setitem__(name, val)
+
+        def delete(k, name):
+            if name not in store[k.path]:
+                raise FileNotFoundError(2, "missing")
+            del store[k.path][name]
+        wr.DeleteValue.side_effect = delete
+        return wr, store
+
+    def test_on_creates_the_run_key_and_off_is_quiet(self):
+        wr, store = self.fake_winreg()
+        with mock.patch.dict(sys.modules, {"winreg": wr}), \
+                mock.patch.object(winplat, "autostart_command", return_value='"frutflow.exe"'):
+            self.assertTrue(winplat.set_autostart(True))
+            self.assertEqual(store[winplat.RUN_KEY][winplat.RUN_VALUE], '"frutflow.exe"')
+            self.assertTrue(winplat.set_autostart(False))
+            self.assertNotIn(winplat.RUN_VALUE, store[winplat.RUN_KEY])
+            store.clear()
+            self.assertTrue(winplat.set_autostart(False))   # no Run key at all
