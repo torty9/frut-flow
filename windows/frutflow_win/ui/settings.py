@@ -104,6 +104,15 @@ def _speech_model(cfg: dict) -> str:
     return PK_V3 if lang not in ("", "en") and model.endswith("-v2") else model
 
 
+def _cleanup_choice(cfg: dict) -> str:
+    """The Cleanup segment's value: cleanup "local" shows as Light or Full by
+    local_repair_strength (default Full), like the Mac's Settings."""
+    cur = str(cfg.get("cleanup", "basic"))
+    if cur == "local":
+        return "light" if cfg.get("local_repair_strength", "full") == "light" else "full"
+    return cur
+
+
 def _fmt_size(n: int) -> str:
     return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{round(n / 1e6)} MB"
 
@@ -616,10 +625,13 @@ HELP_GROUPS = (
          "spoken punctuation — “quote … end quote” becomes real quotation marks, "
          "“new paragraph” a blank line, “question mark” a ?, and in Spanish “abrir "
          "comillas”, “punto y aparte”, “signo de interrogación” and friends. "
-         "“On-device” uses a local model to fix misheard words from context — no "
-         "cloud, no API key, still private."),
+         "“Light” and “Full” add a model that runs on this PC — no cloud, no API "
+         "key, still private. “Light” fixes grammar, punctuation and sound-alike "
+         "words (their/there, “should of” → “should have”) and never changes, "
+         "adds or drops any other word you said. “Full” lets the model correct "
+         "more freely, so now and then it rewords a phrase."),
         ("Cleanup model",
-         "The on-device model behind On-device cleanup and the writing styles. "
+         "The on-device model behind Light and Full cleanup and the writing styles. "
          "Qwen2.5 1.5B is the default. The lighter Llama 3.2 1B is a smaller "
          "download and quicker on older PCs; the sharper Qwen2.5 3B is about twice "
          "the download and slower. A change applies from the next dictation."),
@@ -640,7 +652,7 @@ HELP_GROUPS = (
          "layout — greeting, short paragraphs, sign-off — using only what you "
          "actually said. “Message” is Polish for chat, with no closing period. "
          "“Notes” condenses what you say into “- ” bullets. All of it runs on this "
-         "PC with the same on-device model as On-device cleanup — no cloud, no API "
+         "PC with the same on-device model as Light and Full cleanup — no cloud, no API "
          "key."),
         ("If a rewrite goes wrong",
          "Every rewrite is checked before it is typed. If the model answered your "
@@ -1074,15 +1086,15 @@ class SettingsWindow(QWidget):
         self._pk_seg = self._segment(("English", "Multilingual"), ("v2", "v3"), pk,
                                      self._apply_pkmodel)
         card.add(self._row("Language model", "v2 English, or v3 for 25 languages", self._pk_seg))
-        card.add(self._row("Cleanup", "How much to tidy the text", self._segment(
-            ("None", "Basic", "On-device"), ("none", "basic", "local"),
-            self._cfg("cleanup", "basic"), self._apply_cleanup)))
+        card.add(self._row("Cleanup", "Light keeps every word you say", self._segment(
+            ("None", "Basic", "Light", "Full"), ("none", "basic", "light", "full"),
+            _cleanup_choice(self._shell.cfg), self._apply_cleanup)))
         llm = [(k, s.label) for k, s in models.LLM_MODELS.items()]
         pw = int(max(text_width(lbl, T.BODY, T.REGULAR) for _k, lbl in llm)) + 40
         pop = _Popup(llm, models.llm_spec(str(self._cfg("local_repair_model", ""))).key,
                      self._pal, pw)
         pop.activated.connect(lambda _i: self._apply_llm(pop.value()))
-        card.add(self._row("Cleanup model", "Powers On-device and styles", pop))
+        card.add(self._row("Cleanup model", "Powers Light, Full and styles", pop))
         card.add(self._row("Normalize audio", "Boost quiet or whispered speech",
                            self._switch("normalize_audio", True, self._apply_normalize)))
         pane.gap(10)
@@ -1136,7 +1148,14 @@ class SettingsWindow(QWidget):
         return _speech_model(self._shell.cfg) != running
 
     def _apply_cleanup(self, value: str) -> None:
-        self._save("cleanup", value)      # the shell fetches / preloads the model
+        # Light and Full are both cleanup "local" (the on-device model);
+        # local_repair_strength says how far it may go — the Mac's apply_cleanup.
+        # The strength is saved first: saving cleanup is what makes the shell
+        # fetch / preload the model.
+        if value in ("light", "full"):
+            self._save("local_repair_strength", value)
+            value = "local"
+        self._save("cleanup", value)
         self._refresh_models()
 
     def _apply_llm(self, key: str) -> None:

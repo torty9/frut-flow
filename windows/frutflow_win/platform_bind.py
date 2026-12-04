@@ -9,9 +9,10 @@ those names, once, before anything runs — FlowApp and clean() look them up at
 call time, so they reach the Windows versions without a line of flow.py
 changing.
 
-tests/test_platform_bind.py walks every FlowApp method the Windows build
-reuses and fails if one of them starts calling a macOS helper that is not
-rebound here, so a Mac-side change can't silently break Windows.
+tests/test_core.py (SharedCodeStaysPortable) checks that every name rebound
+here still exists in flow.py, then follows calls from every FlowApp method the
+Windows build reuses and fails if anything reachable touches macOS without
+being rebound here, so a Mac-side change can't silently break Windows.
 """
 
 from __future__ import annotations

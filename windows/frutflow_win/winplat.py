@@ -72,9 +72,16 @@ WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x0100, 0x0101, 0x0104, 0x010
 WM_QUIT = 0x0012
 LLKHF_EXTENDED, LLKHF_LOWER_IL_INJECTED = 0x01, 0x02
 LLKHF_INJECTED, LLKHF_ALTDOWN, LLKHF_UP = 0x10, 0x20, 0x80
-# Tags every event this process injects, so the hook can tell our own Ctrl-V
-# and Backspaces from the user's keys without guessing.
+# Tags every event this process injects (dwExtraInfo of every SendInput key),
+# so the hook can tell our own Ctrl-V, Backspaces and mask key from the user's
+# keys — including keys OTHER software injects for the user (PowerToys
+# Keyboard Manager, AutoHotkey, Remote Desktop, macro pads), which count.
 FRUT_INJECT_TAG = 0x46525554   # "FRUT"
+# On a layout with AltGr (German, French, Polish, ...) Windows turns one press
+# of Right Alt into a fake Left Ctrl followed by Right Alt. The low-level hook
+# sees that fake Left Ctrl with this scan code (0x1D with bit 9 set); a real
+# Left Ctrl is plain 0x1D.
+ALTGR_FAKE_LCTRL_SCAN = 0x21D
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -109,12 +116,14 @@ if IS_WINDOWS:
 class KeyEvent:
     """One decoded key event, as the hook hands it to früt Flow."""
 
-    __slots__ = ("vk", "scan", "down", "injected", "ours", "extended", "repeat")
+    __slots__ = ("vk", "scan", "down", "injected", "ours", "extended", "repeat",
+                 "time")
 
-    def __init__(self, vk, scan, down, injected, ours, extended, repeat):
+    def __init__(self, vk, scan, down, injected, ours, extended, repeat, time=0):
         self.vk, self.scan, self.down = vk, scan, down
         self.injected, self.ours, self.extended = injected, ours, extended
         self.repeat = repeat
+        self.time = time            # the event's own timestamp (ms, GetTickCount)
 
     def __repr__(self):  # flow.log debug lines
         return (f"KeyEvent(vk=0x{self.vk:02X} scan=0x{self.scan:X} "
@@ -203,14 +212,14 @@ class KeyboardHook:
                 if not injected:
                     self.last_event_tick = kernel32.GetTickCount()
                 repeat = False
-                if not injected:
+                if not ours:      # remapped keys (injected by others) repeat too
                     if down:
                         repeat = vk in self._down
                         self._down.add(vk)
                     else:
                         self._down.discard(vk)
                 ev = KeyEvent(vk, int(kb.scanCode), down, injected, ours,
-                              bool(flags & LLKHF_EXTENDED), repeat)
+                              bool(flags & LLKHF_EXTENDED), repeat, int(kb.time))
                 if self._handler(ev):
                     return 1
             except Exception as e:  # noqa: BLE001  never let the hook die
@@ -322,14 +331,39 @@ def send_mask_key() -> None:
     _send([_key_input(VK_MASK), _key_input(VK_MASK, up=True)])
 
 
+def paste_blocked_reason() -> str | None:
+    """Why a synthetic Ctrl+V can't reach the focused window right now, or None.
+
+    Two things stop it, and SendInput doesn't reliably say so: the secure
+    desktop (lock screen, UAC prompt, Ctrl+Alt+Del) has the input, or the
+    focused window runs at a higher integrity level than us (an app started
+    "as administrator" — UIPI drops our keys while SendInput reports success).
+    Unsure counts as reachable: then the paste is tried."""
+    try:
+        if on_secure_desktop():
+            return "the secure desktop (lock screen or UAC prompt) has the keyboard"
+        if foreground_elevated():
+            return "the focused app runs as administrator"
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def send_paste() -> bool:
-    """Send exactly Ctrl+V to the focused window.
+    """Send exactly Ctrl+V to the focused window. True only when every key
+    event went out to a window that can receive it; False when the paste was
+    blocked (see paste_blocked_reason) or SendInput injected fewer events than
+    asked — the caller then leaves the text on the clipboard.
 
     Any modifier the user is still holding (Shift, Alt, Win, the other Ctrl)
     would turn this into a different shortcut, so those are released first —
     the same thing the macOS build gets by setting ONLY the Command flag on its
     synthetic event. A released modifier is not pressed again: the user's own
     key-up lands harmlessly later."""
+    blocked = paste_blocked_reason()
+    if blocked:
+        print(f"[flow] paste not sent: {blocked}.", flush=True)
+        return False
     inputs = []
     for vk in _held_modifiers():
         if vk in (VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN):
@@ -338,7 +372,12 @@ def send_paste() -> bool:
         inputs.append(_key_input(vk, up=True))
     inputs += [_key_input(VK_LCONTROL), _key_input(VK_V),
                _key_input(VK_V, up=True), _key_input(VK_LCONTROL, up=True)]
-    return _send(inputs) == len(inputs)
+    try:
+        sent = _send(inputs)
+    except Exception as e:  # noqa: BLE001
+        print(f"[flow] SendInput failed: {e}", flush=True)
+        return False
+    return sent == len(inputs)
 
 
 def send_backspaces(n: int) -> None:
@@ -909,6 +948,45 @@ def foreground_elevated() -> bool:
         return level > _OWN_INTEGRITY
     except Exception:  # noqa: BLE001  when unsure, try the paste
         return False
+
+
+# --------------------------------------------------------------------------
+# The secure desktop (lock screen, UAC prompt, Ctrl+Alt+Del)
+# --------------------------------------------------------------------------
+
+DESKTOP_READOBJECTS = 0x0001
+UOI_NAME = 2
+ERROR_ACCESS_DENIED = 5
+
+if IS_WINDOWS:
+    user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    user32.OpenInputDesktop.restype = wintypes.HANDLE
+    user32.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                 wintypes.LPVOID, wintypes.DWORD,
+                                                 ctypes.POINTER(wintypes.DWORD)]
+    user32.GetUserObjectInformationW.restype = wintypes.BOOL
+    user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+    user32.CloseDesktop.restype = wintypes.BOOL
+
+
+def on_secure_desktop() -> bool:
+    """True while the keyboard belongs to another desktop than the user's
+    "Default" one: the lock screen (Win+L), a UAC prompt or the Ctrl+Alt+Del
+    screen. A normal app may not open that desktop, so access denied means
+    exactly that; any other failure counts as "not secure" (when unsure, act
+    as usual). Keys pressed and released there never reach our hook."""
+    h = user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
+    if not h:
+        return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+    try:
+        buf = ctypes.create_unicode_buffer(64)
+        need = wintypes.DWORD(0)
+        if not user32.GetUserObjectInformationW(h, UOI_NAME, buf, ctypes.sizeof(buf),
+                                                ctypes.byref(need)):
+            return False
+        return buf.value.lower() not in ("default", "")
+    finally:
+        user32.CloseDesktop(h)
 
 
 # --------------------------------------------------------------------------

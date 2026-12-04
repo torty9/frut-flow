@@ -144,6 +144,9 @@ class NotepadRoundTrip(unittest.TestCase):
         self.assertEqual(app_id, "notepad.exe")
         self.assertTrue(name)
         self.assertFalse(winplat.foreground_elevated())
+        # The user's own desktop has the keyboard: send_paste would refuse otherwise.
+        self.assertFalse(winplat.on_secure_desktop())
+        self.assertIsNone(winplat.paste_blocked_reason())
         self.assertIn("notepad.exe", [a for _n, a in winplat.running_apps()])
 
     def test_2_paste_lands_and_clipboard_comes_back(self):

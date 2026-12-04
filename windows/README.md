@@ -27,12 +27,22 @@ right-click for the classic menu.
 - **"Never mind"** on its own deletes your last dictation.
 - **Change the key** in Settings ▸ Dictation (any single key, or two modifiers
   together). If Ctrl + Win is awkward, Right Ctrl or a spare F-key works well.
+  On keyboards with an **AltGr** key (German, French, Polish, …) avoid Right
+  Alt as the hotkey — it is AltGr, so typing @ or € would start a dictation.
+  AltGr no longer sets off a Ctrl hotkey, though.
+- **Remapped keys work:** a key remapped to the hotkey with PowerToys Keyboard
+  Manager or AutoHotkey, a macro pad, or a Remote Desktop session reaches früt
+  Flow like the real key (only früt Flow's own typing is ignored).
+- **Cleanup** (Settings ▸ Model): *None*, *Basic*, *Light* or *Full*. Light and
+  Full use the on-device cleanup model; Light only fixes grammar, punctuation
+  and sound-alike words and never changes any other word you said, Full may
+  correct more freely.
 - **No sound / no text?** Windows may be blocking the microphone: Settings ▸
   Privacy & security ▸ Microphone ▸ turn on *Let desktop apps access your
   microphone*.
 - Apps running **as administrator** can't receive typed text from a normal
-  app (a Windows rule). There, früt Flow leaves the text on the clipboard —
-  press Ctrl+V.
+  app (a Windows rule), and nothing can type into the lock screen or a UAC
+  prompt. There, früt Flow leaves the text on the clipboard — press Ctrl+V.
 - Your settings, history and learned words are in `%USERPROFILE%\.flowdictate`,
   the models in `%LOCALAPPDATA%\frutflow\models`. The log is
   `%USERPROFILE%\.flowdictate\flow.log` (tray menu ▸ Open Log) — send it along
@@ -59,8 +69,12 @@ is only the Windows layer around it:
 
 `platform_bind.py` points flow.py's handful of macOS helpers at the Windows
 ones at start-up; `app.py`'s `WinFlowApp` *is* `flow.FlowApp` with the event
-tap swapped for the hook. `tests/test_core.py` fails if a change to flow.py
-makes the reused code reach a macOS API that isn't rebound.
+tap swapped for the hook. `tests/test_core.py` (SharedCodeStaysPortable)
+fails if a change to flow.py renames a helper Windows rebinds, or if any
+flow.py function the Windows build can reach — followed call by call from the
+reused FlowApp methods and every `flow.<name>` the Windows package uses —
+touches a macOS module, an NS*/CG*/AX* API or a macOS command-line tool
+without being rebound.
 
 Models are pinned to a repository revision and checked against SHA-256 after
 download (`models.py`); config.json keeps the Mac's model ids, so a setting
@@ -90,6 +104,27 @@ py -3.13 -m venv .venv
 - Render every window to PNGs: `frutflow.exe --selftest-ui shots`
 
 CI (`.github/workflows/windows.yml`) does all of that on GitHub's Windows
-runners for every change to `windows/` or `frutflow/flow.py`, then installs
-the built setup, launches it like a user would and uninstalls it. Pushing a
-`windows-v<version>` tag publishes the installer as a GitHub release.
+runners for every change to `windows/` or `frutflow/flow.py` (installing Inno
+Setup with Chocolatey if the runner image lacks it), then installs the built
+setup, launches it like a user would with on-device cleanup on, waits for
+"repair model ready", kills the app's process outright and checks that no
+`llama-server.exe` outlived it, and uninstalls it. The cleanup model comes
+from the self-test step's download (cached between runs), so that check costs
+a model load, not a download. Every action in the workflow is pinned to a
+commit SHA (the tag is in the comment next to it); bump them deliberately.
+
+**Releasing:** set `__version__` in `frutflow_win/__init__.py` (it names the
+installer, `frutflow-setup-<version>.exe`), commit, then push the tag
+`windows-v<version>` on that commit. The build fails at once if the tag and
+`__version__` differ; otherwise the installer is published as a GitHub release.
+
+Hotkey internals worth knowing: the hook ignores only events tagged with
+`winplat.FRUT_INJECT_TAG` (früt Flow's own SendInput), skips the fake Left
+Ctrl Windows sends with AltGr (scan code 0x21D), and drops a held key that
+`GetAsyncKeyState` says is up when a combo turns on — key-ups on the secure
+desktop (Win+L, Ctrl+Alt+Del, UAC) never reach it; the watchdog also forgets
+held keys when the secure desktop takes or returns the keyboard.
+`send_paste()` returns False (text stays on the clipboard) when the secure
+desktop has the keyboard, the focused app is elevated, or SendInput delivers
+fewer events than asked. The HUD waveform reads `recorder.level` and the RMS
+of the newest recorded block, whichever is louder (`meter.py`).

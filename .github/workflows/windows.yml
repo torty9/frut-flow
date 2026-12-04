@@ -37,9 +37,22 @@ jobs:
     env:
       PYTHONUTF8: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
-      - uses: actions/setup-python@v5
+      - name: Release tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/windows-v')
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(tr -d '\r' < windows/frutflow_win/__init__.py | sed -n 's/^__version__ = "\(.*\)"$/\1/p')
+          if [ -z "$version" ] || [ "${TAG#windows-v}" != "$version" ]; then
+            echo "::error::Tag $TAG doesn't match __version__ = \"$version\" in windows/frutflow_win/__init__.py, which names the installer. Bump __version__, commit, and tag that commit windows-v<version>."
+            exit 1
+          fi
+          echo "Releasing version $version"
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.13"
           cache: pip
@@ -51,7 +64,7 @@ jobs:
           python -m pip install -r windows/requirements-build.txt
 
       - name: Restore downloaded models
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: ~\AppData\Local\frutflow\models
           key: models-${{ hashFiles('windows/frutflow_win/models.py') }}
@@ -66,6 +79,31 @@ jobs:
       - name: Live tests (clipboard, keyboard hook, Notepad, UI Automation)
         working-directory: windows
         run: python -m unittest tests.test_live_windows -v
+
+      - name: Make sure Inno Setup is installed
+        shell: pwsh
+        run: |
+          function Find-Iscc {
+            foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles, $env:LOCALAPPDATA)) {
+              if (-not $base) { continue }
+              foreach ($sub in @("Inno Setup 6", "Programs\Inno Setup 6", "Inno Setup 7")) {
+                $p = Join-Path $base "$sub\ISCC.exe"
+                if (Test-Path $p) { return $p }
+              }
+            }
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            return $null
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            Write-Host "Inno Setup isn't on this image; installing it with Chocolatey."
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed ($LASTEXITCODE)" }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw "ISCC.exe still not found after installing Inno Setup" }
+          Write-Host "Inno Setup: $iscc"
 
       - name: Build the app and the installer
         run: python windows/packaging/build.py
@@ -113,19 +151,50 @@ jobs:
           Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/TASKS=" -Wait
           $exe = "$env:LOCALAPPDATA\Programs\frutflow\frutflow.exe"
           if (-not (Test-Path $exe)) { throw "not installed at $exe" }
-          $log = "$env:USERPROFILE\.flowdictate\flow.log"
-          Start-Process -FilePath $exe
+          $dir = "$env:USERPROFILE\.flowdictate"
+          $log = "$dir\flow.log"
+          # On-device cleanup on, so the app starts llama-server at launch. The
+          # cleanup model is already on disk: the self-test step downloaded it
+          # (or the models cache restored it), so this adds a model load — about
+          # a minute on a runner — not a 1.1 GB download.
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          python -c "import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); c=json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}; c.update(cleanup='local', local_repair_strength='light', onboarding_done=True); p.write_text(json.dumps(c, indent=2), encoding='utf-8')" "$dir\config.json"
+          Get-Content "$dir\config.json"
+          # Only this launch's lines count (the log is appended to).
+          $skip = if (Test-Path $log) { @(Get-Content $log).Count } else { 0 }
+          function Logged($pattern) {
+            (Test-Path $log) -and [bool](Get-Content $log | Select-Object -Skip $skip | Select-String -Pattern $pattern -Quiet)
+          }
+          Get-Process llama-server -ErrorAction SilentlyContinue | Stop-Process -Force
+          $app = Start-Process -FilePath $exe -PassThru
           $ok = $false
-          for ($i = 0; $i -lt 90; $i++) {
+          $ready = $false
+          $deadline = (Get-Date).AddMinutes(5)
+          while ((Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 2
-            if ((Test-Path $log) -and (Select-String -Path $log -Pattern "keyboard hook installed=True" -Quiet)) { $ok = $true; break }
+            if (-not $ok) { $ok = Logged "keyboard hook installed=True" }
+            if ($ok -and (Logged "repair model ready")) { $ready = $true; break }
+            if ($app.HasExited) { break }
           }
           Get-Content $log -Tail 60
-          Stop-Process -Name frutflow -Force -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 2
-          if (Get-Process llama-server -ErrorAction SilentlyContinue) { throw "llama-server outlived the app" }
+          $servers = @(Get-Process llama-server -ErrorAction SilentlyContinue)
+          Write-Host "llama-server processes while the app runs: $($servers.Count)"
+          # Kill only the root process — no clean shutdown, like Task Manager's
+          # End task or a crash. The job object must take llama-server with it.
+          Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+          $left = $null
+          for ($i = 0; $i -lt 10; $i++) {
+            Start-Sleep -Seconds 1
+            $left = Get-Process llama-server -ErrorAction SilentlyContinue
+            if (-not $left) { break }
+          }
+          Get-Process frutflow -ErrorAction SilentlyContinue | Stop-Process -Force
+          $left | Stop-Process -Force -ErrorAction SilentlyContinue
           Start-Process -FilePath "$env:LOCALAPPDATA\Programs\frutflow\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait
           if (-not $ok) { throw "the installed app never finished starting" }
+          if (-not $ready) { throw "the installed app never logged 'repair model ready' within 5 minutes" }
+          if ($servers.Count -eq 0) { throw "llama-server wasn't running although the repair model was ready" }
+          if ($left) { throw "llama-server outlived the app" }
 
       - name: Collect logs
         if: always()
@@ -134,7 +203,7 @@ jobs:
           New-Item -ItemType Directory -Force logs | Out-Null
           Copy-Item "$env:USERPROFILE\.flowdictate\*.log" logs -ErrorAction SilentlyContinue
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         if: always()
         with:
           name: frutflow-windows
@@ -153,7 +222,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: frutflow-windows
       - name: Publish the installer
@@ -161,7 +230,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" windows/dist/frutflow-setup-*.exe \
+          setup="windows/dist/frutflow-setup-${TAG#windows-v}.exe"
+          if [ ! -f "$setup" ]; then
+            echo "::error::$setup wasn't built (found: $(ls windows/dist))"
+            exit 1
+          fi
+          gh release create "$TAG" "$setup" \
             --repo "${{ github.repository }}" \
             --title "früt Flow for Windows ${TAG#windows-v}" \
             --notes-file - <<'EOF'
