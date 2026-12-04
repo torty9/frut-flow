@@ -149,7 +149,8 @@ class LightInflectionTests(unittest.TestCase):
                 self.assertTrue(flow._light_word_ok(a, b))
 
     def test_no_and_know_are_not_swapped(self):
-        self.assertFalse(flow._light_word_ok("no", "know"))
+        self.assertFalse(flow._light_word_ok("no", "know"))            # no context
+        self.assertFalse(flow._light_word_ok("no", "know", prev="said"))
         self.assertEqual(merge("no I am fine", "know I am fine"), "no I am fine")
 
     def test_number_words_are_never_swapped_in_by_a_sound_alike(self):
@@ -378,6 +379,8 @@ class KeycodeTests(unittest.TestCase):
         q.kCGEventFlagMaskCommand = 1 << 20
         q.kCGHIDEventTap = 0
         q.CGEventSourceCreate = lambda state: "src"
+        q.user_data = []
+        q.CGEventSourceSetUserData = lambda src, tag: q.user_data.append(tag)
         q.CGEventCreateKeyboardEvent = lambda src, kc, down: {"kc": kc, "down": down}
         q.CGEventSetFlags = lambda ev, fl: ev.__setitem__("flags", fl)
         q.CGEventPost = lambda tap, ev: q.posted.append(dict(ev))
@@ -390,6 +393,7 @@ class KeycodeTests(unittest.TestCase):
             self.assertIs(flow._send_paste(), True)
         self.assertEqual([e["kc"] for e in q.posted], [47, 47])
         self.assertTrue(all(e["flags"] == q.kCGEventFlagMaskCommand for e in q.posted))
+        self.assertEqual(q.user_data, [flow.FLOW_SYNTHETIC_TAG])  # the hotkey tap skips it
 
     def test_undo_backspaces_carry_no_held_modifier(self):
         q = self.fake_quartz()
@@ -492,3 +496,46 @@ class UndoCaretTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoBecameKnowTests(unittest.TestCase):
+    """The negation rule must not block the homophone fix "I no that" -> "I know
+    that", while "know" -> "no" (a negation added) stays refused."""
+
+    def test_full_accepts_no_to_know(self):
+        self.assertTrue(flow._facts_ok("i no that you said friday",
+                                       "I know that you said Friday.")[0])
+
+    def test_full_still_refuses_know_to_no(self):
+        self.assertFalse(flow._facts_ok("I know we can go", "I no we can go")[0])
+
+    def test_full_still_refuses_a_dropped_no(self):
+        self.assertFalse(flow._facts_ok("no I can go", "I can go.")[0])
+
+    def test_full_refuses_a_sentence_opening_no_to_know(self):
+        self.assertFalse(flow._facts_ok("no I am fine", "Know I am fine.")[0])
+
+    def test_light_allows_only_the_one_direction_after_a_subject(self):
+        self.assertTrue(flow._light_word_ok("no", "know", prev="i"))
+        self.assertTrue(flow._light_word_ok("no", "know", prev="dont"))
+        self.assertFalse(flow._light_word_ok("know", "no", prev="i"))
+
+    def test_light_merge_fixes_i_no_that(self):
+        self.assertEqual(flow._light_merge("i no that you said friday",
+                                           "I know that you said Friday."),
+                         "I know that you said Friday")  # final period comes later
+
+
+class NumberMarkTests(unittest.TestCase):
+    def test_light_writes_a_spoken_time_with_a_colon(self):
+        self.assertEqual(flow._light_merge("meet at 3 30 today", "Meet at 3:30 today."),
+                         "Meet at 3:30 today")
+
+    def test_light_refuses_other_digit_joins(self):
+        self.assertEqual(flow._light_merge("the code is 1 2 3", "The code is 12 3."),
+                         "The code is 1 2 3")
+        self.assertEqual(flow._light_merge("meet at 3 75", "Meet at 3:75."), "Meet at 3 75")
+
+    def test_light_drops_a_quote_the_model_put_on_a_number(self):
+        self.assertEqual(flow._light_merge("the room is 4 b", "The room is 4' b."),
+                         "The room is 4 b")

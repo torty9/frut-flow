@@ -4075,8 +4075,9 @@ def _repair_output_ok(src: str, out: str, known_terms=()) -> bool:
         ow = [c for c in (_light_core(t) for t in out_tokens) if c]
         known = {_fold(w) for t in known_terms or () for w in _LETTERS_RE.findall(str(t))}
         if len(sw) != len(ow) or not all(
-                _light_word_ok(a, b) or (b in known and _lev_sim(a, b) >= 0.5)
-                for a, b in zip(sw, ow)):
+                _light_word_ok(a, b, prev=sw[i - 1] if i else "")
+                or (b in known and _lev_sim(a, b) >= 0.5)
+                for i, (a, b) in enumerate(zip(sw, ow))):
             return False
     return True
 
@@ -4209,11 +4210,15 @@ def _light_inflections(w: str) -> set:
     return forms - _LIGHT_NOT_PLURALS
 
 
-def _light_word_ok(a: str, b: str, a_tok: str = "", b_tok: str = "") -> bool:
+def _light_word_ok(a: str, b: str, a_tok: str = "", b_tok: str = "",
+                   prev: str = "") -> bool:
     """May the said word `a` be written as `b` without changing what was said?
-    `a_tok`/`b_tok` are the tokens as written, when the caller has them."""
+    `a_tok`/`b_tok` are the tokens as written, when the caller has them; `prev`
+    is the said word before `a` (folded), for the one context-bound swap."""
     if a == b:
         return True
+    if a == "no" and b == "know" and prev in _KNOW_SUBJECTS:
+        return True              # "I no that": the ASR slip, not a negation (one way only)
     if _light_meaning_word(a) != _light_meaning_word(b):
         return False             # to -> two, for -> four, a negation gained or lost
     if _LIGHT_SWAPS.get(a, frozenset()) & _LIGHT_SWAPS.get(b, frozenset()):
@@ -4276,13 +4281,31 @@ def _light_keep_marks(s_tok: str, o_tok: str) -> str:
         o_body = s_body                                   # GitHub, iOS, McKay
     if "?" in s_trail and "?" not in o_trail:
         o_trail = s_trail
+    if any(c.isdigit() for c in s_body):
+        quotes = "'\"‘’“”"
+        # "4" -> "4'" is a mark the model invented, not punctuation you need.
+        o_lead = "".join(c for c in o_lead if c not in quotes or c in s_lead)
+        o_trail = "".join(c for c in o_trail if c not in quotes or c in s_trail)
     return o_lead + o_body + o_trail
+
+
+def _light_time_join(s_core: list, o_toks: list) -> bool:
+    """Is o_toks the clock time s_core says: "3" "30" -> "3:30" (hour 0-23,
+    two-digit minutes 00-59)? Any other digit join ("1 2" -> "12") is not."""
+    if len(s_core) != 2 or len(o_toks) != 1:
+        return False
+    h, m = s_core
+    body = _light_parts(o_toks[0])[1]
+    return (h.isdigit() and m.isdigit() and len(h) <= 2 and len(m) == 2
+            and int(h) <= 23 and int(m) <= 59 and body == f"{h}:{m}")
 
 
 def _light_respaced_ok(s_toks: list, s_core: list, o_toks: list, o_core: list) -> bool:
     """Is o_toks the same words as s_toks, only spaced, hyphenated or
     apostrophized differently? "alot" -> "a lot" and "follow up" -> "follow-up"
     are; "a part" -> "apart", "may be" -> "maybe" and "1 2" -> "12" are not."""
+    if _light_time_join(s_core, o_toks):
+        return True              # "3 30" -> "3:30": the time you said, written as one
     if "".join(s_core) != "".join(o_core) or "\n" in s_core or "\n" in o_core:
         return False
     if any(_LIGHT_EXACT_RE.search(t) for t in list(s_toks) + list(o_toks)):
@@ -4337,7 +4360,8 @@ def _light_merge(src: str, out: str) -> str:
         if tag == "replace" and i2 - i1 == j2 - j1:
             for k in range(i2 - i1):
                 s_tok, o_tok = s_toks[i1 + k], o_toks[j1 + k]
-                if _light_word_ok(s_core[i1 + k], o_core[j1 + k], s_tok, o_tok):
+                if _light_word_ok(s_core[i1 + k], o_core[j1 + k], s_tok, o_tok,
+                                  s_core[i1 + k - 1] if i1 + k else ""):
                     res.append([_light_keep_marks(s_tok, o_tok), True, s_tok])
                 else:
                     edges.append(len(res))
@@ -4435,7 +4459,11 @@ def local_repair(text: str, cfg: dict, context: dict | None = None,
     # The spellings the prompt offered: the only names a misheard one may become.
     known = list(distinctive_terms(max_terms=60)) + list((context or {}).get("terms") or ())
     known += [ex.get("correct", "") for ex in _relevant_correction_examples(context)]
-    return out if _repair_output_ok(text, out, known) else text
+    if not _repair_output_ok(text, out, known):
+        return text
+    # A quote the model glued onto a number you said ("room 4' b") is not yours.
+    return re.sub(r"(?<=\d)['’](?=\s|$)", lambda m: m.group(0)
+                  if re.search(r"\d['’]", text) else "", out)
 
 
 # ---------------------------------------------------------------------------
@@ -4753,6 +4781,29 @@ def _negation_count(s: str) -> int:
     return n
 
 
+# Words after which a said "no" is really "know" ("I no that", "don't no"):
+# a negation never follows a subject pronoun or "to" directly.
+_KNOW_SUBJECTS = frozenset(
+    "i you we they he she to dont didnt doesnt wouldnt cant couldnt ill youll "
+    "well theyll wed youd id".split())
+
+
+def _no_became_know(src: str, out: str) -> int:
+    """How many of the source's "no"s turned into "know" — the sound-alike ASR
+    slip ("I no that") that the cleanup is meant to fix, not a dropped
+    negation. Only a "no" right after a subject ("I no", "don't no") counts,
+    and only that direction: "know" turning into "no" adds a negation and
+    stays rejected; "No, I can go" -> "Know, I can go" stays rejected."""
+    def words(s):
+        return [w.replace("'", "").replace("\u2019", "")
+                for w in re.findall(r"[^\W\d_]+(?:['\u2019][^\W\d_]+)*", _fold(s or ""))]
+    sw, ow = words(src), words(out)
+    slips = sum(1 for i, w in enumerate(sw)
+                if w == "no" and i and sw[i - 1] in _KNOW_SUBJECTS)
+    return max(0, min(slips, sw.count("no") - ow.count("no"),
+                      ow.count("know") - sw.count("know")))
+
+
 def _said_names(src: str) -> "list[tuple[str, str]]":
     """(token, folded) for every name in `src`: a capital in mid-sentence, or a
     known first name/day/month opening a sentence ("Tom is late")."""
@@ -4777,7 +4828,8 @@ def _facts_ok(src: str, out: str, known_terms=()) -> "tuple[bool, str]":
     vocabulary). The reason names the rule only — never any text."""
     if _number_values(src) != _number_values(out):
         return False, "changed a number"
-    if _negation_count(src) != _negation_count(out):
+    lost = _negation_count(src) - _negation_count(out)
+    if lost and not (lost > 0 and _no_became_know(src, out) >= lost):
         return False, "changed a negation"
     src_words = {_fold(w) for w in _LETTERS_RE.findall(src or "")}
     out_words = {_fold(w) for w in _LETTERS_RE.findall(out or "")}
