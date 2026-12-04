@@ -63,7 +63,11 @@ exe = EXE(
     a.scripts,
     # UTF-8 mode: flow.py reads its JSON without naming an encoding, which on
     # Windows would otherwise mean the ANSI code page (see platform_bind.py).
-    [("X utf8_mode=1", None, "OPTION")],
+    # Spelled exactly like Python's own flag (-X utf8): PyInstaller's
+    # bootloader only switches UTF-8 mode on for "X utf8"/"X utf8=1" and
+    # silently ignores anything else (it once said "X utf8_mode=1", and the
+    # frozen app refused to start).
+    [("X utf8", None, "OPTION")],
     exclude_binaries=True,
     name="frutflow",
     console=False,

@@ -849,3 +849,16 @@ class SharedTextHelpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FrozenAppRunsInUtf8Mode(unittest.TestCase):
+    """platform_bind refuses to run outside UTF-8 mode, so the frozen exe must
+    switch it on. PyInstaller's bootloader matches only the flag name Python
+    itself uses ("X utf8" / "X utf8=1"); "X utf8_mode=1" was silently ignored
+    and the built app quit on its first launch in CI."""
+
+    def test_the_spec_passes_the_utf8_flag_the_bootloader_understands(self):
+        spec = (Path(__file__).resolve().parents[1] / "packaging" / "frutflow.spec").read_text(
+            encoding="utf-8")
+        flags = re.findall(r"\(\s*[\"'](X [^\"']+)[\"']\s*,\s*None\s*,\s*[\"']OPTION[\"']", spec)
+        self.assertTrue(any(re.fullmatch(r"X utf8(=1)?", f) for f in flags), flags)
