@@ -129,9 +129,6 @@ class Hud(QWidget):
                 self._hist = [0.0] * NBARS
                 self._shown = [0.0] * NBARS
                 self._env = 0.0
-                rec = getattr(getattr(self._ctl, "app", None), "recorder", None)
-                if rec is not None and hasattr(rec, "level"):
-                    rec.level = 0.0
             self._hint = self._hint_text()
             if fresh:
                 self._position()
@@ -196,8 +193,7 @@ class Hud(QWidget):
     def _wave_tick(self) -> None:
         try:
             rec = getattr(getattr(self._ctl, "app", None), "recorder", None)
-            # recorder.level if flow.Recorder still writes it, else the RMS of
-            # the newest recorded block (meter.py explains why both).
+            # recorder.current_level() (older flow.py: .level) — see meter.py.
             raw = recorder_level(rec) if rec is not None else 0.0
             db = 20.0 * math.log10(max(raw, 1e-6))
             x = min(1.0, max(0.0, (db + 52.0) / 36.0))

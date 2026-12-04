@@ -50,6 +50,7 @@ REBOUND = (
     "_composed_len", "insert_text", "play", "_get_local_repairer",
     "build_transcriber", "_clear_mlx_cache", "_load_english_wordlist",
     "_relaunch_app_detached", "_display_is_awake", "relative_time",
+    "_stop_hang_diagnostics",
     "ensure_microphone_access", "_load_audio_file", "_write_private_text",
 )
 
@@ -200,6 +201,25 @@ def _write_private_text(path: Path, payload: str) -> None:
         raise
 
 
+def _stop_hang_diagnostics() -> None:
+    """flow._stop_hang_diagnostics for Windows: a microphone stop passed
+    Recorder.STOP_TIMEOUT, so log every Python thread's stack. The Mac also
+    has /usr/bin/sample record the native stacks; Windows has no stock twin,
+    so that part is left out. Formatted in Python (not faulthandler) because
+    the log stream here has no file descriptor. Never raises."""
+    try:
+        import threading
+        import traceback
+        names = {t.ident: t.name for t in threading.enumerate()}
+        lines = ["[flow] thread stacks while the microphone stop hangs:"]
+        for tid, frame in sys._current_frames().items():
+            lines.append(f"--- thread {names.get(tid, tid)}")
+            lines.append("".join(traceback.format_stack(frame)).rstrip())
+        print("\n".join(lines), flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"[flow] couldn't dump the thread stacks ({e}).", flush=True)
+
+
 def relaunch_detached(delay: float = 1.0) -> None:
     """Start a fresh früt Flow once this process has exited."""
     if getattr(sys, "frozen", False):
@@ -277,6 +297,7 @@ def install() -> None:
     f._load_english_wordlist = _load_english_wordlist
     f._relaunch_app_detached = relaunch_detached
     f._display_is_awake = lambda: True
+    f._stop_hang_diagnostics = _stop_hang_diagnostics
     f.relative_time = relative_time
     from . import audiofile
     f._load_audio_file = audiofile.load

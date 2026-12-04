@@ -126,5 +126,6 @@ desktop (Win+L, Ctrl+Alt+Del, UAC) never reach it; the watchdog also forgets
 held keys when the secure desktop takes or returns the keyboard.
 `send_paste()` returns False (text stays on the clipboard) when the secure
 desktop has the keyboard, the focused app is elevated, or SendInput delivers
-fewer events than asked. The HUD waveform reads `recorder.level` and the RMS
-of the newest recorded block, whichever is louder (`meter.py`).
+fewer events than asked. The HUD waveform reads `Recorder.current_level()` (falling back to an
+older flow.py's `.level`; `meter.py`), and test_core fails if flow.Recorder
+stops offering it.

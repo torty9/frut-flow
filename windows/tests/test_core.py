@@ -76,7 +76,7 @@ def _app(cfg_over=None):
     with mock.patch.object(flow.Recorder, "__init__", lambda self, *a, **k: None):
         app = WinFlowApp(cfg, _Tr())
     app.recorder.recording = False
-    app.recorder.level = 0.0
+    app.recorder._last_block = None
     app.recorder.wedged = False
     app._requests = []
     app._request_capture = lambda begin: app._requests.append(begin) or setattr(
@@ -190,6 +190,16 @@ class HookLogic(unittest.TestCase):
         with mock.patch.object(winplat, "key_is_down", return_value=True):
             app._on_key(ev(winplat.VK_LCONTROL))
         self.assertEqual(app._requests, [True])
+
+    def test_lost_key_up_backstop_asks_windows(self):
+        app = _app({"hotkey": "ctrl+cmd"})
+        with mock.patch.object(winplat, "key_is_down", return_value=False):
+            self.assertFalse(app._hotkey_physically_down())
+        with mock.patch.object(winplat, "key_is_down",
+                               side_effect=lambda vk: vk == winplat.VK_RWIN):
+            self.assertTrue(app._hotkey_physically_down())
+        with mock.patch.object(winplat, "key_is_down", side_effect=OSError):
+            self.assertTrue(app._hotkey_physically_down())    # unsure: still held
 
     def test_lock_screen_or_uac_forgets_held_keys(self):
         app = _app({"hotkey": "ctrl+cmd"})
@@ -632,34 +642,40 @@ class Chunking(unittest.TestCase):
 
 
 class HudLevel(unittest.TestCase):
-    """The HUD's waveform needs flow.Recorder to offer the live level: as
-    .level (the Mac's callback has written it) or as the recorded blocks."""
+    """The HUD's waveform needs flow.Recorder to offer the live level:
+    current_level() (today), .level (older flow.py) or the recorded blocks."""
 
-    def test_real_recorder_offers_a_level_source(self):
+    def test_real_recorder_offers_current_level(self):
         import numpy as np
         from frutflow_win.meter import recorder_level
         try:
             rec = flow.Recorder()
         except ImportError as e:                         # pragma: no cover
             self.skipTest(f"sounddevice missing: {e}")
+        self.assertTrue(callable(getattr(rec, "current_level", None)),
+                        "flow.Recorder.current_level() is gone: the Windows HUD "
+                        "waveform falls back to older sources — update meter.py")
         rec.recording = True
         block = np.full((512, 1), 0.1, np.float32)
         rec._callback(block, len(block), None, None)
+        self.assertAlmostEqual(rec.current_level(), 0.1, places=3)
         self.assertAlmostEqual(recorder_level(rec), 0.1, places=3,
-                               msg="flow.Recorder no longer exposes .level or its "
-                                   "recorded frames: the Windows HUD waveform is dead")
+                               msg="the Windows HUD waveform reads no level from "
+                                   "flow.Recorder")
+        rec.recording = False
+        self.assertEqual(recorder_level(rec), 0.0)       # nothing recording: flat
 
-    def test_either_source_works_and_the_louder_wins(self):
+    def test_sources_in_order_and_none_is_an_error(self):
         from types import SimpleNamespace
         import numpy as np
         from frutflow_win.meter import recorder_level
         loud = np.full((256, 1), 0.2, np.float32)
-        self.assertAlmostEqual(recorder_level(SimpleNamespace(level=0.3)), 0.3)
+        both = SimpleNamespace(current_level=lambda: 0.4, level=0.3, _frames=[loud])
+        self.assertAlmostEqual(recorder_level(both), 0.4)
+        self.assertAlmostEqual(recorder_level(SimpleNamespace(level=0.3, _frames=[loud])), 0.3)
         self.assertAlmostEqual(recorder_level(SimpleNamespace(_frames=[loud])), 0.2, places=5)
-        # A .level nobody updates any more can't flatten the bars.
-        self.assertAlmostEqual(recorder_level(SimpleNamespace(level=0.0, _frames=[loud])),
-                               0.2, places=5)
         self.assertEqual(recorder_level(SimpleNamespace(_frames=[])), 0.0)
+        self.assertEqual(recorder_level(SimpleNamespace(current_level=lambda: float("nan"))), 0.0)
         with self.assertRaises(LookupError):
             recorder_level(SimpleNamespace())
 
@@ -747,6 +763,16 @@ class SharedTextHelpers(unittest.TestCase):
         self.assertEqual(f("é"), 1)                      # decomposed é
         self.assertEqual(f("👍🏽"), 1)                           # emoji + skin tone
         self.assertEqual(f("👨‍👩‍👧"), 1)              # ZWJ family
+
+    def test_stop_hang_diagnostics_log_python_stacks_only(self):
+        self.assertIs(flow._stop_hang_diagnostics, platform_bind._stop_hang_diagnostics)
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), \
+                mock.patch("subprocess.run") as run:
+            flow._stop_hang_diagnostics()
+        run.assert_not_called()                          # no /usr/bin/sample
+        self.assertIn("thread stacks while the microphone stop hangs", out.getvalue())
+        self.assertIn("--- thread MainThread", out.getvalue())
 
     def test_relative_time_dates_work_with_windows_strftime(self):
         import time

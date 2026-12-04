@@ -325,6 +325,15 @@ class WinFlowApp(flow.FlowApp):
         hook = self._hook
         return bool(hook is not None and hook.installed)
 
+    def _hotkey_physically_down(self) -> bool:
+        """FlowApp's lost-key-up backstop asks whether any hotkey key is
+        really held; the Mac asks Quartz, Windows GetAsyncKeyState. A failed
+        query counts as down (never stop a dictation on a guess)."""
+        try:
+            return any(winplat.key_is_down(vk) for vk in self.target_vks)
+        except Exception:  # noqa: BLE001
+            return True
+
     def _reinstall_hook(self, reason: str) -> bool:
         if self._stopping or not self._hook_lock.acquire(blocking=False):
             return False
