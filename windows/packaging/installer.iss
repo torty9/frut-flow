@@ -91,14 +91,17 @@ begin
   begin
     Models := ExpandConstant('{localappdata}\frutflow');
     Data := ExpandConstant('{%USERPROFILE}\.flowdictate');
+    { SuppressibleMsgBox, not MsgBox: /SUPPRESSMSGBOXES only silences the
+      former, and a plain MsgBox left a silent uninstall waiting forever on a
+      question nobody can see. Silent answer: No, keep the files. }
     if DirExists(Models) then
-      if MsgBox('Also delete the downloaded speech and cleanup models (about 1.8 GB)?',
-                mbConfirmation, MB_YESNO) = IDYES then
+      if SuppressibleMsgBox('Also delete the downloaded speech and cleanup models (about 1.8 GB)?',
+                mbConfirmation, MB_YESNO, IDNO) = IDYES then
         DelTree(Models, True, True, True);
     if DirExists(Data) then
-      if MsgBox('Also delete your früt Flow settings, history and learned words?' + #13#10 +
+      if SuppressibleMsgBox('Also delete your früt Flow settings, history and learned words?' + #13#10 +
                 '(Keep them if you plan to install früt Flow again.)',
-                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+                mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
         DelTree(Data, True, True, True);
   end;
 end;

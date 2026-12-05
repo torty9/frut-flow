@@ -919,3 +919,17 @@ class AutostartWithoutARunKey(unittest.TestCase):
             self.assertNotIn(winplat.RUN_VALUE, store[winplat.RUN_KEY])
             store.clear()
             self.assertTrue(winplat.set_autostart(False))   # no Run key at all
+
+
+class SilentUninstallNeverAsks(unittest.TestCase):
+    """/SUPPRESSMSGBOXES silences SuppressibleMsgBox only; a plain MsgBox in
+    the installer's [Code] left the CI's silent uninstall waiting an hour."""
+
+    def test_installer_code_uses_only_suppressible_message_boxes(self):
+        iss = (Path(__file__).resolve().parents[1] / "packaging" / "installer.iss").read_text(
+            encoding="utf-8-sig")
+        code = iss.split("[Code]", 1)[1]
+        code = re.sub(r"\{[^}]*\}", "", code)              # drop { comments }
+        self.assertNotRegex(code, r"(?<!Suppressible)\bMsgBox\s*\(")
+        for call in re.findall(r"SuppressibleMsgBox\((.*?)\)\s*=", code, re.S):
+            self.assertRegex(call, r",\s*ID(NO|YES|OK|CANCEL)\s*$", call)  # silent answer given

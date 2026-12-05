@@ -145,6 +145,7 @@ jobs:
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
 
       - name: Install, launch and uninstall like a user would
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $setup = Get-ChildItem windows\dist\frutflow-setup-*.exe | Select-Object -First 1
@@ -190,7 +191,10 @@ jobs:
           }
           Get-Process frutflow -ErrorAction SilentlyContinue | Stop-Process -Force
           $left | Stop-Process -Force -ErrorAction SilentlyContinue
-          Start-Process -FilePath "$env:LOCALAPPDATA\Programs\frutflow\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait
+          # A silent uninstall must never wait on a question (it once hung here for
+          # an hour on an un-suppressible MsgBox): give it two minutes.
+          $un = Start-Process -FilePath "$env:LOCALAPPDATA\Programs\frutflow\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -PassThru
+          if (-not $un.WaitForExit(120000)) { $un | Stop-Process -Force; throw "the silent uninstall hung (a dialog waiting for an answer?)" }
           if (-not $ok) { throw "the installed app never finished starting" }
           if (-not $ready) { throw "the installed app never logged 'repair model ready' within 5 minutes" }
           if ($servers.Count -eq 0) { throw "llama-server wasn't running although the repair model was ready" }
