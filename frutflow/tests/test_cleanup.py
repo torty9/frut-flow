@@ -240,6 +240,40 @@ class FillerTests(unittest.TestCase):
         self.assertEqual(es("este libro es bueno"), "Este libro es bueno")
 
 
+class StrayLetterTests(unittest.TestCase):
+    """A cut-off word start ("c" in "I wanna c work") goes; a letter you meant stays."""
+
+    def test_real_dictation(self):
+        self.assertEqual(
+            en("Okay, I wanna c work on the page's SEO and get it high on Google "
+               "searches. So s deploy agents to accomplish that task."),
+            "Okay, I wanna work on the page's SEO and get it high on Google "
+            "searches. So deploy agents to accomplish that task.")
+
+    def test_letters_meant_are_kept(self):
+        for said in (
+            "convert it to a p d f file",        # spelled out
+            "go from a to z quickly",            # a range
+            "pick x and y values",               # a pair
+            "we need plan b now",                # named by the word before
+            "take vitamin c daily",
+            "it starts with an s here",
+            "run the five k race",
+            "label the x axis there",            # compound with the word after
+            "send an e mail today",
+            "write it in c code",
+            "we need Plan C now",                # capitalized
+            "the answer is x",                   # at the end
+            "a and i are words",                 # a / i are words
+            "go to row 5 c 3",                   # next to numbers
+        ):
+            with self.subTest(said=said):
+                self.assertEqual(en(said), said[0].upper() + said[1:])
+
+    def test_spanish_single_letter_words_are_kept(self):
+        self.assertEqual(es("pan y leche"), "Pan y leche")
+
+
 class HallucinationTests(unittest.TestCase):
     def _clean(self, text, mode="basic", language="en"):
         cfg = dict(flow.DEFAULT_CONFIG)

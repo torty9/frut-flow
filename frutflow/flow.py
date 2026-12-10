@@ -3720,6 +3720,53 @@ def _may_capitalize(text: str, i: int) -> bool:
     return not re.search(r"[/@]|\w\.\w{2,}", word)
 
 
+# A cut-off word start the transcriber kept ("I wanna c work on", "So s deploy
+# agents"): a lone lowercase letter that is not a word. English only — Spanish
+# "y"/"o"/"e"/"u" are words. It stays whenever it may be a letter you MEANT:
+#   - spelled out ("p d f", "a b c"), or a range ("a to z", "a or b");
+#   - named as a letter by the word before ("plan b", "vitamin c", "an s",
+#     "five k") or a compound with the word after ("x axis", "e mail", "c code");
+#   - capitalized ("Plan C"), punctuated ("x,"), or next to a number or line end.
+_STRAY_LETTER_PREV = frozenset("""
+    letter letters plan vitamin grade option type class section part point row
+    column key press hit button drive size cup tier group version model variable
+    an and or nor to through vs versus than equals plus minus times over of
+    zero one two three four five six seven eight nine ten twenty thirty forty
+    fifty hundred thousand
+""".split())
+_STRAY_LETTER_NEXT = frozenset("""
+    axis shirt shirts mail mails commerce book books bike bikes sign ray rays
+    pop value values sharp flat minor major plus key drive cup wing train line
+    section class level word words bomb team grade list neck mobile corp haul
+    code programming language compiler file files suffix prefix sound sounds
+    equals minus times squared cubed divided over greater less is was are
+    clock coordinate coordinates chromosome vitamin
+""".split())
+_STRAY_LETTER_RE = re.compile(r"(?<=[ \t])[b-hj-np-z](?=[ \t])")
+_WORD_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
+
+
+def _drop_stray_letters(text: str) -> str:
+    def _one(m: re.Match) -> str:
+        before = text[:m.start()].split()
+        after = text[m.end():].split()
+        if not before or not after:
+            return m.group()
+        prev, nxt = before[-1], after[0]
+        if not (_WORD_TOKEN_RE.fullmatch(prev.rstrip(",.;:!?"))
+                and _WORD_TOKEN_RE.fullmatch(nxt.rstrip(",.;:!?"))):
+            return m.group()                     # a number, symbol or "\n"
+        p, n = prev.rstrip(",.;:!?").lower(), nxt.rstrip(",.;:!?").lower()
+        if p in _STRAY_LETTER_PREV or n in _STRAY_LETTER_NEXT:
+            return m.group()
+        near = before[-2:] + after[:2]           # "p d f", "a to z", "x and y"
+        if any(len(t.rstrip(",.;:!?")) == 1 and t[0].isalpha() and t.lower() != "i"
+               for t in near):
+            return m.group()
+        return ""
+    return _STRAY_LETTER_RE.sub(_one, text)
+
+
 def basic_cleanup(text: str, language: str = "en") -> str:
     lang = str(language or "en").lower()
     if lang.startswith("en"):
@@ -3729,6 +3776,8 @@ def basic_cleanup(text: str, language: str = "en") -> str:
     filler = _FILLER_RES.get(lang)
     if filler is not None:
         text = filler.sub("", text)
+    if lang == "en":
+        text = _drop_stray_letters(text)
     text = _convert_spoken_punctuation(text, lang)
     return _tidy_text(text, lang)
 
