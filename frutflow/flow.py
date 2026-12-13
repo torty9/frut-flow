@@ -3723,17 +3723,27 @@ def _may_capitalize(text: str, i: int) -> bool:
 # A cut-off word start the transcriber kept ("I wanna c work on", "So s deploy
 # agents"): a lone lowercase letter that is not a word. English only — Spanish
 # "y"/"o"/"e"/"u" are words. It stays whenever it may be a letter you MEANT:
-#   - spelled out ("p d f", "a b c"), or a range ("a to z", "a or b");
-#   - named as a letter by the word before ("plan b", "vitamin c", "an s",
-#     "five k") or a compound with the word after ("x axis", "e mail", "c code");
+#   - spelled out ("p d f", "a b c"), or a range ("a to z", "a or b") — the
+#     letter at the other end gives it away, so "to"/"and" alone never do
+#     ("we need to n dial" loses the "n");
+#   - named as a letter by the word before ("plan b", "vitamin c", "an s") or a
+#     compound with the word after ("x axis", "e mail", "c code");
+#   - a unit after a number word ("five k", "two x", "three d"), never any
+#     other letter ("the one s slash two" loses the "s");
 #   - capitalized ("Plan C"), punctuated ("x,"), or next to a number or line end.
+# "a" right before a letter whose name starts with a vowel sound is the
+# article, not a spelled "a": you'd say "an r" for the letter ("It's a r at").
 _STRAY_LETTER_PREV = frozenset("""
     letter letters plan vitamin grade option type class section part point row
     column key press hit button drive size cup tier group version model variable
-    an and or nor to through vs versus than equals plus minus times over of
+    an than equals plus minus times over of
+""".split())
+_STRAY_LETTER_NUMBERS = frozenset("""
     zero one two three four five six seven eight nine ten twenty thirty forty
     fifty hundred thousand
 """.split())
+_STRAY_LETTER_UNITS = frozenset("kxdgmp")        # 5K, 2x, 3D, 5G, 10m, 1080p
+_STRAY_LETTER_AN = frozenset("fhlmnrsx")         # "an f", "an r", "an s" ...
 _STRAY_LETTER_NEXT = frozenset("""
     axis shirt shirts mail mails commerce book books bike bikes sign ray rays
     pop value values sharp flat minor major plus key drive cup wing train line
@@ -3757,12 +3767,17 @@ def _drop_stray_letters(text: str) -> str:
                 and _WORD_TOKEN_RE.fullmatch(nxt.rstrip(",.;:!?"))):
             return m.group()                     # a number, symbol or "\n"
         p, n = prev.rstrip(",.;:!?").lower(), nxt.rstrip(",.;:!?").lower()
+        letter = m.group()
         if p in _STRAY_LETTER_PREV or n in _STRAY_LETTER_NEXT:
-            return m.group()
+            return letter
+        if p in _STRAY_LETTER_NUMBERS and letter in _STRAY_LETTER_UNITS:
+            return letter
         near = before[-2:] + after[:2]           # "p d f", "a to z", "x and y"
+        if prev == "a" and letter in _STRAY_LETTER_AN:
+            near = before[-2:-1] + after[:2]     # that "a" is the article
         if any(len(t.rstrip(",.;:!?")) == 1 and t[0].isalpha() and t.lower() != "i"
                for t in near):
-            return m.group()
+            return letter
         return ""
     return _STRAY_LETTER_RE.sub(_one, text)
 

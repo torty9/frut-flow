@@ -250,10 +250,28 @@ class StrayLetterTests(unittest.TestCase):
             "Okay, I wanna work on the page's SEO and get it high on Google "
             "searches. So deploy agents to accomplish that task.")
 
+    def test_dictations_that_slipped_through(self):
+        # Three from one afternoon after the first version shipped.
+        for said, want in (
+            ("Like the one s slash two second mark, it focuses in.",
+             "Like the one slash two second mark, it focuses in."),
+            ("It's a r at like the six-second mark.",
+             "It's a at like the six-second mark."),     # your "a" stays
+            ("so we need to n dial the voice in.",
+             "So we need to dial the voice in."),
+        ):
+            with self.subTest(said=said):
+                self.assertEqual(en(said), want)
+
     def test_letters_meant_are_kept(self):
         for said in (
             "convert it to a p d f file",        # spelled out
             "go from a to z quickly",            # a range
+            "pick a or b first",
+            "it runs from b through f today",
+            "got a b on the test",               # "a" + a letter said "a b"
+            "make it two x faster",              # a unit after a number word
+            "shoot it in three d now",
             "pick x and y values",               # a pair
             "we need plan b now",                # named by the word before
             "take vitamin c daily",
