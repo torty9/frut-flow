@@ -181,8 +181,8 @@ Details the app handles for you:
 - Choosing Automatic or Español automatically uses a **multilingual model**: the
   English-only Parakeet v2 is swapped for v3, and on the Whisper backend the
   English-only `distil-large-v3` is swapped for `large-v3-turbo`. Each swap is
-  a one-time model download; restart the app after changing the language
-  (menu bar ▸ Help ▸ **Restart früt Flow**).
+  a one-time download: Settings fetches the model while you keep dictating, then
+  offers **Restart Now**.
 - Cleanup is language-aware: Spanish text gets Spanish spoken-punctuation
   commands, RAE-style spacing for `¿ ¡`, and a fail-closed Spanish filler list
   (words like *este*, *pues*, or *eh* are never stripped).
@@ -298,8 +298,8 @@ stderr so stdout is just the text.
 ```
 
 You usually won't need to teach it anything — it learns from your edits. But you
-still can: Settings ▸ Dictionary ▸ **Add Word…** (also **Teach a Word…** in the
-menu-bar menu), `./run.sh --correct "heard" "correct"`, or double-click
+still can: Settings ▸ Dictionary ▸ **Teach a Word…** (also in the menu-bar
+menu), `./run.sh --correct "heard" "correct"`, or double-click
 **Teach a Word.command**. Teach a Word can also save optional context and app
 name, which the local repair model uses as relevant examples later. From the CLI:
 `./run.sh --correct "Versal" "Vercel" --correct-context "deploy to Vercel" --correct-app "Cursor"`.
@@ -339,7 +339,7 @@ the cleanup above and asks it to write the text the way you would have typed it
 
 | Style | What it does |
 |---|---|
-| `verbatim` | **Default.** Your words as spoken, tidied per `cleanup`. No model. |
+| `verbatim` | **Default**, shown as **As Spoken**. Your words as spoken, tidied per `cleanup`. No model. |
 | `polish` | Drops false starts and repeated words ("I'll, I'll send it" → "I'll send it"), fixes grammar slips and obvious mishearings. Keeps your wording. |
 | `email` | Polish + an email's layout: greeting, short paragraphs, sign-off — **only ones you actually said**, never invented. |
 | `message` | Polish for chat: no closing period ("Sounds good"). |
