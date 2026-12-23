@@ -4456,7 +4456,7 @@ class _LocalRepairer:
 
         Not bit for bit, though: a pass over many tokens rounds differently from a
         pass over one, which decides a near-tie the other way in about 1 text in
-        200 (an extra comma, say). Every guard behind this sees the result either way."""
+        100 (a comma or a capital in the cases seen). Every guard behind this sees the result either way."""
         import mlx.core as mx
         tok, cache, cm = self.tokenizer, self._cache, self._cache_mod
         ends = set(tok.eos_token_ids)

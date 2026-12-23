@@ -380,6 +380,7 @@ def main(argv=None) -> int:
     pl.prime_repairer()
     audio = {c["path"]: pipeline.read_wav(c["path"]) for cl in sets.values() for c in cl}
     pl.dictate(pipeline.read_wav(cold_wav))          # discarded
+    time.sleep(2.0)      # macOS takes a moment to take freed GPU buffers back
     memory = {"mlx_active_idle_mb": mx.get_active_memory() / 2 ** 20,
               **{k: v for k, v in footprint_mb().items() if k == "footprint_mb"}}
     memory["footprint_idle_mb"] = memory.pop("footprint_mb", float("nan"))
