@@ -710,5 +710,45 @@ class DetokenizerReuseTests(unittest.TestCase):
         self._repairer(types.SimpleNamespace())
 
 
+class GenerationStreamTests(unittest.TestCase):
+    """Cleanup turned on in Settings loads the model on a thread that then ends;
+    dictations generate on another one."""
+
+    def setUp(self):
+        self.lm = types.SimpleNamespace(generation_stream="the loader thread's")
+        streams = iter(range(100))
+        core = types.SimpleNamespace(default_device=lambda: "gpu",
+                                     new_stream=lambda _device: next(streams))
+        patch = mock.patch.dict(sys.modules, {
+            "mlx_lm.generate": self.lm, "mlx": types.SimpleNamespace(core=core),
+            "mlx.core": core})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.rep = flow._LocalRepairer.__new__(flow._LocalRepairer)
+        self.rep.model = self.rep.tokenizer = None
+        self.rep._make_sampler = lambda temp: None
+        self.rep._generate = lambda *_a, **_k: self.lm.generation_stream
+
+    def _on_a_thread(self, times=1):
+        got = []
+        t = threading.Thread(target=lambda: got.extend(
+            self.rep.generate("x", max_tokens=1, temp=0.0) for _ in range(times)))
+        t.start()
+        t.join()
+        return got
+
+    def test_every_thread_generates_on_a_stream_of_its_own(self):
+        a, b = self._on_a_thread(times=2), self._on_a_thread(times=2)
+        self.assertEqual(a[0], a[1])           # one per thread, not one per call
+        self.assertEqual(b[0], b[1])
+        self.assertNotEqual(a[0], b[0])
+        self.assertNotIn("the loader thread's", a + b)
+
+    def test_an_mlx_lm_without_the_stream_is_left_alone(self):
+        del self.lm.generation_stream
+        flow._use_this_threads_mlx_stream()
+        self.assertFalse(hasattr(self.lm, "generation_stream"))
+
+
 if __name__ == "__main__":
     unittest.main()

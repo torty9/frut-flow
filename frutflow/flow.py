@@ -4009,6 +4009,28 @@ _LOCAL_REPAIR_SHOTS = [
     {"role": "assistant", "content": "I read that book last night and it was great"},
 ]
 
+_MLX_THREAD = threading.local()
+
+
+def _use_this_threads_mlx_stream() -> None:
+    """mlx-lm makes ONE generation stream, on the thread that first imports it,
+    and since MLX 0.31 a stream only works on the thread that made it. When
+    Settings turned cleanup on, that was its short-lived loader thread, and every
+    dictation after it failed with "There is no Stream(gpu, 0) in current thread"
+    and quietly got basic cleanup until a restart. So each thread that generates
+    brings its own. Generations never overlap (they run under the GPU lock)."""
+    lm = sys.modules.get("mlx_lm.generate")
+    if lm is None or not hasattr(lm, "generation_stream"):
+        return
+    try:
+        if getattr(_MLX_THREAD, "stream", None) is None:
+            import mlx.core as mx
+            _MLX_THREAD.stream = mx.new_stream(mx.default_device())
+        lm.generation_stream = _MLX_THREAD.stream
+    except Exception:  # noqa: BLE001  generate as before, and fail as before
+        pass
+
+
 _LOCAL_REPAIRER = None
 _local_repair_lock = threading.Lock()   # guards singleton construction (not GPU work)
 
@@ -4075,6 +4097,7 @@ class _LocalRepairer:
             pass
 
     def generate(self, prompt, *, max_tokens: int, temp: float, **kwargs) -> str:
+        _use_this_threads_mlx_stream()
         try:
             sampler = self._make_sampler(temp=temp)
             return self._generate(self.model, self.tokenizer, prompt,
