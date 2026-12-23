@@ -305,5 +305,21 @@ class NoWordsInTheLogTests(ProcessCase):
         self.assertNotIn("upabase", logged)
 
 
+class FailedTranscriptionTests(ProcessCase):
+    def test_a_failure_is_retried_once_and_the_words_arrive(self):
+        self.app.transcriber.transcribe.side_effect = [RuntimeError("Metal"), "hello there"]
+        self.process()
+        flow.insert_text.assert_called_once()
+        self.assertIn("Hello there", flow.insert_text.call_args.args[0])
+        self.assertNotIn("Basso", self.sounds)
+
+    def test_two_failures_are_audible(self):
+        self.app.transcriber.transcribe.side_effect = RuntimeError("Metal")
+        self.process()
+        self.assertEqual(self.app.transcriber.transcribe.call_count, 2)
+        flow.insert_text.assert_not_called()
+        self.assertEqual(self.sounds, ["Basso"])
+
+
 if __name__ == "__main__":
     unittest.main()

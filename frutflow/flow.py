@@ -13611,8 +13611,15 @@ class FlowApp:
                 ctx_thread.start()
             stage_started = time.monotonic()
             with self._transcribe_lock:   # never overlap with the file-transcribe window
-                raw = self.transcriber.transcribe(audio, prompt=prompt,
-                                                  hotwords=hotwords)
+                try:
+                    raw = self.transcriber.transcribe(audio, prompt=prompt,
+                                                      hotwords=hotwords)
+                except Exception as e:  # noqa: BLE001  these words exist nowhere else
+                    print(f"[flow] transcription failed ({e}); trying once more.",
+                          flush=True)
+                    _clear_mlx_cache()
+                    raw = self.transcriber.transcribe(audio, prompt=prompt,
+                                                      hotwords=hotwords)
             model_seconds = time.monotonic() - stage_started
             context = {"app": app_name}
             if ctx_thread is not None:
@@ -13704,6 +13711,8 @@ class FlowApp:
                     pass
         except Exception as e:  # noqa: BLE001  never silently eat a recording
             print(f"[flow] ERROR while processing: {e}")
+            if not text:
+                play("Basso", self.cfg)
             # Last-ditch: leave the transcript on the clipboard so the user can
             # still paste it manually instead of losing their words.
             if text:
