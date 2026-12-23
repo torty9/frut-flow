@@ -8,7 +8,7 @@ found next door (../../frutflow); in the installed app PyInstaller bundles it.
 import sys
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 if not getattr(sys, "frozen", False):
     _flow_dir = str(Path(__file__).resolve().parents[2] / "frutflow")

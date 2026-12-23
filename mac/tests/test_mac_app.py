@@ -1,0 +1,245 @@
+"""The downloadable Mac app: what it does by itself on first launch, and the
+one-line installer. Run from the repo root with any Python that has flow.py's
+packages, e.g. the built app's own:
+
+    build/mac/dmg/frutflow.app/Contents/Resources/python/bin/python3 -m unittest discover -s mac/tests
+"""
+import json
+import os
+import plistlib
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "frutflow"))
+import flow  # noqa: E402
+
+
+def _fake_app(folder: Path, bundle_id="com.example.test", marker="new") -> Path:
+    """A frutflow.app with the real one's layout and nothing in it."""
+    app = folder / "frutflow.app"
+    (app / "Contents/Resources/app").mkdir(parents=True)
+    (app / "Contents/Resources/python").mkdir()
+    (app / "Contents/MacOS").mkdir()
+    (app / "Contents/Resources/marker").write_text(marker)
+    with open(app / "Contents/Info.plist", "wb") as f:
+        plistlib.dump({"CFBundleIdentifier": bundle_id, "CFBundleVersion": "7"}, f)
+    return app
+
+
+class KnowsWhichAppItIs(unittest.TestCase):
+    def test_a_source_or_script_install_is_not_self_contained(self):
+        self.assertIsNone(flow.SELF_CONTAINED_APP)
+        self.assertEqual(flow.APP_BUNDLE_ID, "com.frutflow.dictation")
+        self.assertTrue(flow.APP_BUNDLE_PATH.endswith("/Applications/frutflow.app"))
+
+    def test_inside_the_bundle_it_finds_the_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = _fake_app(Path(tmp).resolve())
+            with mock.patch.object(flow, "__file__",
+                                   str(app / "Contents/Resources/app/flow.py")):
+                found, info = flow._self_contained_app()
+            self.assertEqual(found, app)
+            self.assertEqual(info["CFBundleIdentifier"], "com.example.test")
+
+    def test_it_never_starts_the_macos_27_child_process(self):
+        env = {"__CFBundleIdentifier": flow.APP_BUNDLE_ID}
+        with mock.patch.object(flow, "SELF_CONTAINED_APP", Path("/x/frutflow.app")), \
+                mock.patch.object(flow, "_macos_major", return_value=27), \
+                mock.patch.dict(os.environ, env), \
+                mock.patch.object(flow.subprocess, "Popen") as popen:
+            flow._run_app_in_child_if_needed()
+        popen.assert_not_called()
+
+
+class FirstLaunch(unittest.TestCase):
+    def test_a_fresh_config_needs_both_models_and_a_cached_one_is_skipped(self):
+        cfg = {**flow.DEFAULT_CONFIG, "cleanup": "local"}
+        speech, cleanup = cfg["parakeet_model"], cfg["local_repair_model"]
+        for cached, expected in ((set(), [speech, cleanup]), ({speech}, [cleanup]),
+                                 ({speech, cleanup}, [])):
+            with mock.patch.object(flow, "_hf_cached_snapshot",
+                                   side_effect=lambda r, c=cached: r in c or None):
+                self.assertEqual(flow._missing_models(cfg), expected)
+
+    def test_basic_cleanup_needs_only_the_speech_model(self):
+        with mock.patch.object(flow, "_hf_cached_snapshot", return_value=None):
+            self.assertEqual(flow._missing_models(dict(flow.DEFAULT_CONFIG)),
+                             [flow.DEFAULT_CONFIG["parakeet_model"]])
+
+    def test_status_line(self):
+        s = flow._download_status
+        self.assertEqual(s(0, 0, 0), "Connecting…")
+        self.assertEqual(s(0, 3_300_000_000, 0), "0.0 of 3.3 GB")
+        self.assertEqual(s(1_300_000_000, 3_300_000_000, 20_000_000),
+                         "1.3 of 3.3 GB · about 2 minutes left")
+        self.assertEqual(s(3_290_000_000, 3_300_000_000, 20_000_000),
+                         "3.3 of 3.3 GB · about 1 minute left")
+        self.assertEqual(s(0, 3_300_000_000, 200_000),
+                         "0.0 of 3.3 GB · about 5 hours left")
+
+    def test_problems_are_said_plainly(self):
+        self.assertIn("disk is full", flow._download_problem(
+            OSError(28, "No space left on device")))
+        self.assertIn("internet", flow._download_problem(ConnectionError("x")))
+
+    def test_the_download_counts_partial_files_and_reports_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blobs = Path(tmp) / "models--a--b" / "blobs"
+            blobs.mkdir(parents=True)
+            (blobs / "done").write_bytes(b"x" * 600)
+            (blobs / "half.incomplete").write_bytes(b"x" * 150)
+            d = flow._ModelDownload(["a/b"])
+            with mock.patch("huggingface_hub.constants.HF_HUB_CACHE", tmp):
+                self.assertEqual(d.fetched(), 750)
+                d.total = 700
+                self.assertEqual(d.fetched(), 700)
+        api = mock.Mock()
+        api.return_value.model_info.side_effect = ConnectionError("offline")
+        with mock.patch("huggingface_hub.HfApi", api), mock.patch("builtins.print"):
+            d = flow._ModelDownload(["a/b"]).start()
+            self.assertTrue(d.finished.wait(10))
+        self.assertIsInstance(d.error, ConnectionError)
+
+    def _settle(self, seen, *, ax, tap):
+        app = flow.FlowApp.__new__(flow.FlowApp)
+        app.cfg, app._tap_ok = {"onboarding_done": True}, tap
+        with tempfile.TemporaryDirectory() as tmp:
+            record = Path(tmp) / "app_build"
+            if seen is not None:
+                record.write_text(seen)
+            with mock.patch.multiple(
+                    flow, APP_BUILD_PATH=record, _APP_INFO={"CFBundleVersion": "7"},
+                    CONFIG_DIR=Path(tmp), _ax_trusted=lambda: ax,
+                    _login_item=mock.DEFAULT, _reset_permissions=mock.DEFAULT) as m:
+                app._settle_in_after_install()
+            return app, m, record.read_text().strip()
+
+    def test_the_first_launch_turns_on_start_at_login(self):
+        app, m, recorded = self._settle(None, ax=False, tap=False)
+        m["_login_item"].assert_called_once_with(True)
+        self.assertEqual(recorded, "7")
+        self.assertFalse(app.cfg["onboarding_done"])     # Welcome may show
+
+    def test_an_update_clears_only_lost_permissions_and_respects_login_off(self):
+        app, m, recorded = self._settle("6", ax=False, tap=True)
+        m["_login_item"].assert_not_called()
+        services = m["_reset_permissions"].call_args.args[0]
+        self.assertIn("Accessibility", services)
+        self.assertNotIn("ListenEvent", services)
+        self.assertEqual(recorded, "7")
+
+    def test_the_same_build_changes_nothing(self):
+        app, m, _ = self._settle("7", ax=False, tap=False)
+        m["_login_item"].assert_not_called()
+        m["_reset_permissions"].assert_not_called()
+        self.assertTrue(app.cfg["onboarding_done"])
+
+
+class OneLineInstaller(unittest.TestCase):
+    """install.sh against a small local release, in a throwaway home folder."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._dir = tempfile.TemporaryDirectory()
+        cls.release = Path(cls._dir.name).resolve() / "release"
+        payload = Path(cls._dir.name).resolve() / "payload"
+        cls.release.mkdir()
+        payload.mkdir()
+        _fake_app(payload)
+        cls.dmg = cls.release / "frut-Flow-macOS.dmg"
+        subprocess.run(["hdiutil", "create", "-quiet", "-volname", "frut Flow test",
+                        "-srcfolder", str(payload), "-format", "UDZO", str(cls.dmg)],
+                       check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._dir.cleanup()
+
+    def setUp(self):
+        self._home = tempfile.TemporaryDirectory()
+        self.addCleanup(self._home.cleanup)
+        self.home = Path(self._home.name).resolve()
+        self.apps = self.home / "Apps"
+        self.sums(subprocess.run(["shasum", "-a", "256", self.dmg.name], cwd=self.release,
+                                 capture_output=True, text=True, check=True).stdout)
+
+    def sums(self, text):
+        (self.release / "SHA256SUMS").write_text(text)
+
+    def install(self, **env):
+        # Piped into sh with no terminal, as `curl … | sh` in a script would be.
+        # launchctl is a stub: the login agent's name is the same for every home.
+        stubs = self.home / "stubs"
+        stubs.mkdir(exist_ok=True)
+        (stubs / "launchctl").write_text("#!/bin/sh\nexit 0\n")
+        (stubs / "launchctl").chmod(0o755)
+        return subprocess.run(
+            ["/bin/sh"], input=(ROOT / "install.sh").read_text(), text=True,
+            capture_output=True, start_new_session=True, timeout=60,
+            env={"HOME": str(self.home), "PATH": f"{stubs}:/usr/bin:/bin:/usr/sbin:/sbin",
+                 "FRUTFLOW_RELEASE_URL": self.release.as_uri(), "FRUTFLOW_NO_OPEN": "1",
+                 "FRUTFLOW_INSTALL_DIR": str(self.apps), **env})
+
+    def marker(self):
+        return (self.apps / "frutflow.app/Contents/Resources/marker").read_text()
+
+    def test_installs_then_updates_in_place(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.marker(), "new")
+        (self.apps / "frutflow.app/Contents/Resources/marker").write_text("older")
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.marker(), "new")
+        self.assertEqual([p.name for p in self.apps.iterdir()], ["frutflow.app"])
+
+    def test_a_download_that_fails_the_check_changes_nothing(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.apps / "frutflow.app/Contents/Resources/marker").write_text("mine")
+        for sums in ("0" * 64 + "  frut-Flow-macOS.dmg\n", "", "abc  other.dmg\n"):
+            self.sums(sums)
+            r = self.install()
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("nothing was installed", r.stderr)
+            self.assertEqual(self.marker(), "mine")
+
+    def test_a_script_cut_off_halfway_does_nothing(self):
+        text = (ROOT / "install.sh").read_text()
+        r = subprocess.run(["/bin/sh"], input=text[:text.rindex('main "$@"')], text=True,
+                           capture_output=True, env={"HOME": str(self.home), "PATH": "/usr/bin:/bin"})
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertFalse(self.apps.exists())
+
+    def _old_install(self):
+        old = self.home / "Applications/frutflow.app/Contents/MacOS"
+        old.mkdir(parents=True)
+        agent = self.home / "Library/LaunchAgents/com.frutflow.dictation.plist"
+        agent.parent.mkdir(parents=True)
+        agent.write_text("agent")
+        return old.parents[1], agent
+
+    def test_an_older_install_is_never_replaced_without_a_yes(self):
+        old, agent = self._old_install()
+        r = self.install()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("nothing was changed", r.stderr)
+        self.assertTrue(old.exists() and agent.exists())
+        self.assertFalse((self.apps / "frutflow.app").exists())
+
+    def test_with_a_yes_the_older_install_goes_to_the_trash(self):
+        old, agent = self._old_install()
+        r = self.install(FRUTFLOW_REPLACE_OLD="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(old.exists() or agent.exists())
+        self.assertEqual(len(list((self.home / ".Trash").iterdir())), 2)
+        self.assertEqual(self.marker(), "new")
+
+
+if __name__ == "__main__":
+    unittest.main()

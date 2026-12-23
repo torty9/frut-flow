@@ -1,0 +1,18 @@
+Install früt Flow
+=================
+
+1. Drag frutflow onto the Applications folder in this window.
+2. Open it from Applications.
+
+macOS will say it can't check the app, because it isn't registered with Apple.
+That happens once:
+
+   a. Click Done (not "Move to Trash").
+   b. Open System Settings > Privacy & Security and scroll down to Security.
+   c. Next to früt Flow, click Open Anyway and confirm.
+
+The app then downloads its speech models (about 3.3 GB, once) and walks you
+through three permissions. After that, hold the right Option key, speak, and
+let go.
+
+You need a Mac with an Apple chip (M1 or newer) and macOS 14 or newer.
