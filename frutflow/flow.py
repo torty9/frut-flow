@@ -2675,34 +2675,115 @@ def _clean_usage_stats(data) -> dict:
     return out
 
 
-def load_usage_stats() -> dict:
-    """Aggregate usage stats used by the History home page. No transcript text.
-    Read-only: a missing/unreadable file yields zeros for display, but callers
-    that WRITE back the totals must use _load_usage_stats_for_update instead."""
-    return _clean_usage_stats(_read_json(STATS_PATH, {}))
+def _stats_backup_path() -> Path:
+    """The second copy of the lifetime totals, kept beside stats.json.
+
+    Derived from STATS_PATH on every call, never a constant of its own: whatever
+    repoints STATS_PATH (the tests, a UI preview, FRUTFLOW_HOME on Windows) then
+    moves both copies together, and can never read or write the real backup."""
+    return STATS_PATH.with_name("stats.backup.json")
 
 
-def _load_usage_stats_for_update() -> "tuple[dict, bool]":
-    """Read stats.json for a read-modify-write of the CUMULATIVE totals.
-
-    Returns (stats, ok). ok is False ONLY when the file already exists but could
-    not be read or parsed — a transient OSError, or a truncated/corrupt file. In
-    that case the caller MUST NOT write: overwriting would reset the lifetime
-    total down to a single dictation (the "my time-saved keeps resetting" bug).
-    A genuinely ABSENT file returns (zeros, True) — a real first run starts at 0.
-    Writes here are atomic (os.replace), so a reader never sees a torn file; this
-    guard covers the remaining cases (disk hiccup, external truncation)."""
+def _read_usage_stats_file(path: Path) -> "tuple[dict | None, str]":
+    """(stats, state) for one copy of the totals. state is "ok"; "absent" (no
+    file, or an empty one: nothing in it to preserve); "unreadable" (a transient
+    OSError: the totals may well be fine); or "damaged" (not JSON, or JSON that
+    is not an object: those totals are gone). stats is None unless "ok"."""
     try:
-        raw = STATS_PATH.read_text()
+        raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return _clean_usage_stats({}), True      # first run — nothing to preserve
+        return None, "absent"
+    except UnicodeDecodeError:
+        return None, "damaged"
     except OSError:
-        return _clean_usage_stats({}), False     # transient — keep the old file
+        return None, "unreadable"
+    if not raw.strip():
+        return None, "absent"
     try:
         data = json.loads(raw)
     except (json.JSONDecodeError, ValueError):
-        return _clean_usage_stats({}), False     # corrupt — keep the old file
-    return _clean_usage_stats(data), True
+        return None, "damaged"
+    if not isinstance(data, dict):
+        # `[]` or `null` parses fine, and used to be read as "zero so far": the
+        # next dictation then wrote the lifetime total back as 1.
+        return None, "damaged"
+    return _clean_usage_stats(data), "ok"
+
+
+def _further_along(primary: "dict | None", backup: "dict | None") -> "dict | None":
+    """The copy holding more of the history. The totals only ever grow, so the
+    one with more dictations (then words) is the complete one and the other is
+    a copy that was lost, zeroed or left behind. A tie goes to stats.json."""
+    if primary is None or backup is None:
+        return primary if backup is None else backup
+
+    def rank(s):
+        return (s["dictations"], s["words"], s["typed_seconds"])
+
+    return backup if rank(backup) > rank(primary) else primary
+
+
+_DAMAGED_STATS_NOTED: set = set()
+
+
+def _set_aside_damaged_stats(path: Path) -> None:
+    """Keep one copy of a damaged totals file (name.corrupt.bak) before it is
+    replaced, and say so in the log once."""
+    if str(path) in _DAMAGED_STATS_NOTED:
+        return
+    _DAMAGED_STATS_NOTED.add(str(path))
+    bak = path.with_name(path.name + ".corrupt.bak")
+    try:
+        import shutil
+        shutil.copy2(path, bak)
+        _chmod_private(bak)
+        where = f" A copy of the damaged file is at {bak}."
+    except OSError:
+        where = ""
+    print(f"[flow] {path.name} is damaged and there is no second copy to restore "
+          f"it from, so the time-saved count starts again from zero.{where}",
+          flush=True)
+
+
+def load_usage_stats() -> dict:
+    """Aggregate usage stats used by the History home page. No transcript text.
+    Read-only: shows whichever copy of the totals is further along, and zeros
+    when neither can be read. Callers that WRITE the totals back must use
+    _load_usage_stats_for_update instead."""
+    primary, _ = _read_usage_stats_file(STATS_PATH)
+    backup, _ = _read_usage_stats_file(_stats_backup_path())
+    best = _further_along(primary, backup)
+    return dict(best) if best is not None else _clean_usage_stats({})
+
+
+def _load_usage_stats_for_update() -> "tuple[dict, bool]":
+    """Read the CUMULATIVE totals for a read-modify-write.
+
+    The totals are kept twice, in stats.json and stats.backup.json, and this
+    returns whichever copy is further along. So a stats.json that went missing,
+    was emptied or damaged, or came back holding less than before is healed from
+    the other copy by the very next dictation instead of restarting the lifetime
+    count (the "my time saved was reset" bug).
+
+    Returns (stats, ok). ok is False only when no copy could be read and at
+    least one of them failed with a transient OSError: the caller MUST NOT
+    write, or it would replace totals that are probably fine with a single
+    dictation. With no copy at all it is (zeros, True): a real first run. With
+    only damaged copies it is also (zeros, True), after setting the damaged
+    file aside: those totals are gone, and refusing to write would freeze the
+    count (and show it as zero) for good."""
+    backup_path = _stats_backup_path()
+    primary, p_state = _read_usage_stats_file(STATS_PATH)
+    backup, b_state = _read_usage_stats_file(backup_path)
+    best = _further_along(primary, backup)
+    if best is not None:
+        return dict(best), True
+    if "unreadable" in (p_state, b_state):
+        return _clean_usage_stats({}), False     # transient — keep the old file
+    for path, state in ((STATS_PATH, p_state), (backup_path, b_state)):
+        if state == "damaged":
+            _set_aside_damaged_stats(path)
+    return _clean_usage_stats({}), True
 
 
 def record_usage_stats(text: str, spoken_seconds: float) -> None:
@@ -2726,7 +2807,16 @@ def record_usage_stats(text: str, spoken_seconds: float) -> None:
             stats["typed_seconds"] += typed
             stats["saved_seconds"] += saved
             stats["updated"] = time.time()
-            _write_private_json(STATS_PATH, stats, indent=2)
+            # Both copies, each written atomically. One failing must not stop
+            # the other: either alone is enough to carry the total forward.
+            failure = None
+            for path in (STATS_PATH, _stats_backup_path()):
+                try:
+                    _write_private_json(path, stats, indent=2)
+                except Exception as e:  # noqa: BLE001
+                    failure = failure or e
+            if failure is not None:
+                raise failure
     except Exception:  # noqa: BLE001  stats must never break dictation
         pass
 
@@ -14418,6 +14508,9 @@ class FlowApp:
                 if not recorded:
                     self._record_history(text, app=None, delivered=delivered,
                                          cfg=cfg, original=original)
+                    # The words were still dictated, not typed: count them, as
+                    # the clipboard-only branch above does.
+                    self._record_usage_stats(text, audio_duration)
         finally:
             # MLX's allocator is process-global. Serialize cache maintenance with
             # file transcription and optional repair-model inference too.

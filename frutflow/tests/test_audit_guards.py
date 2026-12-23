@@ -449,6 +449,45 @@ class AppSwitchTests(unittest.TestCase):
         self.assertFalse(kwargs["delivered"])
         flow.play.assert_called_with("Basso", app.cfg)
 
+    def test_a_dictation_that_failed_to_insert_still_counts_as_time_saved(self):
+        # The error path leaves the words on the clipboard and in History; it
+        # used to leave them out of the lifetime totals.
+        app = flow.FlowApp.__new__(flow.FlowApp)
+        app.cfg = flow._normalize_config({**flow.DEFAULT_CONFIG, "cleanup": "none",
+                                          "learn_vocab": False})
+        app._state_lock = threading.RLock()
+        app._transcribe_lock = threading.Lock()
+        app.recorder = mock.Mock(recording=False)
+        app.transcriber = mock.Mock()
+        app.transcriber.transcribe.return_value = "hello there"
+        app._set_status = lambda *a, **k: None
+        app._record_usage_stats = mock.Mock()
+        recorded, clipped = [], []
+        patches = [
+            mock.patch.object(flow, "_focused_app_info",
+                              return_value=("Mail", "com.apple.mail", 4242)),
+            mock.patch.object(flow, "_focused_app_name", return_value="Mail"),
+            mock.patch.object(flow, "capture_dictation_context",
+                              return_value={"field": "", "title": ""}),
+            mock.patch.object(flow, "insert_text",
+                              side_effect=RuntimeError("paste blew up")),
+            mock.patch.object(flow, "_clip_set", side_effect=clipped.append),
+            mock.patch.object(flow, "record_history",
+                              side_effect=lambda *a, **k: recorded.append((a, k))),
+            mock.patch.object(flow, "play"),
+            mock.patch.object(flow, "_clear_mlx_cache", return_value=0),
+            mock.patch.object(flow, "distinctive_terms", return_value=[]),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        import numpy as np
+        with redirect_stdout(io.StringIO()):
+            app._process(np.zeros(flow.SAMPLE_RATE * 2, dtype="float32"))
+        self.assertEqual(clipped, ["hello there"])
+        self.assertEqual(len(recorded), 1)
+        app._record_usage_stats.assert_called_once_with("hello there", 2.0)
+
 
 class UndoCaretTests(unittest.TestCase):
     def run_undo(self, selected, value="Earlier text hello there"):

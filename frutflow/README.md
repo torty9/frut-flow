@@ -431,6 +431,7 @@ Apps edits the style and leaves the other keys alone.
 | The first dictation after launch is slow | With `"cleanup": "local"` the repair model is now preloaded right after start-up; if you dictate in those first seconds the clip simply waits for it (watch `flow.log` for "repair model preloaded"). |
 | Old clipboard isn't restored | `restore_clipboard` is on by default; if it misses on a slow Mac, set `"restore_clipboard": false` for dictation-only behavior. |
 | Transcription too aggressive | Set `"cleanup": "none"` to keep the raw engine output (your taught corrections still apply). |
+| "Time saved" looks low, or started again from zero | It is the time typing your dictated words would take at 40 words a minute, minus the time you spent speaking them, counted since this Mac's `~/.flowdictate` folder was created. The totals are in `stats.json`, with a second copy in `stats.backup.json`: if either is deleted, damaged or comes back lower, the next dictation restores it from the other. App updates never touch that folder. A new Mac starts from zero unless the folder comes along: it is hidden, so dragging your files across leaves it behind (Migration Assistant brings it). Copy `~/.flowdictate` from the old Mac to keep the count. |
 
 ## Privacy
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gc
 import io
+import json
 import os
 import queue
 import signal
@@ -709,17 +710,149 @@ class UsageStatsTests(unittest.TestCase):
             self.assertAlmostEqual(after["saved_seconds"],
                                    before["saved_seconds"])
 
-    def test_corrupt_file_is_reported_not_ok(self):
-        with tempfile.TemporaryDirectory() as tmp, self._tmp_stats(tmp):
-            flow.STATS_PATH.write_text("{ this is not valid json ]")
-            _stats, ok = flow._load_usage_stats_for_update()
-            self.assertFalse(ok)
-
     def test_absent_file_is_a_clean_first_run(self):
         with tempfile.TemporaryDirectory() as tmp, self._tmp_stats(tmp):
             stats, ok = flow._load_usage_stats_for_update()
             self.assertTrue(ok)                               # a real first run
             self.assertEqual(stats["dictations"], 0)
+
+    # --- the second copy (stats.backup.json) -------------------------------
+    def _three_dictations(self):
+        for _ in range(3):
+            flow.record_usage_stats("one two three four five", 1.0)
+        return flow.load_usage_stats()
+
+    def test_every_record_writes_both_copies(self):
+        with tempfile.TemporaryDirectory() as tmp, self._tmp_stats(tmp):
+            self._three_dictations()
+            backup = flow._stats_backup_path()
+            self.assertEqual(backup, Path(tmp) / "stats.backup.json")
+            self.assertEqual(json.loads(backup.read_text()),
+                             json.loads(flow.STATS_PATH.read_text()))
+
+    def test_backup_follows_a_repointed_stats_path(self):
+        # Tests, the UI preview and FRUTFLOW_HOME repoint STATS_PATH only; the
+        # backup must move with it or they would touch the real one.
+        with tempfile.TemporaryDirectory() as tmp:
+            elsewhere = Path(tmp) / "elsewhere" / "stats.json"
+            with mock.patch.object(flow, "STATS_PATH", elsewhere):
+                self.assertEqual(flow._stats_backup_path().parent, elsewhere.parent)
+
+    def test_deleted_stats_file_is_restored_from_the_backup(self):
+        with tempfile.TemporaryDirectory() as tmp, self._tmp_stats(tmp):
+            before = self._three_dictations()
+            flow.STATS_PATH.unlink()
+            # Shown correctly straight away, before anything is dictated...
+            self.assertEqual(flow.load_usage_stats(), before)
+            # ...and the next dictation continues the total and heals the file.
+            flow.record_usage_stats("one two three four five", 1.0)
+            healed = json.loads(flow.STATS_PATH.read_text())
+            self.assertEqual(healed["dictations"], 4)
+            self.assertEqual(healed["words"], 20)
+            self.assertAlmostEqual(healed["saved_seconds"],
+                                   before["saved_seconds"] / 3 * 4)
+
+    def test_stats_file_that_came_back_lower_is_healed(self):
+        # Zeroed, replaced by a fresh one, or restored from an older copy: the
+        # totals only grow, so the copy that is further along is the true one.
+        for lower in ("{}", '{"dictations": 1, "words": 2, "saved_seconds": 1.0}'):
+            with self.subTest(lower=lower), \
+                    tempfile.TemporaryDirectory() as tmp, self._tmp_stats(tmp):
+                before = self._three_dictations()
+                flow.STATS_PATH.write_text(lower)
+                self.assertEqual(flow.load_usage_stats(), before)
+                flow.record_usage_stats("one two three four five", 1.0)
+                self.assertEqual(
+                    json.loads(flow.STATS_PATH.read_text())["dictations"], 4)
+
+    def test_damaged_stats_file_is_healed_from_the_backup(self):
+        # `[]` and `null` are valid JSON: they used to read as "zero so far" and
+        # the next dictation wrote the lifetime total back as 1.
+        for junk in ("{ this is not valid json ]", "[]", "null", '"text"', "\x00\x00"):
+            with self.subTest(junk=junk), \
+                    tempfile.TemporaryDirectory() as tmp, self._tmp_stats(tmp):
+                before = self._three_dictations()
+                flow.STATS_PATH.write_text(junk)
+                self.assertEqual(flow.load_usage_stats(), before)
+                flow.record_usage_stats("one two three four five", 1.0)
+                self.assertEqual(flow.load_usage_stats()["dictations"], 4)
+                self.assertEqual(
+                    json.loads(flow.STATS_PATH.read_text())["dictations"], 4)
+
+    def test_lost_backup_is_rebuilt_from_the_stats_file(self):
+        with tempfile.TemporaryDirectory() as tmp, self._tmp_stats(tmp):
+            self._three_dictations()
+            flow._stats_backup_path().unlink()
+            flow.record_usage_stats("one two three four five", 1.0)
+            self.assertEqual(
+                json.loads(flow._stats_backup_path().read_text())["dictations"], 4)
+
+    def test_hand_edited_stats_file_wins_a_tie(self):
+        # Adding hours carried over from another Mac changes neither dictations
+        # nor words on its own; stats.json must still be the copy that is kept.
+        with tempfile.TemporaryDirectory() as tmp, self._tmp_stats(tmp):
+            self._three_dictations()
+            edited = json.loads(flow.STATS_PATH.read_text())
+            edited["saved_seconds"] += 3600.0
+            flow.STATS_PATH.write_text(json.dumps(edited))
+            self.assertAlmostEqual(flow.load_usage_stats()["saved_seconds"],
+                                   edited["saved_seconds"])
+            flow.record_usage_stats("one two three four five", 1.0)
+            self.assertGreater(flow.load_usage_stats()["saved_seconds"], 3600.0)
+            self.assertGreater(
+                json.loads(flow._stats_backup_path().read_text())["saved_seconds"],
+                3600.0)
+
+    def test_damaged_file_with_no_backup_is_set_aside_and_counting_resumes(self):
+        # It used to refuse to write for ever: the count froze and the window
+        # showed zero. Those totals are gone either way; keep the damaged file
+        # for hand-repair and count again.
+        with tempfile.TemporaryDirectory() as tmp, self._tmp_stats(tmp):
+            flow._DAMAGED_STATS_NOTED.clear()
+            flow.STATS_PATH.write_text("{ this is not valid json ]")
+            with mock.patch("builtins.print") as said:
+                stats, ok = flow._load_usage_stats_for_update()
+                flow.record_usage_stats("one two three four five", 1.0)
+                flow.record_usage_stats("one two three four five", 1.0)
+            self.assertTrue(ok)
+            self.assertEqual(stats["dictations"], 0)
+            kept = Path(tmp) / "stats.json.corrupt.bak"
+            self.assertEqual(kept.read_text(), "{ this is not valid json ]")
+            self.assertEqual(flow.load_usage_stats()["dictations"], 2)
+            self.assertEqual(said.call_count, 1)              # logged once
+            self.assertIn("starts again from zero", said.call_args[0][0])
+
+    def test_unreadable_copies_skip_the_update(self):
+        # A transient OSError on the only copy: the totals are probably fine, so
+        # nothing may be written over them.
+        with tempfile.TemporaryDirectory() as tmp, self._tmp_stats(tmp):
+            self._three_dictations()
+            flow._stats_backup_path().unlink()
+            on_disk = flow.STATS_PATH.read_text()
+            real = Path.read_text
+
+            def flaky(self, *a, **k):
+                if self == flow.STATS_PATH:
+                    raise PermissionError("busy")
+                return real(self, *a, **k)
+
+            with mock.patch.object(Path, "read_text", flaky):
+                _stats, ok = flow._load_usage_stats_for_update()
+                self.assertFalse(ok)
+                flow.record_usage_stats("one two three four five", 1.0)
+            self.assertEqual(flow.STATS_PATH.read_text(), on_disk)
+            self.assertFalse(flow._stats_backup_path().exists())
+
+    def test_one_copy_failing_to_write_does_not_stop_the_other(self):
+        with tempfile.TemporaryDirectory() as tmp, self._tmp_stats(tmp):
+            self._three_dictations()
+            backup = flow._stats_backup_path()
+            backup.unlink()
+            backup.mkdir()                 # a folder cannot be replaced by a file
+            flow.record_usage_stats("one two three four five", 1.0)
+            self.assertEqual(
+                json.loads(flow.STATS_PATH.read_text())["dictations"], 4)
+            self.assertEqual(flow.load_usage_stats()["dictations"], 4)
 
 
 class CorrectionsEscapeTests(unittest.TestCase):
