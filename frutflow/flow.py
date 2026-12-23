@@ -7676,9 +7676,6 @@ def _teach_controller_class():
         f.setContentCompressionResistancePriority_forOrientation_(250, 0)
         return f
 
-    def _tilde(error):
-        return str(error).replace(str(Path.home()), "~")
-
     def _running_apps():
         """(name, icon) of every app with a Dock icon, by name."""
         found = {}
@@ -7721,6 +7718,7 @@ def _teach_controller_class():
             self._timer = None
             self._clash = None
             self._failure = None
+            self._unreadable = False
             self._selecting = False
             self._build()
             return self
@@ -7822,7 +7820,12 @@ def _teach_controller_class():
             self._warn = warn
             self._message = _wrapping("", G.SECONDARY, G.TEXT_1)
             self._message.setPreferredMaxLayoutWidth_(INNER - 24)
-            self._problem = _stack([warn, self._message], HORIZONTAL, 6.0, 3)
+            reveal = G.button("Show in Finder", self, "showInFinder:")
+            reveal.setContentCompressionResistancePriority_forOrientation_(
+                751, 0)
+            self._reveal = reveal
+            self._problem = _stack([warn, self._message, reveal], HORIZONTAL,
+                                   6.0, 3)
 
             self._delete = G.button("Delete", self, "deleteWord:",
                                     destructive=True, large=True)
@@ -7915,6 +7918,7 @@ def _teach_controller_class():
             self._sentence = str(sentence or "").strip() if edit is None else ""
             self._on_done = on_done
             self._clash = self._failure = None
+            self._unreadable = False
 
             self._win.setTitle_("Edit Word" if edit else "Teach a Word")
             self._lead.setStringValue_(
@@ -7933,6 +7937,8 @@ def _teach_controller_class():
             self._example.setStringValue_(context)
             # A dictation is its own example sentence.
             self._more.setHidden_(bool(self._sentence))
+            self._more.setTitle_("\u2009Example sentence" if context else
+                                 "\u2009Add an example sentence")
             self._set_example_open(bool(context) and not self._sentence)
             self._fill_apps(str(app or ""))
             self._delete.setHidden_(edit is None)
@@ -8033,6 +8039,11 @@ def _teach_controller_class():
                         f"“{self._clash[1]}”. Saving replaces that.")
             self._save.setEnabled_(ready)
             self._save.setTitle_("Replace" if self._clash else "Save")
+            reveal = self._unreadable and bool(self._failure)
+            self._reveal.setHidden_(not reveal)
+            self._message.setPreferredMaxLayoutWidth_(
+                INNER - 24 - (self._reveal.fittingSize().width + 6
+                              if reveal else 0))
             self._message.setStringValue_(text or "")
             self._warn.setContentTintColor_(color)
             self._problem.setHidden_(text is None)
@@ -8112,7 +8123,7 @@ def _teach_controller_class():
                     self._refresh()
                     return
                 except Exception as e:  # noqa: BLE001  disk full, damaged file
-                    self._fail(f"Couldn't save. {_tilde(e)}")
+                    self._fail(e, "save")
                     return
                 self._finish(f"früt Flow will write “{correct}” from now on.")
 
@@ -8123,16 +8134,28 @@ def _teach_controller_class():
             try:
                 delete_correction(word)
             except Exception as e:  # noqa: BLE001
-                self._fail(f"Couldn't delete. {_tilde(e)}")
+                self._fail(e, "delete")
                 return
             self._finish(f"Deleted. früt Flow will leave “{word}” as it is.")
 
         def cancel_(self, sender):
             self._win.performClose_(None)
 
+        def showInFinder_(self, sender):
+            try:
+                subprocess.Popen([OPEN, "-R", str(CORRECTIONS_PATH)])
+            except Exception as e:  # noqa: BLE001
+                print(f"[flow] teach: couldn't open Finder: {e}", flush=True)
+
         @objc.python_method
-        def _fail(self, message):
-            self._failure = message
+        def _fail(self, error, verb):
+            print(f"[flow] teach: couldn't {verb}: {error}", flush=True)
+            self._unreadable = isinstance(error, PersonalizationFileError)
+            self._failure = (
+                "Your saved words can’t be read, so nothing was changed."
+                if self._unreadable else
+                f"Couldn’t {verb}. Check that this Mac has free space, then "
+                "try again.")
             self._refresh()
 
         @objc.python_method
@@ -8687,6 +8710,9 @@ def _transcribe_controller_class():
                 return False
             return self._receive_promise(receiver)
 
+        _NOT_RECEIVED = ("The recording didn’t arrive. Save it as a file first, "
+                         "then choose that file.")
+
         @objc.python_method
         def _receive_promise(self, receiver):
             """Have the source app write its promised file into a private temp
@@ -8697,7 +8723,8 @@ def _transcribe_controller_class():
             try:
                 dest = tempfile.mkdtemp(prefix="frutflow-drop-")
             except Exception as e:  # noqa: BLE001
-                self._flash_error(f"Couldn't receive that recording ({e}).")
+                print(f"[flow] transcribe: no temp folder: {e}", flush=True)
+                self._flash_error(self._NOT_RECEIVED)
                 return False
             cancel = threading.Event()
             self._cancel = cancel
@@ -8724,10 +8751,13 @@ def _transcribe_controller_class():
                     if cancel.is_set() or not ok_type:
                         shutil.rmtree(dest, ignore_errors=True)
                         self._show_state("empty")
+                        if why:
+                            print(f"[flow] transcribe: not received: {why}",
+                                  flush=True)
                         if not cancel.is_set():
                             self._flash_error(
-                                f"Couldn't receive that recording ({why})." if why
-                                else "That isn't an audio file früt Flow can read.")
+                                self._NOT_RECEIVED if why or not path else
+                                "That isn’t an audio file früt Flow can read.")
                         return
                     self._tmp_dir = dest
                     self._begin(path)
@@ -8745,7 +8775,8 @@ def _transcribe_controller_class():
                 self._busy = False
                 shutil.rmtree(dest, ignore_errors=True)
                 self._show_state("empty")
-                self._flash_error(f"Couldn't receive that recording ({e}).")
+                print(f"[flow] transcribe: not received: {e}", flush=True)
+                self._flash_error(self._NOT_RECEIVED)
                 return False
             return True
 
@@ -8818,7 +8849,8 @@ def _transcribe_controller_class():
                     path, cancel=cancel,
                     progress=lambda i, n: self._show_progress(i, n, cancel))
             except Exception as e:  # noqa: BLE001
-                text, err = None, f"Transcription failed: {e}"
+                print(f"[flow] transcribe failed: {e}", flush=True)
+                text, err = None, "Something went wrong while transcribing."
 
             length = _duration(path) if text else None   # before the copy goes
 
@@ -8851,8 +8883,9 @@ def _transcribe_controller_class():
                     self._show_state("done")
             NSOperationQueue.mainQueue().addOperationWithBlock_(_done)
 
-        _EMPTY_TITLE_DEFAULT = "Drop an audio file to transcribe"
-        _EMPTY_SUB_DEFAULT = "Voice memos, m4a, mp3, wav, aiff, and more"
+        _EMPTY_TITLE_DEFAULT = "Drop a recording here"
+        _EMPTY_SUB_DEFAULT = ("Drag it from Voice Memos or Finder. Works with "
+                              "m4a, mp3, wav and more.")
 
         @objc.python_method
         def _flash_error(self, msg):
@@ -9431,7 +9464,7 @@ def _history_controller_class():
             if ident == T_SEARCH:
                 return self._search_item
             symbol, label, tip, action = {
-                T_TRANSCRIBE: ("waveform.badge.plus", "Transcribe File…",
+                T_TRANSCRIBE: ("arrow.down.doc", "Transcribe File…",
                                "Turn an audio file into text", "openTranscribe:"),
                 T_SETTINGS: ("gearshape", "Settings…", "Settings", "openSettings:"),
             }[ident]
@@ -9542,7 +9575,7 @@ def _history_controller_class():
             line = "1 dictation" if d == 1 else f"{d:,} dictations"
             saved = format_saved_hours(stats)
             if not saved.startswith("0.0 "):
-                line += f" · {saved} saved"
+                line = f"{saved} saved in {line}"
             self._win.setSubtitle_(line if d else "")
 
         @objc.python_method
@@ -9625,7 +9658,10 @@ def _history_controller_class():
                         "Turn on history to find your dictations here.")
                 button = "Open Privacy Settings"
             else:
-                symbol, title = "waveform", "No Dictations Yet"
+                # "Yet" would contradict a lifetime count in the subtitle.
+                used = int(load_usage_stats().get("dictations", 0)) > 0
+                symbol, title = "waveform", ("No Saved Dictations" if used
+                                             else "No Dictations Yet")
                 key = _hotkey_display_name(
                     getattr(self._app, "hotkey_name", None) or "alt_r")
                 hold = self._app.cfg.get("mode", "hold") == "hold"
@@ -16380,8 +16416,9 @@ class FlowApp:
         errors: list[str] = []
         audio = _load_audio_file(path, errors=errors)
         if audio is None:
-            why = errors[0] if errors else "unsupported format or corrupt"
-            return None, f"Couldn't read that audio file ({why})."
+            return None, (errors[0] if errors else
+                          "The file may be damaged, or in a format früt Flow "
+                          "can’t open.")
         if len(audio) / SAMPLE_RATE < 0.05:
             return None, "That file has essentially no audio."
         prompt = hotwords = None
@@ -16655,15 +16692,18 @@ def _load_audio_file(path: str, errors: list | None = None) -> np.ndarray | None
     import wave
     import tempfile
 
-    def _fail(msg: str):
-        print(f"[flow] {msg}")
+    def _fail(msg: str, why: str = "The file may be damaged, or in a format "
+                                   "früt Flow can’t open."):
+        print(f"[flow] {msg}")          # the technical detail is for the log
         if errors is not None:
-            errors.append(msg)
+            errors.append(why)          # what a window shows
         return None
 
     src = Path(path).expanduser()
     if not src.exists():
-        return _fail(f"file not found: {src}")
+        return _fail(f"file not found: {src}",
+                     "The file couldn’t be found. If it’s in iCloud, wait "
+                     "until it has downloaded.")
     # mkstemp gives a fresh 0600 file with an unpredictable name (O_EXCL), so a
     # local attacker can't pre-plant a symlink at a guessable /tmp path.
     _fd, _tmp = tempfile.mkstemp(prefix="frutflow_in_", suffix=".wav")

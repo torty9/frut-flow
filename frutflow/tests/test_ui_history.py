@@ -255,6 +255,16 @@ class HistoryWindowTests(_CocoaCase):
         ctrl._empty_button.performClick_(None)                   # Clear Search
         self.assertEqual(self._texts(ctrl), ["kept from before"])
 
+    def test_empty_list_after_lifetime_use_does_not_say_yet(self):
+        flow.STATS_PATH.write_text(json.dumps(
+            {"dictations": 1284, "words": 9000, "saved_seconds": 44640.0}))
+        ctrl = self._ctrl()
+        ctrl._update_subtitle()
+        self.assertEqual(str(ctrl._empty_title.stringValue()),
+                         "No Saved Dictations")
+        self.assertEqual(str(ctrl._win.subtitle()),
+                         "12.4 hours saved in 1,284 dictations")
+
     def test_a_frame_from_a_missing_display_comes_back(self):
         from Cocoa import NSIntersectionRect, NSScreen
         if not NSScreen.screens():

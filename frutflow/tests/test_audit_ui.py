@@ -692,6 +692,22 @@ class TranscribeWindowTests(_CocoaCase):
         ctrl._reset_empty_copy()
         self.assertTrue(ctrl._empty_hint.isHidden())
 
+    def test_an_unreadable_file_is_explained_in_plain_words(self):
+        bad = self.home.dir / "memo.m4a"
+        bad.write_bytes(b"not audio at all")
+        app = flow.FlowApp.__new__(flow.FlowApp)
+        app.cfg = dict(flow.DEFAULT_CONFIG)
+        log = io.StringIO()
+        with redirect_stdout(log):
+            text, err = app._transcribe_path(str(bad))
+        self.assertIsNone(text)
+        self.assertEqual(err, "The file may be damaged, or in a format früt "
+                              "Flow can’t open.")
+        self.assertIn("could not", log.getvalue())      # the detail is kept
+        with redirect_stdout(io.StringIO()):
+            _text, err = app._transcribe_path(str(self.home.dir / "gone.m4a"))
+        self.assertIn("iCloud", err)
+
     def test_return_in_the_transcript_is_a_new_line_not_copy(self):
         from Cocoa import NSEvent
         ctrl = self._ctrl(types.SimpleNamespace())

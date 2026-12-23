@@ -184,6 +184,7 @@ class TeachPanelTests(_TempLearningDir):
         self.assertEqual(str(c._win.title()), "Edit Word")
         self.assertEqual(str(c._correct.stringValue()), "Priya")
         self.assertEqual(str(c._example.stringValue()), "teammate")
+        self.assertEqual(str(c._more.title()).strip(), "Example sentence")
         self.assertEqual(c._apps.selectedItem().representedObject(), "Mail")
         self.assertFalse(c._delete.isHidden())
         c.deleteWord_(None)
@@ -197,8 +198,16 @@ class TeachPanelTests(_TempLearningDir):
         self._type("versal", "Vercel")
         c.save_(None)
         self.assertFalse(c._form.isHidden())
-        self.assertIn("Couldn't save", str(c._message.stringValue()))
+        self.assertEqual(str(c._message.stringValue()),
+                         "Your saved words can’t be read, so nothing was changed.")
         self.assertEqual(flow.CORRECTIONS_PATH.read_text(), "{broken")
+        self.assertFalse(c._reveal.isHidden())
+        with mock.patch.object(flow.subprocess, "Popen") as popen:  # no Finder
+            c.showInFinder_(None)
+        self.assertEqual(popen.call_args[0][0],
+                         [flow.OPEN, "-R", str(flow.CORRECTIONS_PATH)])
+        c.show()
+        self.assertTrue(c._problem.isHidden())
 
 
 if __name__ == "__main__":
