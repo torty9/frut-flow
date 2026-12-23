@@ -562,7 +562,7 @@ class TranscribeWindowTests(_CocoaCase):
         ctrl = self._ctrl(_App())
         ctrl._begin("/tmp/memo.m4a")
         self.assertEqual(ctrl._state, "loading")
-        self.assertIn("dictation keeps working",
+        self.assertIn("Dictation keeps working",
                       str(ctrl._loading_sub.stringValue()))
         started.wait(2)
         ctrl.cancelTranscribe_(None)
@@ -604,10 +604,53 @@ class TranscribeWindowTests(_CocoaCase):
     def test_copied_feedback_on_the_button(self):
         ctrl = self._ctrl(types.SimpleNamespace())
         ctrl._flash_copied()                 # the feedback only; no clipboard
-        self.assertIn("Copied", str(ctrl._copy_btn.attributedTitle().string()))
-        self._wait(lambda: "Copy" in str(ctrl._copy_btn.attributedTitle().string())
-                   and "Copied" not in str(ctrl._copy_btn.attributedTitle().string()),
+        self.assertEqual(str(ctrl._copy_btn.title()), "Copied")
+        self._wait(lambda: str(ctrl._copy_btn.title()) == "Copy",
                    "Copy button never restored")
+        self.assertEqual(str(ctrl._copy_btn.keyEquivalent()), "\r")
+
+    def test_progress_bar_is_measured_once_the_parts_are_known(self):
+        ctrl = self._ctrl(types.SimpleNamespace())
+        ctrl._busy = True
+        ctrl._set_loading("Transcribing…")
+        self.assertTrue(ctrl._spinner.isIndeterminate())
+        ctrl._show_progress(2, 5, ctrl._cancel)
+        self._wait(lambda: not ctrl._spinner.isIndeterminate(),
+                   "bar never became measured")
+        self.assertEqual((ctrl._spinner.doubleValue(),
+                          ctrl._spinner.maxValue()), (1.0, 5.0))
+        self.assertIn("Part 2 of 5", str(ctrl._loading_sub.stringValue()))
+
+    def test_long_error_reason_wraps_to_three_lines(self):
+        ctrl = self._ctrl(types.SimpleNamespace())
+        ctrl._win.setContentSize_((440, 360))
+        with redirect_stdout(io.StringIO()):
+            ctrl._flash_error("Couldn't read that audio file (" + "why " * 60 + ")")
+        ctrl._win.contentView().layoutSubtreeIfNeeded()
+        sub = ctrl._empty_sub
+        self.assertEqual(sub.maximumNumberOfLines(), 3)
+        self.assertGreater(sub.frame().size.height, 40)
+        # nothing is pushed out of the smallest window
+        col, zone = ctrl._empty_col.frame(), ctrl._empty.bounds()
+        self.assertGreaterEqual(col.origin.y, 0)
+        self.assertLessEqual(col.origin.y + col.size.height, zone.size.height)
+        self.assertFalse(ctrl._empty_hint.isHidden())
+        ctrl._reset_empty_copy()
+        self.assertTrue(ctrl._empty_hint.isHidden())
+
+    def test_return_in_the_transcript_is_a_new_line_not_copy(self):
+        from Cocoa import NSEvent
+        ctrl = self._ctrl(types.SimpleNamespace())
+        ctrl._tv.setString_("one two")
+        ctrl._show_state("done")
+        ctrl._win.makeFirstResponder_(ctrl._tv)
+        ctrl._tv.setSelectedRange_((3, 0))
+        event = NSEvent.keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode_(  # noqa: E501
+            10, (0, 0), 0, 0, 0, None, "\r", "\r", False, 36)
+        with mock.patch.object(flow, "_clip_set") as clip:
+            self.assertTrue(ctrl._win.performKeyEquivalent_(event))
+        clip.assert_not_called()
+        self.assertEqual(str(ctrl._tv.string()), "one\n two")
 
 
 if __name__ == "__main__":
