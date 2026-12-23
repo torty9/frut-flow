@@ -1174,5 +1174,36 @@ class DraftedCleanupTests(unittest.TestCase):
             self.assertEqual(engine.extra, {"draft": "we went home"} if takes else {})
 
 
+class TargetAppTests(ProcessCase):
+    """A clip belongs to the app you spoke it into, however long it waited."""
+
+    MAIL, NOTES = ("Mail", "com.apple.mail", 11), ("Notes", "com.apple.Notes", 22)
+
+    def test_a_clip_that_waited_is_not_typed_into_another_app(self):
+        flow._focused_app_info.return_value = self.NOTES     # in front by now
+        log = self.process(target=self.MAIL)
+        flow.insert_text.assert_not_called()
+        flow._pbcopy.assert_called_once()
+        self.assertIn("left on clipboard", log)
+        self.assertEqual(self.app._record_history.call_args.kwargs["app"], "Mail")
+
+    def test_the_app_is_noted_at_key_up(self):
+        seen = []
+        self.app._process = lambda audio, **kw: seen.append(kw["target"])
+        flow._focused_app_info.return_value = self.MAIL
+        self.app.recorder.start()
+        with _quiet():
+            self.app._end()
+            flow._focused_app_info.return_value = self.NOTES
+            self.app._work_q.put(None)
+            self.app._transcription_worker()
+        self.assertEqual(seen, [self.MAIL])
+
+    def test_an_unknown_app_is_looked_up_again(self):
+        flow._focused_app_info.return_value = self.NOTES
+        self.process(target=(None, None, None))
+        flow.insert_text.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

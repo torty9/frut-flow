@@ -13410,6 +13410,7 @@ class _GpuLock:
 class FlowApp:
     # Class-level defaults (tests build FlowApp without __init__).
     _mic_stopping = False        # _end is inside recorder.stop() (guarded by _state_lock)
+    _capture_target = None       # the app in front when the last capture ended
     _wedge_restart_started = False
     # Hold-mode release backstop: [capture generation, key seen down, misses].
     _release_watch = None
@@ -13758,6 +13759,9 @@ class FlowApp:
         # let go of the mic, and a pill still saying "Listening" through that
         # made people press again, losing that dictation. Presses are ignored
         # until the stop is done (_on_key_down).
+        # Noted now, not when the worker gets to it: with another clip still being
+        # transcribed you may have switched apps by then.
+        self._capture_target = _focused_app_info()
         with self._state_lock:
             self._mic_stopping = True
         self._set_status("⏳", "● Transcribing…")
@@ -13794,7 +13798,7 @@ class FlowApp:
         # Hand the clip to the single transcription worker and return immediately —
         # capture is never blocked by a slow transcribe.
         try:
-            self._work_q.put_nowait((audio, time.monotonic()))
+            self._work_q.put_nowait((audio, time.monotonic(), self._capture_target))
         except queue.Full:
             print("[flow] transcription queue is full — dropping this clip so "
                   "memory cannot grow without bound. Restart früt Flow if text "
@@ -13923,12 +13927,13 @@ class FlowApp:
                 # bounded queue, warm before the first post-wake clip anyway.
                 if self._wake_warm_event.is_set():
                     self._warm_models_after_wake()
-                audio, enqueued_at = item
+                audio, enqueued_at, *target = item
                 queue_wait = max(0.0, time.monotonic() - enqueued_at)
                 with self._state_lock:
                     self._processing_started = time.monotonic()
                     self._proc_warned = False
-                self._process(audio, queue_wait=queue_wait)
+                self._process(audio, queue_wait=queue_wait,
+                              target=target[0] if target else None)
             except Exception as e:  # noqa: BLE001  never let the worker thread die
                 print(f"[flow] worker error: {e}", flush=True)
             finally:
@@ -14093,7 +14098,10 @@ class FlowApp:
             print(f"[flow] post-wake model warm-up failed ({e}); "
                   "the next dictation will retry normally.", flush=True)
 
-    def _process(self, audio: np.ndarray, *, queue_wait: float = 0.0) -> None:
+    def _process(self, audio: np.ndarray, *, queue_wait: float = 0.0,
+                 target: "tuple | None" = None) -> None:
+        """Transcribe, clean and deliver one clip. `target` is the (name, bundle
+        id, pid) of the app it was spoken into; unknown, the one in front now."""
         text = ""
         cfg = self.cfg              # replaced below by this app's effective config
         applied_style = "verbatim"
@@ -14112,9 +14120,10 @@ class FlowApp:
                 self._set_status("⏳", "● Transcribing…")
             # The app this dictation is headed for decides its settings: `cfg` is
             # the global config with that app's profile (if any) folded over it,
-            # for this one dictation. Sampled once, here, so every later stage —
+            # for this one dictation. Sampled once, so every later stage —
             # cleanup, style, insertion, history, learning — agrees on it.
-            app_name, bundle_id, app_pid = _focused_app_info()
+            app_name, bundle_id, app_pid = (
+                target if target and target[2] else _focused_app_info())
             cfg, profile = effective_config(self.cfg, app_name, bundle_id)
             if profile is not None:
                 changed = ", ".join(f"{k}={profile[k]}"
