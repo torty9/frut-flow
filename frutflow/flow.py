@@ -937,6 +937,7 @@ class Recorder:
     STOP_GIVE_UP = 15.0
 
     # Class-level defaults, so a recorder built without __init__ (tests) works.
+    sample_rate = SAMPLE_RATE
     wedged = False
     closing = False         # a timed-out stop is still being waited for
     needs_reinit = False    # the last stop/close raised: refresh PortAudio first
@@ -948,6 +949,13 @@ class Recorder:
     _cb_stop = False        # guarded by _frames_lock; read by the audio thread
     _stream_events = None   # (stop taken by the callback, PortAudio finished)
     _last_block = None
+    # What the last clip lost on the way in, for the log (see _capture_report).
+    # Written by the audio thread only, read once it has stopped. "First" is the
+    # first block KEPT: those that arrive while start() returns are not.
+    _first_block_at = _last_block_at = 0.0
+    _overflows = 0
+    last_taken_ms = None    # stop request -> the audio thread's last block
+    last_capture = ""
 
     def __init__(self, sample_rate: int = SAMPLE_RATE):
         import sounddevice as sd  # imported lazily so --setup works without it
@@ -968,14 +976,20 @@ class Recorder:
         self._abandoned = []   # stuck streams, kept alive so GC never closes them
 
     def _callback(self, indata, frames, time_info, status):  # noqa: ARG002
-        # status carries xrun warnings; we just keep grabbing audio. This is the
-        # real-time audio thread: copy the block and get out. The HUD computes
-        # its loudness on the main thread (current_level).
-        self._audio_flowing.set()
+        # This is the real-time audio thread: copy the block and get out. The HUD
+        # computes its loudness on the main thread (current_level). `status` says
+        # whether PortAudio had to drop input before this block; it is counted for
+        # the log, and we keep grabbing audio either way.
         block = indata.copy()
         self._last_block = block
+        self._last_block_at = time.monotonic()
+        self._audio_flowing.set()
+        if status and getattr(status, "input_overflow", False):
+            self._overflows += 1
         with self._frames_lock:
             if self.recording:
+                if not self._frames:
+                    self._first_block_at = self._last_block_at
                 self._frames.append(block)
             if self._cb_stop:
                 # stop() asked this thread to end the stream (see _stop_stream).
@@ -1071,6 +1085,8 @@ class Recorder:
                 self._frames = []
             self._last_block = None   # the waveform must not open on the last clip
             self._audio_flowing.clear()
+            self._overflows = 0
+            self.last_taken_ms = None
             if self.needs_reinit:
                 # The last stop/close raised (a device vanished mid-stop), so
                 # PortAudio's device state is suspect: refresh it first.
@@ -1135,6 +1151,7 @@ class Recorder:
                         with self._frames_lock:
                             self._cb_stop = False
                     if taken.is_set():
+                        self.last_taken_ms = (time.monotonic() - t0) * 1000.0
                         how[0] = ("callback" if finished.wait(
                             self.CALLBACK_FINISH_WAIT) else "callback, unconfirmed")
                 try:
@@ -1226,9 +1243,28 @@ class Recorder:
                     frames = self._frames
                     self._frames = []
                 self.last_stop_ms = (time.monotonic() - t0) * 1000.0
+                try:
+                    self.last_capture = self._capture_report(frames)
+                except Exception:  # noqa: BLE001  a log phrase, never worth a clip
+                    self.last_capture = ""
         if not frames:
             return None
         return np.concatenate(frames, axis=0).flatten()
+
+    def _capture_report(self, frames: list) -> str:
+        """One log phrase on whether the clip is complete: the audio held against
+        the time between its first and last block. A gap means blocks were lost
+        before they reached us (an overloaded Mac), which no transcript shows."""
+        if not frames:
+            return "no audio"
+        held = sum(len(f) for f in frames) / self.sample_rate
+        span = self._last_block_at - self._first_block_at + len(frames[0]) / self.sample_rate
+        parts = [f"{held:.2f} s of audio", f"{max(0.0, span - held) * 1000:.0f} ms missing"]
+        if self._overflows:
+            parts.append(f"{self._overflows} overflow(s)")
+        if self.last_taken_ms is not None:
+            parts.append(f"last block after {self.last_taken_ms:.0f} ms")
+        return ", ".join(parts)
 
 
 # Marks keystrokes früt Flow synthesizes itself (CGEventSourceSetUserData on the
@@ -13339,9 +13375,10 @@ class FlowApp:
                 self._record_started = 0.0
         stop_ms = getattr(self.recorder, "last_stop_ms", None)
         if isinstance(stop_ms, (int, float)):
+            capture = getattr(self.recorder, "last_capture", "")
             print(f"[flow] ■ mic stopped in {stop_ms:.0f} ms "
-                  f"({getattr(self.recorder, 'last_stop_how', '') or 'direct'}).",
-                  flush=True)
+                  f"({getattr(self.recorder, 'last_stop_how', '') or 'direct'})"
+                  + (f"; {capture}." if capture else "."), flush=True)
         if self.recorder.wedged:
             # Queue the clip first, so the restart waits for its paste.
             try:

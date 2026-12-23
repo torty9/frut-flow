@@ -426,5 +426,89 @@ class UnansweredClipboardTests(unittest.TestCase):
         self.assertEqual(threads, [threading.current_thread()])
 
 
+class CaptureReportTests(unittest.TestCase):
+    """The log says whether a clip reached us complete."""
+
+    class Stream:
+        """Delivers `blocks` 10 ms blocks at once, then one per stop request."""
+
+        def __init__(self, blocks=20, gap_after=None, status=None):
+            self.blocks, self.gap_after, self.status = blocks, gap_after, status
+
+        def __call__(self, *, callback, finished_callback, **_kw):
+            self.callback, self.finished = callback, finished_callback
+            return self
+
+        def _block(self, now, status=None):
+            with mock.patch.object(flow.time, "monotonic", return_value=now):
+                self.callback(np.zeros((160, 1), np.float32), 160, None, status)
+
+        def start(self):
+            now = 1000.0
+            self.recorder.recording = False
+            self._block(now - 0.5)          # before start() returns: not kept, not "missing"
+            self.recorder.recording = True
+            for i in range(self.blocks):
+                now += 0.01 + (0.25 if i == self.gap_after else 0.0)
+                self._block(now, self.status if i == self.gap_after else None)
+            self.now = now
+            threading.Thread(target=self._run, daemon=True).start()
+
+        def _run(self):
+            while True:
+                time.sleep(0.005)
+                self.now += 0.01
+                try:
+                    self._block(self.now)
+                except CallbackStop:
+                    self.finished()
+                    return
+
+        def stop(self):
+            pass
+
+        close = stop
+
+    def _record(self, stream) -> flow.Recorder:
+        rec = flow.Recorder.__new__(flow.Recorder)
+        rec._sd = types.SimpleNamespace(InputStream=stream, CallbackStop=CallbackStop)
+        rec._frames, rec._stream, rec.recording = [], None, False
+        rec._lock, rec._frames_lock = threading.Lock(), threading.Lock()
+        rec._audio_flowing = threading.Event()
+        stream.recorder = rec
+        with _quiet():
+            rec.start()
+            rec.stop()
+        return rec
+
+    def test_a_complete_clip(self):
+        report = self._record(self.Stream()).last_capture
+        self.assertRegex(report, r"^0\.\d\d s of audio, 0 ms missing, last block after \d+ ms$")
+
+    def test_lost_blocks_and_overflows_are_counted(self):
+        status = types.SimpleNamespace(input_overflow=True)
+        report = self._record(self.Stream(gap_after=10, status=status)).last_capture
+        self.assertRegex(report, r"25\d ms missing, 1 overflow\(s\)")
+
+    def test_a_failing_report_never_costs_the_clip(self):
+        with mock.patch.object(flow.Recorder, "_capture_report", side_effect=ZeroDivisionError):
+            self.assertEqual(self._record(self.Stream()).last_capture, "")
+
+    def test_the_log_line_keeps_its_start(self):
+        app = _app()
+        app.recorder.last_stop_ms, app.recorder.last_stop_how = 107.0, "callback"
+        app.recorder.last_capture = "4.31 s of audio, 0 ms missing"
+        app.recorder.start()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            app._end()
+        self.assertIn("[flow] ■ mic stopped in 107 ms (callback); 4.31 s of audio, "
+                      "0 ms missing.", out.getvalue())
+
+
+class CallbackStop(Exception):
+    """Stands in for sounddevice.CallbackStop."""
+
+
 if __name__ == "__main__":
     unittest.main()
