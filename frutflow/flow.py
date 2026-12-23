@@ -135,13 +135,19 @@ def _quit_when_parent_exits(fd: int) -> None:
     os.kill(os.getpid(), signal.SIGTERM)
 
 
+# True in the process _run_app_in_child_if_needed started: its parent is ours too.
+_RUNNING_AS_APP_CHILD = False
+
+
 def _run_app_in_child_if_needed() -> None:
     """When LaunchServices launched us as frutflow.app on macOS 27+, run the
     app as a child, wait for it, and exit with its status. Otherwise return and
     let this process run the app: in the child itself, a terminal run,
     --no-menubar, older macOS, or when the child can't be started."""
+    global _RUNNING_AS_APP_CHILD
     watch_fd = os.environ.pop(_APP_CHILD_ENV, None)
     if watch_fd is not None:
+        _RUNNING_AS_APP_CHILD = True
         if watch_fd.isdigit():
             threading.Thread(target=_quit_when_parent_exits,
                              args=(int(watch_fd),), name="parent-watch",
@@ -5949,11 +5955,33 @@ APP_BUNDLE_PATH = str(Path.home() / "Applications" / "frutflow.app")
 AGENT_LABEL = "com.frutflow.dictation"
 
 
+# Waits until the pids in argv[4:] are gone (15 s at most), then argv[1] seconds
+# so LaunchServices has registered the exit, then opens the app in argv[2].
+_RELAUNCH_WAIT_CODE = (
+    "import os, subprocess, sys, time\n"
+    "deadline = time.monotonic() + 15\n"
+    "def alive(pid):\n"
+    "    try:\n"
+    "        os.kill(pid, 0)\n"
+    "    except ProcessLookupError:\n"
+    "        return False\n"
+    "    except OSError:\n"
+    "        pass\n"
+    "    return True\n"
+    "while time.monotonic() < deadline and any(alive(int(p)) for p in sys.argv[4:]):\n"
+    "    time.sleep(0.1)\n"
+    "time.sleep(float(sys.argv[1]))\n"
+)
+
+
 def _relaunch_app_detached(delay: float = 1.0) -> None:
-    """Launch frutflow.app after this process exits, without a shell."""
-    code = (
-        "import os, subprocess, sys, time\n"
-        "time.sleep(float(sys.argv[1]))\n"
+    """Launch frutflow.app once this process is gone, without a shell. Quitting
+    may first finish a dictation, and `open` on a dying app only re-activates it,
+    so a fixed delay is not enough: the helper waits for our own processes."""
+    pids = [os.getpid()]
+    if _RUNNING_AS_APP_CHILD:        # macOS 27: the launcher waits for us, then exits
+        pids.append(os.getppid())
+    code = _RELAUNCH_WAIT_CODE + (
         "log = sys.argv[3]\n"
         "try:\n"
         "    if os.path.getsize(log) >= 5 * 1024 * 1024:\n"
@@ -5964,7 +5992,7 @@ def _relaunch_app_detached(delay: float = 1.0) -> None:
     )
     subprocess.Popen(
         [sys.executable, "-c", code, str(delay), APP_BUNDLE_PATH,
-         str(CONFIG_DIR / "flow.log")],
+         str(CONFIG_DIR / "flow.log"), *map(str, pids)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -14594,6 +14622,29 @@ class FlowApp:
 
     # -- run (direct Quartz CGEventTap) --------------------------------------
 
+    _QUIT_WAIT_SECONDS = 3.0   # how long quitting waits for words already spoken
+
+    def _finish_dictations(self, seconds: float) -> None:
+        """Stop both workers, letting words already spoken reach the app first.
+        The capture worker goes first: only once it has ended is the last clip
+        certain to be queued ahead of the transcription worker's stop token."""
+        deadline = time.monotonic() + seconds
+
+        def join(thread) -> None:
+            if (thread is not None and thread.is_alive()
+                    and thread is not threading.current_thread()):
+                thread.join(max(0.0, deadline - time.monotonic()))
+
+        self._capture_q.put(None)
+        join(self._capture_thread)
+        pending = self._work_q.unfinished_tasks > 0
+        try:
+            self._work_q.put_nowait(None)
+        except queue.Full:
+            pass
+        if pending:      # an idle worker (or one still loading a model) isn't waited for
+            join(self._transcription_thread)
+
     def _shutdown_runtime(self) -> None:
         """Release lifecycle resources that otherwise survive until hard exit."""
         timer = self._learn_timer
@@ -14611,11 +14662,11 @@ class FlowApp:
 
         if self.recorder.recording or self._capture_requested:
             self._request_capture(False)
-        self._capture_q.put(None)
-        try:
-            self._work_q.put_nowait(None)
-        except queue.Full:
-            pass
+        # Before the wait: both taps are active and run on this (main) thread, so
+        # while it waits every keystroke would queue behind them, our Cmd-V too.
+        self._teardown_tap()
+        self._teardown_lock_tap()
+        self._finish_dictations(self._QUIT_WAIT_SECONDS)
 
         if self._wake_observers:
             try:
@@ -14634,9 +14685,6 @@ class FlowApp:
             except Exception:  # noqa: BLE001
                 pass
             self._activity_token = None
-
-        self._teardown_tap()
-        self._teardown_lock_tap()
 
     def run(self) -> None:
         import Quartz

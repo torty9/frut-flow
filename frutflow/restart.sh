@@ -88,6 +88,23 @@ signal_pids() {  # $1 = signal name, rest = pids
 }
 pause() { sleep "$1"; }
 
+# Don't stop the app in the middle of a dictation: while the last status line in
+# flow.log says it is recording or transcribing, wait up to 10 s for it to finish.
+# Reads only the kind of line, and only when an instance is running.
+wait_for_dictation() {
+  local i last
+  [ -n "$(find_flow_pids)" ] || return 0
+  for ((i = 0; i < 40; i++)); do
+    last="$({ /usr/bin/tail -n 200 "$LOG" 2>/dev/null || true; } |
+      { LC_ALL=C grep -aE '\[flow\] (.{1,4} recording\.\.\.|transcribing\.\.\.|timing |\(too short|launching )' || true; } |
+      /usr/bin/tail -n 1)"
+    case "$last" in
+      *" recording..."*|*"] transcribing..."*) pause 0.25 ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
 # Of the pids given, print those that are still running früt Flow. Checking
 # against find_flow_pids (not just kill -0) means a recycled pid never counts,
 # and an instance the watchdog starts meanwhile is never mistaken for one that
@@ -134,6 +151,7 @@ stop_flow_processes() {
 
 main() {
   prepare_flowdictate_dir
+  wait_for_dictation
   stop_flow_processes
   sleep 1   # let LaunchServices register the exit before `open`
   rotate_log_if_needed

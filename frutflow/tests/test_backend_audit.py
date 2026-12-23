@@ -1,0 +1,212 @@
+"""Regression tests for the 2026-12 backend audit (speed, accuracy, reliability).
+
+FlowApp and friends are built without __init__ and get fakes for the microphone,
+the engines and the clipboard: nothing here loads a model, opens an audio device
+or touches the real ~/.flowdictate.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import types
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import flow  # noqa: E402
+
+
+def _quiet():
+    return redirect_stdout(io.StringIO())
+
+
+class FakeRecorder:
+    """A microphone whose stop() takes `stop_seconds` and hands back one clip."""
+
+    def __init__(self, stop_seconds: float = 0.0):
+        self.recording = self.wedged = self.closing = False
+        self.stop_seconds = stop_seconds
+        self._stream = None
+
+    def start(self):
+        self.recording = True
+
+    def stop(self):
+        time.sleep(self.stop_seconds)
+        self.recording = False
+        return np.ones(flow.SAMPLE_RATE, dtype=np.float32)
+
+
+def _app(recorder=None, **cfg):
+    app = flow.FlowApp.__new__(flow.FlowApp)
+    app.cfg = {**flow.DEFAULT_CONFIG, "play_sounds": False, "mode": "hold",
+               "learn_from_edits": False, "history_enabled": False, **cfg}
+    app._state_lock = threading.RLock()
+    app._transcribe_lock = threading.RLock()
+    app._capture_q = queue.SimpleQueue()
+    app._work_q = queue.Queue(maxsize=5)
+    app._capture_requested = app._locked = app._key_down = False
+    app._capture_generation = app._audio_refresh_generation = 0
+    app._last_toggle = app._record_started = 0.0
+    app._warned_capture = app._proc_warned = app._audio_refresh_pending = False
+    app._processing_started = app._audio_refresh_timer = app._learn_timer = None
+    app._capture_thread = app._transcription_thread = app._activity_token = None
+    app._wake_observers = []
+    app._wake_warm_event = threading.Event()
+    app._wake_warm_token, app._repair_preload_token = object(), object()
+    app._max_processing = 120.0
+    app._refresh_audio_if_pending = mock.Mock(return_value=True)
+    app._preload_pipeline = mock.Mock()
+    app._teardown_tap, app._teardown_lock_tap = mock.Mock(), mock.Mock()
+    app.statuses = []
+    app._set_status = lambda glyph, label: app.statuses.append(glyph)
+    app.recorder = recorder or FakeRecorder()
+    return app
+
+
+def _start_workers(test, app):
+    app._capture_thread = threading.Thread(target=app._capture_worker, daemon=True)
+    app._transcription_thread = threading.Thread(target=app._transcription_worker, daemon=True)
+    app._capture_thread.start()
+    app._transcription_thread.start()
+
+    def stop():
+        app._capture_q.put(None)
+        try:
+            app._work_q.put_nowait(None)
+        except queue.Full:
+            pass
+    test.addCleanup(stop)
+
+
+def _wait(condition, seconds: float = 2.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.005)
+    return bool(condition())
+
+
+class QuitTests(unittest.TestCase):
+    """Quit, Restart and an update must not throw away words already spoken."""
+
+    def _quit(self, app):
+        started = time.monotonic()
+        with _quiet():
+            app._shutdown_runtime()
+        return time.monotonic() - started
+
+    def test_a_recording_in_progress_is_transcribed_and_delivered(self):
+        app = _app(FakeRecorder(stop_seconds=0.1))
+        done = []
+
+        def process(audio, **_kw):
+            time.sleep(0.15)
+            done.append(len(audio))
+        app._process = process
+        with _quiet():
+            _start_workers(self, app)
+            app._request_capture(True)
+            self.assertTrue(_wait(lambda: app.recorder.recording))
+            self._quit(app)
+        self.assertEqual(done, [flow.SAMPLE_RATE])
+
+    def test_clips_already_queued_are_delivered(self):
+        app = _app()
+        done = []
+        app._process = lambda audio, **_kw: (time.sleep(0.05), done.append(len(audio)))
+        with _quiet():
+            for n in (100, 200, 300):
+                app._work_q.put((np.zeros(n, np.float32), time.monotonic()))
+            _start_workers(self, app)
+            self._quit(app)
+        self.assertEqual(done, [100, 200, 300])
+
+    def test_the_keyboard_taps_are_gone_before_the_wait(self):
+        # Both are active taps on the thread that waits: left in, they would hold
+        # every keystroke back, including the Cmd-V that delivers the words.
+        app = _app()
+        order = []
+        app._teardown_tap.side_effect = lambda: order.append("tap")
+        app._teardown_lock_tap.side_effect = lambda: order.append("lock tap")
+        app._process = lambda audio, **_kw: order.append("paste")
+        with _quiet():
+            _start_workers(self, app)
+            app._request_capture(True)
+            self.assertTrue(_wait(lambda: app.recorder.recording))
+            self._quit(app)
+        self.assertEqual(order, ["tap", "lock tap", "paste"])
+
+    def test_a_stuck_transcription_cannot_hold_up_quitting(self):
+        app = _app()
+        app._QUIT_WAIT_SECONDS = 0.2
+        release = threading.Event()
+        self.addCleanup(release.set)
+        app._process = lambda audio, **_kw: release.wait(5)
+        with _quiet():
+            _start_workers(self, app)
+            app._work_q.put((np.zeros(10, np.float32), time.monotonic()))
+            self.assertTrue(_wait(lambda: app._processing_started is not None))
+            self.assertLess(self._quit(app), 1.0)
+
+    def test_an_app_without_pending_words_quits_at_once(self):
+        # e.g. right after launch, with the worker still loading the cleanup model
+        app = _app()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        app._preload_pipeline = lambda: release.wait(5)
+        with _quiet():
+            _start_workers(self, app)
+            self.assertLess(self._quit(app), 0.5)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "frutflow.app")
+class RelaunchTests(unittest.TestCase):
+    def _argv(self, as_child: bool):
+        with (mock.patch.object(flow.subprocess, "Popen") as popen,
+              mock.patch.object(flow, "_RUNNING_AS_APP_CHILD", as_child)):
+            flow._relaunch_app_detached()
+        return popen.call_args.args[0]
+
+    def test_waits_for_this_process_and_its_launcher(self):
+        self.assertEqual(self._argv(True)[-2:], [str(os.getpid()), str(os.getppid())])
+
+    def test_a_terminal_that_started_us_is_not_waited_for(self):
+        argv = self._argv(False)
+        self.assertEqual(argv[-1], str(os.getpid()))
+        self.assertNotIn(str(os.getppid()), argv)
+
+    def test_the_helper_opens_the_app_only_after_the_exit(self):
+        old = subprocess.Popen(["/bin/sleep", "30"])
+        helper = subprocess.Popen(
+            [sys.executable, "-c", flow._RELAUNCH_WAIT_CODE + "print('open')",
+             "0", "app", "log", str(old.pid)], stdout=subprocess.PIPE, text=True)
+        try:
+            time.sleep(0.5)
+            self.assertIsNone(helper.poll())     # the old instance is still there
+            old.kill()
+            old.wait()
+            self.assertEqual(helper.communicate(timeout=5)[0], "open\n")
+        finally:
+            for p in (old, helper):
+                if p.poll() is None:
+                    p.kill()
+                p.wait()
+
+
+if __name__ == "__main__":
+    unittest.main()

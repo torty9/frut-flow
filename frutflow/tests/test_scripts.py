@@ -343,6 +343,41 @@ pause() {
         self.assertEqual(sent, ["signal TERM 101 102"])
         self.assertEqual(got["left"], "200")
 
+    # wait_for_dictation: `log_after N LINE` appends LINE at the Nth pause.
+    WAIT = r"""
+exit_after=-1
+log_after() { at="$1"; line="$2"; }
+pause() { pauses=$((pauses + 1)); [ "$pauses" = "${at:-}" ] && echo "$line" >> "$LOG"; return 0; }
+prepare_flowdictate_dir
+echo "10:00:00.000 [flow] timing total=1.00s queue=0.00s" >> "$LOG"
+"""
+
+    def test_a_dictation_in_progress_is_finished_first(self):
+        for line in ("10:00:01.000 [flow] ● recording... (mic ready in 90 ms)",
+                     "10:00:01.000 [flow] ● recording...",
+                     "10:00:01.000 [flow] transcribing..."):
+            got, _ = self._run(self.WAIT + f"echo '{line}' >> \"$LOG\"; "
+                               "echo '10:00:02.000 [flow] ■ mic stopped in 107 ms' >> \"$LOG\"; "
+                               "log_after 3 '10:00:03.000 [flow] timing total=0.90s'; "
+                               'wait_for_dictation; echo "pauses=$pauses"')
+            self.assertEqual(got["pauses"], "3", line)
+
+    def test_the_wait_for_a_dictation_is_bounded(self):
+        got, _ = self._run(self.WAIT + "echo '10:00:01.000 [flow] transcribing...' >> \"$LOG\"; "
+                           'wait_for_dictation; echo "pauses=$pauses"')
+        self.assertEqual(got["pauses"], "40")       # 40 x 0.25 s
+
+    def test_an_idle_or_absent_app_is_not_waited_for(self):
+        for script in ("",                                       # last line: timing
+                       "echo '[flow] (too short, ignored)' >> \"$LOG\"; ",
+                       "echo '[flow] ● recording...' >> \"$LOG\"; alive=' '; ",
+                       # died mid-dictation, then came back
+                       "echo '[flow] ● recording...' >> \"$LOG\"; "
+                       "echo '[flow] launching as a menu-bar app' >> \"$LOG\"; ",
+                       'rm -f "$LOG"; '):
+            got, _ = self._run(self.WAIT + script + 'wait_for_dictation; echo "pauses=$pauses"')
+            self.assertEqual(got["pauses"], "0", script)
+
     def test_nothing_running_sends_nothing(self):
         got, sent = self._run('alive=" "; stop_flow_processes; echo "pauses=$pauses"')
         self.assertEqual(sent, [])
