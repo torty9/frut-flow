@@ -321,5 +321,27 @@ class FailedTranscriptionTests(ProcessCase):
         self.assertEqual(self.sounds, ["Basso"])
 
 
+class NoSpeechTests(ProcessCase):
+    def _empty(self, audio, heard=""):
+        self.app.transcriber.transcribe.return_value = heard
+        return self.process(audio)
+
+    def test_an_empty_result_logs_how_loud_the_clip_was(self):
+        log = self._empty(np.full(16000, 0.1, dtype=np.float32))
+        self.assertIn("(no speech detected) — peak -20 dBFS, average -20 dBFS, "
+                      "0 words before cleanup", log)
+        self.assertEqual(self.sounds, [])
+
+    def test_words_removed_by_cleanup_are_told_apart_from_none_heard(self):
+        self.assertIn("1 words before cleanup", self._empty(None, heard="um"))
+
+    def test_pure_digital_silence_is_audible(self):
+        # macOS delivers zeros once the microphone permission is revoked.
+        log = self._empty(np.zeros(16000, dtype=np.float32))
+        self.assertIn("peak -inf dBFS", log)
+        self.assertIn("Microphone", log)
+        self.assertEqual(self.sounds, ["Basso"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import queue
 import re
@@ -1284,6 +1285,16 @@ def _stop_hang_diagnostics() -> None:
 # ---------------------------------------------------------------------------
 # Transcription back-ends
 # ---------------------------------------------------------------------------
+
+def _audio_level_dbfs(audio) -> tuple[float, float]:
+    """(peak, average) level of a clip in dBFS; -inf for exact digital silence."""
+    if audio is None or not len(audio):
+        return -math.inf, -math.inf
+    samples = np.asarray(audio, dtype=np.float32)
+    peak = float(np.max(np.abs(samples)))
+    rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
+    return tuple(20.0 * math.log10(v) if v > 0 else -math.inf for v in (peak, rms))
+
 
 def normalize_audio(audio: np.ndarray, method: str = "rms",
                     peak: float = 0.95, rms_dbfs: float = -20.0) -> np.ndarray:
@@ -13637,7 +13648,17 @@ class FlowApp:
             verbatim = str(getattr(result, "verbatim", text))
             cleanup_seconds = time.monotonic() - stage_started
             if not text:
-                print("[flow] (no speech detected)")
+                peak, level = _audio_level_dbfs(audio)
+                print(f"[flow] (no speech detected) — peak {peak:.0f} dBFS, average "
+                      f"{level:.0f} dBFS, {len((raw or '').split())} words before cleanup",
+                      flush=True)
+                if peak == -math.inf:
+                    # Exact digital silence is not a quiet room: macOS hands an app
+                    # zeros when the microphone permission was taken away.
+                    print("[flow] the microphone delivered pure silence — check "
+                          "System Settings ▸ Privacy & Security ▸ Microphone.",
+                          flush=True)
+                    play("Basso", self.cfg)
                 return
             _log_transcript_result(text, cfg)
             # Voice undo. A "never mind" phrase retracts the sentence spoken right
