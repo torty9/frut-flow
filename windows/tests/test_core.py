@@ -847,6 +847,16 @@ class SharedTextHelpers(unittest.TestCase):
         tt.assert_called_once_with(" héllo")
 
 
+class QuickSecondPressTests(unittest.TestCase):
+    def test_a_press_while_the_mic_closes_is_not_recorded_later(self):
+        # The Mac starts it once the mic is closed; here it may be a shortcut.
+        from frutflow_win.app import WinFlowApp
+        app = WinFlowApp.__new__(WinFlowApp)
+        app._press_during_stop = app._key_down = True
+        app._request_capture = lambda *_a: self.fail("started a recording")
+        app._start_the_press_that_waited()
+
+
 if __name__ == "__main__":
     unittest.main()
 

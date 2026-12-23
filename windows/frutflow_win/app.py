@@ -56,6 +56,11 @@ class WinFlowApp(flow.FlowApp):
         except Exception:  # noqa: BLE001  cosmetic; never break dictation
             pass
 
+    def _start_the_press_that_waited(self) -> None:
+        """Not on Windows: a press this soon may be the start of a shortcut
+        (Ctrl+Win+Right), and one that comes while the microphone still closes is
+        not marked as having started the capture, so it could not be discarded."""
+
     def _hud_apply(self, glyph: str) -> None:
         """The shell drives the HUD from the same status signal."""
 
