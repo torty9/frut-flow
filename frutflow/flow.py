@@ -18,6 +18,7 @@ First-time setup: python3 flow.py --setup   (writes ~/.flowdictate/config.json
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -1942,21 +1943,22 @@ class ParakeetTranscriber:
         return (result.text or "").strip()
 
 
-def _resolve_parakeet_model(cfg: dict) -> str:
+def _resolve_parakeet_model(cfg: dict, quiet: bool = False) -> str:
     """The Parakeet checkpoint to load, honouring the language setting: v2 is
     English-only, so any non-English (or auto) language needs the multilingual
     v3 checkpoint — silently transcribing Spanish through v2 yields garbage."""
     model = cfg.get("parakeet_model", DEFAULT_CONFIG["parakeet_model"])
     lang = _normalize_language(cfg.get("language", "en"))
     if lang not in ("", "en") and model.endswith("-v2"):
-        print(f"[flow] language '{lang}': the English-only Parakeet v2 model "
-              "can't transcribe it — using the multilingual v3 model instead.",
-              flush=True)
+        if not quiet:
+            print(f"[flow] language '{lang}': the English-only Parakeet v2 model "
+                  "can't transcribe it — using the multilingual v3 model instead.",
+                  flush=True)
         return "mlx-community/parakeet-tdt-0.6b-v3"
     return model
 
 
-def _resolve_whisper_model(cfg: dict) -> str:
+def _resolve_whisper_model(cfg: dict, quiet: bool = False) -> str:
     """The faster-whisper model to load, honouring the language setting: the
     default distil-large-v3 (and any *.en model) is English-only, so a
     non-English or auto language switches to the multilingual large-v3-turbo
@@ -1965,11 +1967,67 @@ def _resolve_whisper_model(cfg: dict) -> str:
     lang = _normalize_language(cfg.get("language", "en"))
     english_only = model.endswith(".en") or "distil" in model
     if lang not in ("", "en") and english_only:
-        print(f"[flow] language '{lang}': whisper model '{model}' is "
-              "English-only — using multilingual 'large-v3-turbo' instead.",
-              flush=True)
+        if not quiet:
+            print(f"[flow] language '{lang}': whisper model '{model}' is "
+                  "English-only — using multilingual 'large-v3-turbo' instead.",
+                  flush=True)
         return "large-v3-turbo"
     return model
+
+
+def _speech_model_repo(cfg: dict) -> str:
+    """The Hugging Face repo build_transcriber(cfg) loads its weights from."""
+    if cfg.get("transcribe_backend", "parakeet") != "local":
+        return _resolve_parakeet_model(cfg, quiet=True)
+    return _whisper_repo(_resolve_whisper_model(cfg, quiet=True))
+
+
+@functools.lru_cache(maxsize=None)
+def _whisper_repo(name: str) -> str:
+    if "/" in name:
+        return name
+    try:
+        # faster-whisper keeps the name -> repo table in its utils module. Read
+        # that file alone: importing the package takes seconds, and Settings asks
+        # on the main thread.
+        import importlib.util as iu
+        pkg = iu.find_spec("faster_whisper").submodule_search_locations[0]
+        spec = iu.spec_from_file_location("_faster_whisper_utils",
+                                          str(Path(pkg) / "utils.py"))
+        utils = iu.module_from_spec(spec)
+        spec.loader.exec_module(utils)
+        return utils._MODELS.get(name, name)
+    except Exception:  # noqa: BLE001  then it counts as not downloaded
+        return name
+
+
+def _download_speech_model(cfg: dict) -> None:
+    """Fetch what build_transcriber(cfg) would, without loading it. Resumes an
+    interrupted download; raises when it can't finish."""
+    if cfg.get("transcribe_backend", "parakeet") == "local":
+        from faster_whisper.utils import download_model
+        download_model(_resolve_whisper_model(cfg))
+        return
+    from huggingface_hub import hf_hub_download
+    repo = _resolve_parakeet_model(cfg)
+    for name in ("config.json", "model.safetensors"):  # what parakeet_mlx reads
+        hf_hub_download(repo, name)
+
+
+def _downloaded_bytes(repo_id: str) -> int:
+    """How much of a model has arrived, half-downloaded files included."""
+    done = 0
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE
+        blobs = Path(HF_HUB_CACHE) / ("models--" + repo_id.replace("/", "--")) / "blobs"
+        for f in blobs.iterdir():
+            try:
+                done += f.stat().st_size
+            except OSError:              # renamed from .incomplete as we looked
+                pass
+    except Exception:  # noqa: BLE001    nothing written yet
+        pass
+    return done
 
 
 # The engine build_transcriber actually started ("parakeet" | "local"), or None
@@ -5228,6 +5286,9 @@ STYLE_LABELS = {
     "message": "Message",
     "notes": "Notes",
 }
+# The Mac's names for them (Settings and the menu). "Verbatim" is a word few people
+# use, and beside "Clean up: Off" it didn't say what it was.
+_MAC_STYLE_LABELS = {**STYLE_LABELS, "verbatim": "As Spoken"}
 _BLOCK_STYLES = frozenset({"email", "notes"})   # may lay text out over several lines
 _STYLE_MIN_WORDS = 4   # a shorter dictation is a fragment or a reply: nothing to restyle
 
@@ -7101,7 +7162,7 @@ def _refresh_status_menu(menu, app, target) -> None:
         add("Transcribe File…", "transcribeFile:")
         add("Teach a Word…", "teachWord:")
         styles = NSMenu.alloc().initWithTitle_("Writing Style")
-        for style, title in STYLE_LABELS.items():
+        for style, title in _MAC_STYLE_LABELS.items():
             add(title, "chooseStyle:", to=styles, value=style).setState_(
                 int(style == app.cfg.get("style", "verbatim")))
         add("Writing Style", None).setSubmenu_(styles)
@@ -10752,6 +10813,7 @@ def _settings_controller_class():
     global _SETTINGS_CTRL_CLASS
     if _SETTINGS_CTRL_CLASS is not None:
         return _SETTINGS_CTRL_CLASS
+    import errno
     import objc
     from Cocoa import (
         NSObject, NSView, NSWindow, NSScrollView, NSTextField, NSButton, NSBox,
@@ -10762,7 +10824,7 @@ def _settings_controller_class():
         NSPopover, NSMenu, NSMenuItem, NSOpenPanel, NSWorkspace, NSUndoManager,
         NSProgressIndicator, NSApplicationActivationPolicyRegular,
         NSMakeRect, NSMakeSize, NSMakePoint, NSOperationQueue, NSTimer,
-        NSNotificationCenter, NSRunLoop, NSDefaultRunLoopMode,
+        NSNotificationCenter, NSTrackingArea, NSRunLoop, NSDefaultRunLoopMode,
         NSEventTrackingRunLoopMode, NSWindowStyleMaskTitled, NSWindowStyleMaskClosable,
         NSWindowStyleMaskResizable, NSWindowStyleMaskFullSizeContentView,
         NSBackingStoreBuffered, NSViewWidthSizable, NSViewHeightSizable,
@@ -10796,6 +10858,7 @@ def _settings_controller_class():
         "Dictionary": "character.book.closed", "Privacy": "hand.raised",
         "Advanced": "slider.horizontal.3",
     }
+    BLEED = 6.0                          # the word table past its card's edge
     SEARCH_FROM = 9                      # words before a search field is worth it
 
     EVENT_MASK_KEY_DOWN = 1 << 10
@@ -10829,6 +10892,10 @@ def _settings_controller_class():
 
     PK_V2 = "mlx-community/parakeet-tdt-0.6b-v2"
     PK_V3 = "mlx-community/parakeet-tdt-0.6b-v3"
+    MODEL_GB = {PK_V2: 2.5, PK_V3: 2.5,          # download sizes, for the progress
+                "Systran/faster-distil-whisper-large-v3": 1.5,
+                "mobiuslabsgmbh/faster-whisper-large-v3-turbo": 1.6,
+                DEFAULT_CONFIG["local_repair_model"]: 0.9}
 
     _PRIVACY_URL = "x-apple.systempreferences:com.apple.preference.security?"
 
@@ -10860,11 +10927,11 @@ def _settings_controller_class():
         ("light", "Light", "Fixes grammar and punctuation, and keeps your wording."),
         ("full", "Full", "Also smooths phrasing, so it may reword now and then."),
     )
-    STYLES = tuple((s, STYLE_LABELS[s], what) for s, what in (
-        ("verbatim", "Your words, the way you said them."),
+    STYLES = tuple((s, _MAC_STYLE_LABELS[s], what) for s, what in (
+        ("verbatim", "No rewriting. Only the clean up above applies."),
         ("polish", "Drops false starts and repeated words, and fixes grammar."),
         ("email", "Laid out as an email: greeting, short paragraphs, sign-off."),
-        ("message", "Like Polish, for chat: no period at the end."),
+        ("message", "For chat: tidied up, no period at the end."),
         ("notes", "Condenses what you say into bullet points."),
     ))
     STYLE_ORDER = tuple(s[0] for s in STYLES)
@@ -10884,6 +10951,25 @@ def _settings_controller_class():
         ("clipboard", "Copying Only", "You press ⌘V to put the text in."),
     )
     LIMITS = (30, 60, 120, 180, 300, 600)      # seconds
+    # What an app does differently, for options that are only in the settings file.
+    APP_OPTIONS = {
+        "cleanup": {"none": "No clean up", "basic": "Basic clean up",
+                    "local": "Cleaned up by the writing model"},
+        "insert_method": {"paste": "Pastes", "type": "Types instead of pasting",
+                          "clipboard": "Copies instead of pasting"},
+        "auto_space": {True: "Adds a space first", False: "Adds no space first"},
+        "restore_clipboard": {True: "Puts your clipboard back",
+                              False: "Leaves the text on the clipboard"},
+        "fuzzy_correct": {True: "Corrects names", False: "Doesn’t correct names"},
+        "context_awareness": {True: "Matches names on screen",
+                              False: "Doesn’t match names on screen"},
+        "learn_from_edits": {True: "Learns from your corrections",
+                             False: "Doesn’t learn from your corrections"},
+        "learn_vocab": {True: "Learns your words",
+                        False: "Doesn’t learn your words"},
+        "history_enabled": {True: "Saved in History",
+                            False: "Not saved in History"},
+    }
 
     # ---- what the ⓘ buttons say: a title, then paragraphs. A (term, text) pair
     # is a paragraph that starts with the term in bold. ---------------------------
@@ -10903,11 +10989,13 @@ def _settings_controller_class():
             "früt Flow has two speech models: one made for English, and one that "
             "understands about 25 languages. Choosing a language here picks the "
             "right one for you.",
-            "Switching between them needs a restart.")),
+            "Switching between them needs a restart, and the first time a download "
+            "of about 2.5 GB.")),
         "login": ("Open at login", (
             "früt Flow starts by itself after you log in, so your dictation key "
             "just works.",
-            "The installer sets this up. It can't be changed here.")),
+            "macOS keeps the switch for this in System Settings, under Login "
+            "Items.")),
         "cleanup": ("Clean up", (
             ("Off", "keeps the text as it was heard. Words in your Dictionary "
                     "are still corrected."),
@@ -10922,9 +11010,10 @@ def _settings_controller_class():
             "Light and Full use a small writing model that runs on this Mac. It "
             "is downloaded once, about 0.9 GB.")),
         "style": ("Writing style", (
-            ("Verbatim", "types your words as spoken."),
-            ("Polish", "drops false starts and repeats: “I'll, I'll send it” "
-                       "becomes “I'll send it”."),
+            ("As Spoken", "keeps your words, tidied only as far as Clean up is "
+                          "set to."),
+            ("Polish", "drops false starts and repeats: “I’ll, I’ll send it” "
+                       "becomes “I’ll send it”."),
             ("Email", "lays it out with a greeting, short paragraphs and a "
                       "sign-off, using only what you said."),
             ("Message", "is Polish without the closing period."),
@@ -10934,14 +11023,12 @@ def _settings_controller_class():
             "instead. History keeps the words as you said them.")),
         "apps": ("Styles for different apps", (
             "früt Flow switches by itself when you dictate in one of these apps: "
-            "Email in Mail, Message in Slack, Notes in Obsidian.",
-            "An app can also skip History, or insert text its own way. Those "
-            "options live in the settings file; the README explains them.")),
+            "Email in Mail, Message in Slack, Notes in Obsidian.",)),
         "names": ("Match names on screen", (
-            "früt Flow looks at the text field you're typing in and the window's "
+            "früt Flow looks at the text field you’re typing in and the window’s "
             "title, and spells names the way they appear there. “Versal” becomes "
-            "“Vercel” when Vercel is in the email you're answering.",
-            "Only words that aren't real words are replaced. The text is read for "
+            "“Vercel” when Vercel is in the email you’re answering.",
+            "Only words that aren’t real words are replaced. The text is read for "
             "that one dictation and never stored.")),
         "learn": ("Learn from my corrections", (
             "Fix a word right after früt Flow types it, and it gets that word "
@@ -10959,14 +11046,14 @@ def _settings_controller_class():
             "in another app. früt Flow uses it for your dictation key.",)),
         "history": ("Save history", (
             f"Your last {HISTORY_CAP} dictations stay on this Mac, so you can "
-            "find and copy one again. Turn it off and new ones aren't saved.",
+            "find and copy one again. Turn it off and new ones aren’t saved.",
             "The time you saved is counted either way.")),
         "engine": ("Speech engine", (
             "The part that turns speech into text. Both run on this Mac, so your "
             "voice never leaves it.",
             ("Parakeet", "uses the graphics chip and is much faster."),
             ("Whisper", "uses the processor. früt Flow also switches to it by "
-                        "itself if Parakeet can't start."))),
+                        "itself if Parakeet can’t start."))),
         "model": ("Speech model", (
             "Language in General chooses this for you. Change it here only to "
             "use the 25-language model for English as well.",)),
@@ -10975,7 +11062,7 @@ def _settings_controller_class():
             "is heard clearly. Leave it on unless your microphone is already very "
             "loud.",)),
         "limit": ("Stop recording after", (
-            "A safety stop, so a stuck key can't record forever. Whatever was "
+            "A safety stop, so a stuck key can’t record forever. Whatever was "
             "said up to then is still inserted.",)),
     }
 
@@ -11026,47 +11113,83 @@ def _settings_controller_class():
                 objc.super(_WordTable, self).keyDown_(event)
 
     class _WordCell(NSTableCellView):
-        """One word: “heard → correct”, a short second line, Edit and Delete."""
+        """One word: “heard → correct” and a short second line. Edit and Delete
+        show under the mouse and on the selected row."""
 
         @objc.python_method
-        def fill(self, controller):
+        def build(self, controller):
+            self._ctrl, self._hover = controller, False
             words = NSTextField.labelWithString_("")
-            note = NSTextField.labelWithString_("")
+            note = self._note = NSTextField.labelWithString_("")
             note.setFont_(G.font(G.CAPTION))
             note.setTextColor_(G.TEXT_2)
-            trash = G.icon_button("trash", "Delete", controller, "deleteWord:")
-            edit = G.icon_button("pencil", "Edit", controller, "editWord:")
             note.setLineBreakMode_(_TAIL)
-            line = NSBox.alloc().init()
-            line.setBoxType_(2)                  # NSBoxSeparator
-            for v in (words, note, edit, trash, line):
+            self._edit = G.icon_button("square.and.pencil", "Edit", controller,
+                                       "editWord:")
+            self._trash = G.icon_button("trash", "Delete", controller, "deleteWord:")
+            for v in (words, note, self._edit, self._trash):
                 self.addSubview_(v)
-            self.setTextField_(words)
-            self._note, self._edit, self._trash = note, edit, trash
-            self._line = line
+            self.setTextField_(words)            # the lines between rows start here
             return self
 
+        def resizeSubviewsWithOldSize_(self, _old):
+            size, line, cap = self.bounds().size, 16.0, 14.0
+            mid = size.height / 2.0
+            two = not self._note.isHidden()
+            for btn, right in ((self._trash, -2.0), (self._edit, 26.0)):
+                btn.setFrameOrigin_(NSMakePoint(size.width - right - 24.0, mid - 12.0))
+            w = size.width - (54.0 if self._shows() else 0.0)
+            self.textField().setFrame_(NSMakeRect(
+                0, mid - line / 2.0 + (8.0 if two else 0.0), w, line))
+            self._note.setFrame_(NSMakeRect(0, mid - 16.0, w, cap))
+
         @objc.python_method
-        def show_word(self, row, text, note, width, first):
+        def show_word(self, row, text, note):
+            self._hover = False
             self.textField().setAttributedStringValue_(text)
             self._note.setStringValue_(note)
             self._note.setHidden_(not note)
-            h = 44.0 if note else 36.0
-            line, cap = G.LINE_H[G.BODY], G.LINE_H[G.CAPTION]
-            right = width - 6.0
-            self._trash.setFrameOrigin_(NSMakePoint(right - 24, (h - 24) / 2))
-            self._edit.setFrameOrigin_(NSMakePoint(right - 52, (h - 24) / 2))
-            w = right - 60.0 - ROW_PAD_X + 2 * BEARING
-            y = (h - line - ((cap + 2) if note else 0)) / 2.0
-            self.textField().setFrame_(NSMakeRect(
-                ROW_PAD_X - BEARING, y + ((cap + 2) if note else 0), w, line))
-            self._note.setFrame_(NSMakeRect(ROW_PAD_X - BEARING, y, w, cap))
-            self._line.setFrame_(NSMakeRect(ROW_PAD_X, h - 1, width - 2 * ROW_PAD_X, 1))
-            self._line.setHidden_(first)
             self.setToolTip_(f"{row['heard']} → {row['correct']}"
                              + (f"\n{note}" if note else ""))
             for btn, verb in ((self._edit, "Edit"), (self._trash, "Delete")):
                 btn.setAccessibilityLabel_(f"{verb} {row['heard']}")
+            self.refresh()
+
+        @objc.python_method
+        def _shows(self):
+            row = self.superview()
+            return self._hover or bool(
+                row is not None and row.respondsToSelector_("isSelected")
+                and row.isSelected())
+
+        @objc.python_method
+        def refresh(self):
+            for btn in (self._edit, self._trash):
+                btn.setHidden_(not self._shows())
+                btn.setContentTintColor_(
+                    NSColor.alternateSelectedControlTextColor()
+                    if self.backgroundStyle() == 1 else G.ICON)  # on the accent colour
+            self.resizeSubviewsWithOldSize_(self.bounds().size)
+
+        def setBackgroundStyle_(self, style):
+            objc.super(_WordCell, self).setBackgroundStyle_(style)
+            self.refresh()
+
+        def updateTrackingAreas(self):
+            objc.super(_WordCell, self).updateTrackingAreas()
+            for ta in list(self.trackingAreas()):
+                self.removeTrackingArea_(ta)
+            self.addTrackingArea_(
+                NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
+                    self.bounds(), 0x01 | 0x80 | 0x200,  # enter/exit, always, visible
+                    self, None))
+
+        def mouseEntered_(self, _ev):
+            self._ctrl.hover_word(self)
+
+        def mouseExited_(self, _ev):
+            if self._hover:
+                self._ctrl.hover_word(None)
 
     class _SettingsController(NSObject):
         # The panes, in sidebar order; show_pane() takes one of these names.
@@ -11089,9 +11212,12 @@ def _settings_controller_class():
             self._touched = set()              # restart-bound keys changed here
             self._running = self._running_engine()
             self._login_on = self._agent_loaded()
+            self._held = {}                    # engine keys not in the file yet
+            self._fetching = {}                # speech repo -> why it failed, or None
             self._cleanup_state = None         # (text, failed) while preparing
             self._cleanup_thread = None
-            self._banner = None
+            self._cleanup_repo = None          # while it is being downloaded
+            self._banner = self._banner_row = self._banner_says = None
             self._forget_pane()
             self._build()
             return self
@@ -11109,6 +11235,7 @@ def _settings_controller_class():
             self._perm_rows = {}        # key -> {"on", "button", "url"}
             self._perm_tag_to_key = {}  # button tag -> perm key
             self._profile_rows = {}     # control tag -> index into app_profiles
+            self._cleanup_row = None    # the writing model's _Row
             self._hotkey_row = None
             self._hotkey_value_label = None
             self._hotkey_change_button = None
@@ -11116,6 +11243,7 @@ def _settings_controller_class():
             self._word_search = None
             self._word_note = None
             self._word_empty = None
+            self._word_hovered = None
             self._words = []            # the rows the word list shows
             self._fill = None           # (card, footer) of the word list
 
@@ -11152,9 +11280,9 @@ def _settings_controller_class():
             try:
                 raw = CONFIG_PATH.read_text()
             except FileNotFoundError:
-                return ("The settings folder can't be written to.", False)
+                return ("The settings folder can’t be written to.", False)
             except OSError as e:
-                return (f"It can't be read ({e.strerror or e}).", False)
+                return (f"It can’t be read ({e.strerror or e}).", False)
             try:
                 json.loads(raw)
             except ValueError as e:
@@ -11162,7 +11290,7 @@ def _settings_controller_class():
                 where = f" on line {line}" if line else ""
                 return (f"There is a mistake in {CONFIG_PATH.name}{where}, such as "
                         "a stray comma from editing it by hand.", True)
-            return ("It couldn't be written.", False)
+            return ("It couldn’t be written.", False)
 
         @objc.python_method
         def _config_not_saved(self):
@@ -11174,9 +11302,9 @@ def _settings_controller_class():
             reason, can_reset = self._config_problem()
             alert = NSAlert.alloc().init()
             alert.setMessageText_(
-                "Your settings file can't be read, so changes won't be kept"
+                "Your settings file can’t be read, so changes won’t be kept"
                 if can_reset else
-                "Your settings file can't be saved, so changes won't be kept")
+                "Your settings file can’t be saved, so changes won’t be kept")
             info = (f"{reason} What you change here works until früt Flow "
                     "quits, then goes back.")
             if can_reset:
@@ -11213,11 +11341,11 @@ def _settings_controller_class():
                 if CONFIG_PATH.exists():
                     shutil.copy2(CONFIG_PATH, backup)
                 _write_private_json(CONFIG_PATH,
-                                    _normalize_config(dict(self._app.cfg)),
+                                    _normalize_config({**self._app.cfg, **self._held}),
                                     indent=2)
             except Exception as e:  # noqa: BLE001
                 alert = NSAlert.alloc().init()
-                alert.setMessageText_("Couldn't reset the settings file")
+                alert.setMessageText_("Couldn’t reset the settings file")
                 alert.setInformativeText_(str(e))
                 alert.addButtonWithTitle_("OK")
                 alert.runModal()
@@ -11428,10 +11556,11 @@ def _settings_controller_class():
                 box, foot = self._fill
                 f = box.frame()
                 room = max(200.0, seen - top - f.origin.y - self._FOOT_H)
-                rows = sum(self.tableView_heightOfRow_(self._word_table, i)
-                           for i in range(len(self._words)))
+                n = len(self._words)
+                last = self._word_table.rectOfRow_(n - 1) if n else NSMakeRect(0, 0, 0, 0)
+                rows = last.origin.y + last.size.height + 10.0 - 2 * BLEED
                 box.setFrameSize_(NSMakeSize(
-                    f.size.width, min(room, max(rows + 2.0, 88.0))))
+                    f.size.width, min(room, max(rows, 88.0))))
                 w_, h_ = f.size.width - 2 * PAD, box.frame().size.height
                 text_h = self._height(self._word_empty, w_)
                 self._word_empty.setFrame_(
@@ -11812,7 +11941,8 @@ def _settings_controller_class():
             card = self._card()
             self._row(card, "Show recording indicator",
                       "A small waveform at the bottom of the screen while you speak.",
-                      self._switch("show_hud", bool(self._cfg("show_hud", False))))
+                      self._switch("show_hud", bool(self._cfg("show_hud", True)),
+                                   apply_name="apply_indicator"))
             self._row(card, "Play sounds",
                       "A soft chime when recording starts and stops.",
                       self._switch("play_sounds",
@@ -11820,10 +11950,11 @@ def _settings_controller_class():
             self._close(card)
 
             card = self._card()
-            # Read-only: the login item is the installer's LaunchAgent, which this
-            # window only reflects — so plain text, not a control-shaped pill.
-            self._row(card, "Open at login", control=self._value_label(
-                "On" if self._login_on else "Off"), info="login")
+            # The login item is the installer's LaunchAgent, which this window only
+            # reflects: plain text, and the way to where macOS switches it.
+            self._row(card, "Open at login", control=self._group(
+                self._value_label("On" if self._login_on else "Off"),
+                self._button("Login Items…", "openLoginItems:")), info="login")
             self._choice(card, "Appearance", THEMES,
                          self._cfg("appearance", "system"),
                          apply_name="apply_appearance", segmented=True)
@@ -11844,7 +11975,7 @@ def _settings_controller_class():
             if self._cleanup_state is not None:
                 self._model_row(card)
             self._row(card, "Match names on screen",
-                      "Spells names the way they appear where you're typing.",
+                      "Spells names the way they appear where you’re typing.",
                       self._switch("context_awareness",
                                    bool(self._cfg("context_awareness", True))),
                       info="names")
@@ -11886,18 +12017,19 @@ def _settings_controller_class():
             search.setIdentifier_("search")
             self._word_search = search
             self._section("Words", "words", search,
-                          self._button("Add Word…", "addWord:"))
+                          self._button("Teach a Word…", "addWord:"))
 
             card = self._card()
             card.y = 200.0                       # _fit gives it what is left
             table = _WordTable.alloc().initWithFrame_(
-                NSMakeRect(0, 0, card.width - 2, 100))
-            table.setStyle_(4)                   # NSTableViewStylePlain
+                NSMakeRect(0, 0, card.width + 2 * BLEED, 100))
+            table.setStyle_(2)                   # NSTableViewStyleInset
+            table.setGridStyleMask_(2)           # lines between rows
             table.setBackgroundColor_(NSColor.clearColor())
             table.setHeaderView_(None)
             table.setIntercellSpacing_(NSMakeSize(0, 0))
             column = NSTableColumn.alloc().initWithIdentifier_("word")
-            column.setWidth_(card.width - 2)
+            column.setResizingMask_(1)           # as wide as the table
             table.addTableColumn_(column)
             table.setAccessibilityLabel_("Words")
             table.setIdentifier_("words")
@@ -11911,14 +12043,18 @@ def _settings_controller_class():
             self._word_table = table
             table.setDataSource_(self)
             table.setDelegate_(self)
-            scroll = NSScrollView.alloc().initWithFrame_(
-                NSMakeRect(0, 0, card.width, 200))
+            # An inset table keeps 10pt around its rows and 6pt more before their
+            # text; letting it reach past the card lines the words up with the rest.
+            scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(
+                -BLEED, -BLEED, card.width + 2 * BLEED, 200 + 2 * BLEED))
             scroll.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
             scroll.setAutomaticallyAdjustsContentInsets_(False)
+            scroll.setScrollerInsets_((BLEED, 0, BLEED, BLEED))
             scroll.setHasVerticalScroller_(True)
             scroll.setAutohidesScrollers_(True)
             scroll.setDrawsBackground_(False)
             scroll.setDocumentView_(table)
+            table.sizeLastColumnToFit()
             card.view.setFrameSize_(NSMakeSize(card.width, 200))
             G.round_layer(card.view, G.R_CONTAINER - 1.0)    # clips the selection
             card.view.addSubview_(scroll)
@@ -11949,7 +12085,7 @@ def _settings_controller_class():
             self._perm_row(card, "mic", "Microphone", "To hear you while you dictate.",
                            "mic", "Privacy_Microphone")
             self._perm_row(card, "ax", "Accessibility",
-                           "To put the text into the app you're using.",
+                           "To put the text into the app you’re using.",
                            "accessibility", "Privacy_Accessibility")
             self._perm_row(card, "input", "Input Monitoring",
                            "To notice your dictation key in any app.",
@@ -11987,10 +12123,11 @@ def _settings_controller_class():
                 engine = self._running["transcribe_backend"]
             self._choice(card, "Speech engine", ENGINES, engine,
                          apply_name="apply_backend", info="engine",
-                         note="Parakeet couldn't start, so Whisper is running."
+                         note="Parakeet couldn’t start, so Whisper is running."
                          if engine == "local" and saved != "local" else None)
             self._choice(card, "Speech model", MODELS,
-                         "v3" if self._wanted_model() == PK_V3 else "v2",
+                         "v3" if _resolve_parakeet_model(self._app.cfg, quiet=True)
+                         == PK_V3 else "v2",
                          apply_name="apply_pkmodel", info="model",
                          enabled=saved != "local",
                          note="Only for the Parakeet engine."
@@ -12028,49 +12165,152 @@ def _settings_controller_class():
 
         # ---- restart banner --------------------------------------------------
         @objc.python_method
-        def _restart_reason(self):
-            """(title, explanation) while the running app is not yet using what is
-            set here, else None."""
+        def _notice(self):
+            """What the banner says while the running app is not yet using what is
+            set here: (title, text, (button, action) or None while busy), or None."""
             if self._restart_pending():
-                what = "Takes a few seconds."
-                run = self._running
-                if (run and self._cfg("transcribe_backend", "parakeet") == "parakeet"
-                        and self._wanted_model() != run["parakeet_model"]
-                        and _hf_cached_snapshot(self._wanted_model()) is None):
-                    what = ("It downloads another speech model first, about 2.3 GB. "
-                            "You can't dictate until that is done.")
-                return "Restart früt Flow to finish this change", what
+                repo = _speech_model_repo(self._app.cfg)
+                if repo not in self._fetching:
+                    return ("Restart früt Flow to finish this change",
+                            "Takes a few seconds.", ("Restart Now", "restartNow:"))
+                why = self._fetching[repo]
+                if why:
+                    return "Speech model", why, ("Try Again", "retrySpeechModel:")
+                return ("Speech model", self._progress(repo)
+                        + " You can keep dictating.", None)
             if (getattr(self._app, "_tap_ok", True) is False
                     and self._input_granted()):
                 return ("Restart früt Flow to finish setting up",
-                        "Your dictation key works after the restart.")
+                        "Your dictation key works after the restart.",
+                        ("Restart Now", "restartNow:"))
             return None
 
         @objc.python_method
         def _place_banner(self):
-            """Put the restart banner at the top of the visible pane, or take it
-            away. Only moves the pane, so the control being used stays put."""
+            """Put the banner at the top of the visible pane, or take it away.
+            Only moves the pane, so the control being used stays put."""
             had = self._banner is not None
             if had:
                 self._banner.removeFromSuperview()
-                self._banner = None
+                self._banner = self._banner_row = None
             y = PANE_TOP
-            reason = self._restart_reason()
-            if reason:
-                orange = NSColor.systemOrangeColor()
+            notice = self._notice()
+            if notice:
+                title, text, act = notice
+                orange = NSColor.systemOrangeColor() if act else None
+                symbol = ("arrow.down.circle" if not act else
+                          "exclamationmark.circle.fill" if act[1] != "restartNow:"
+                          else "arrow.clockwise.circle.fill")
                 card = self._card(self._doc, y, tint=orange)
-                self._row(card, reason[0], reason[1],
-                          self._button("Restart Now", "restartNow:"),
-                          icon=_symbol_image("arrow.clockwise.circle.fill", 20.0,
-                                             colors=[NSColor.whiteColor(), orange]))
+                self._banner_row = self._row(
+                    card, title, text,
+                    self._button(*act) if act else self._spinner(),
+                    icon=_symbol_image(symbol, 20.0, colors=[
+                        NSColor.whiteColor(), orange] if act else None))
                 card.box.setFrameSize_(NSMakeSize(card.width, card.y))
                 self._banner = card.box
                 y += card.y + SECTION_GAP
             self._body.setFrameOrigin_(NSMakePoint(0, y))
             self._fit()
-            if reason and not had:
+            if notice and not had:
                 self._scroll_to(0.0)
-                self._announce(reason[0])
+            says = notice and (notice[0], notice[2])
+            if says and says != self._banner_says:
+                self._announce(f"{notice[0]}. {notice[1]}")
+            self._banner_says = says
+
+        @objc.python_method
+        def _hold(self, key, value):
+            """Change an engine setting for now, without writing it to the settings
+            file: see _settle_speech_model."""
+            self._held.setdefault(key, self._cfg(key))
+            self._app.cfg[key] = value
+            self._touched.add(key)
+
+        @objc.python_method
+        def _settle_speech_model(self, fetched=None):
+            """After an engine, language or model change. The next launch loads that
+            speech model before früt Flow has a menu-bar icon, so a model that isn't
+            on this Mac is downloaded first, while the running one keeps working.
+            Only then is the change written to the settings file and the restart
+            offered: quitting halfway leaves an app that starts as it did."""
+            if self._restart_pending():
+                cfg = dict(self._app.cfg)
+                repo = _speech_model_repo(cfg)
+                if repo != fetched and _hf_cached_snapshot(repo) is None:
+                    if self._fetching.get(repo, "new"):      # not under way already
+                        self._fetch_speech_model(repo, cfg)
+                    self._place_banner()
+                    return
+                self._fetching.pop(repo, None)
+            for key in list(self._held):
+                del self._held[key]
+                self._save(key, self._cfg(key))
+            self._place_banner()
+
+        @objc.python_method
+        def _fetch_speech_model(self, repo, cfg):
+            self._fetching[repo] = None
+
+            def _work():
+                why = None
+                try:
+                    print(f"[flow] downloading the speech model {repo} ...", flush=True)
+                    _download_speech_model(cfg)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[flow] couldn't download {repo}: {e}", flush=True)
+                    why = self._download_problem(e)
+
+                def _main():
+                    if why is None:
+                        self._fetching.pop(repo, None)
+                        self._settle_speech_model(fetched=repo)
+                    else:
+                        self._fetching[repo] = why
+                        self._place_banner()
+                NSOperationQueue.mainQueue().addOperationWithBlock_(_main)
+            threading.Thread(target=_work, name="speech-model", daemon=True).start()
+
+        def retrySpeechModel_(self, _sender):
+            self._settle_speech_model()
+
+        @objc.python_method
+        def _download_problem(self, err):
+            """One plain sentence; the technical one is in the log."""
+            text = str(err).lower()
+            if (getattr(err, "errno", None) == errno.ENOSPC
+                    or "no space left" in text or "not enough free disk" in text):
+                return ("Couldn’t download: this Mac’s disk is full. Free up some "
+                        "space, then try again.")
+            return "Couldn’t download. Check your internet connection, then try again."
+
+        @objc.python_method
+        def _progress(self, repo):
+            """“Downloading, 0.8 of 2.5 GB.”"""
+            done, total = _downloaded_bytes(repo) / 1e9, MODEL_GB.get(repo)
+            return (f"Downloading, {min(done, total):.1f} of {total:.1f} GB." if total
+                    else f"Downloading, {done:.1f} GB so far.")
+
+        @objc.python_method
+        def _tick(self):
+            """Once a second while the window is open."""
+            self._refresh_permissions()
+            row = self._banner_row
+            if row is not None and self._banner_says[1] is None:
+                self._set_sub(row, self._notice()[1])
+            if self._cleanup_repo and self._cleanup_row is not None:
+                self._set_sub(self._cleanup_row, self._progress(self._cleanup_repo))
+
+        def openLoginItems_(self, _sender):
+            self._open_url("x-apple.systempreferences:"
+                           "com.apple.LoginItems-Settings.extension")
+
+        @objc.python_method
+        def _open_url(self, url):
+            try:
+                subprocess.Popen([OPEN, url])
+            except Exception:  # noqa: BLE001
+                pass
 
         def restartNow_(self, _sender):
             self._app._menu_target.restart_(None)
@@ -12083,18 +12323,21 @@ def _settings_controller_class():
 
         # ---- on-device writing model: download / load status ----------------
         @objc.python_method
-        def _model_row(self, card):
-            text, failed = self._cleanup_state
-            if failed:
-                self._row(card, "Writing model", text,
-                          self._button("Try Again", "retryCleanupModel:"))
-                return
+        def _spinner(self):
             spinner = NSProgressIndicator.alloc().initWithFrame_(
                 NSMakeRect(0, 0, 16, 16))
             spinner.setStyle_(1)                 # a spinner, not a bar
             spinner.setControlSize_(1)
             spinner.startAnimation_(None)
-            self._row(card, "Writing model", text, spinner)
+            return spinner
+
+        @objc.python_method
+        def _model_row(self, card):
+            text, failed = self._cleanup_state
+            self._cleanup_row = self._row(
+                card, "Writing model", text,
+                self._button("Try Again", "retryCleanupModel:") if failed
+                else self._spinner())
 
         @objc.python_method
         def _set_cleanup_state(self, state):
@@ -12138,9 +12381,9 @@ def _settings_controller_class():
             if t is not None and t.is_alive():
                 return
             download = _hf_cached_snapshot(repo) is None
-            self._set_cleanup_state((
-                "Downloading, about 0.9 GB. This happens once."
-                if download else "Getting ready…", False))
+            self._cleanup_repo = repo if download else None
+            self._set_cleanup_state((self._progress(repo) if download
+                                     else "Getting ready…", False))
             lock = getattr(self._app, "_transcribe_lock", None)
 
             def _work():
@@ -12163,18 +12406,15 @@ def _settings_controller_class():
                     print(f"[flow] on-device model not ready: {e}", flush=True)
 
                 def _main():
-                    self._cleanup_thread = None
+                    self._cleanup_thread = self._cleanup_repo = None
                     if err is None:
                         self._set_cleanup_state(None)
                         self._request_preload()
                         return
-                    why = str(err).strip().splitlines()[0] if str(err).strip() \
-                        else type(err).__name__
-                    if len(why) > 90:
-                        why = why[:89].rstrip() + "…"
                     self._set_cleanup_state((
-                        f"Couldn't {'download' if download else 'load'} the "
-                        f"writing model: {why}", True))
+                        self._download_problem(err) if _hf_cached_snapshot(repo) is None
+                        else "Couldn’t start it. Try again, or restart früt Flow.",
+                        True))
                 NSOperationQueue.mainQueue().addOperationWithBlock_(_main)
 
             self._cleanup_thread = threading.Thread(
@@ -12223,8 +12463,11 @@ def _settings_controller_class():
             for v in (pop, remove):
                 v.setTag_(self._tag())
                 self._profile_rows[int(v.tag())] = i
-            extras = describe_profile_extras(prof).replace(": ", " ")
-            self._row(card, name, ("Also: " + extras) if extras else None,
+            # Joined with no-break spaces, so a long list wraps between options.
+            extras = " · ".join(words[prof[key]].replace(" ", "\u00a0")
+                                for key, words in APP_OPTIONS.items()
+                                if prof.get(key) in words)
+            self._row(card, name, extras or None,
                       self._group(pop, remove, gap=6.0),
                       icon=self._app_icon(name, prof.get("bundle_id")))
 
@@ -12330,14 +12573,19 @@ def _settings_controller_class():
             if idx is None or not (0 <= idx < len(profiles)):
                 return
             self._undo.registerUndoWithTarget_selector_object_(
-                self, "putBackProfiles:", self._profiles())
+                self, "putBackProfile:", {"at": idx, "profile": profiles.pop(idx)})
             self._undo.setActionName_("Remove App")
-            del profiles[idx]
             self._save_profiles(profiles)
 
-        def putBackProfiles_(self, profiles):
+        def putBackProfile_(self, gone):
+            profiles, back = self._profiles(), dict(gone["profile"])
             self.show_pane("Writing")
-            self._save_profiles([dict(p) for p in profiles])
+            key = "bundle_id" if back.get("bundle_id") else "app"
+            if any(str(p.get(key)).lower() == str(back[key]).lower()
+                   for p in profiles):
+                return                           # added again since: that one stays
+            profiles.insert(int(gone["at"]), back)
+            self._save_profiles(profiles)
 
         # ---- Dictionary --------------------------------------------------------
         @objc.python_method
@@ -12364,6 +12612,7 @@ def _settings_controller_class():
             table = self._word_table
             if table is None:
                 return
+            self._words_seen = self._words_stamp()
             rows = self._correction_rows()
             query = str(self._word_search.stringValue()).strip().casefold()
             self._words = [r for r in rows if query in r["heard"].casefold()
@@ -12374,13 +12623,43 @@ def _settings_controller_class():
             self._word_empty.setStringValue_(
                 f"No words match “{str(self._word_search.stringValue()).strip()}”"
                 if query else
-                "No words yet. Add one früt Flow keeps getting wrong.")
+                "No words yet. Teach früt Flow one it keeps getting wrong.")
             n = len(rows)
             count = "1 word" if n == 1 else f"{n} words"
             self._word_note.setStringValue_(
                 note or (f"{len(self._words)} of {count}" if query else
                          count if n else ""))
             self._fit()
+
+        @objc.python_method
+        def _words_stamp(self):
+            """Changes whenever the saved words do."""
+            stamp = []
+            for path in (CORRECTIONS_PATH, CORRECTION_EXAMPLES_PATH):
+                try:
+                    st = path.stat()
+                    stamp.append((st.st_mtime_ns, st.st_size))
+                except OSError:
+                    stamp.append(None)
+            return stamp
+
+        def windowDidBecomeKey_(self, _note):
+            """A word may have been taught from the menu or History meanwhile."""
+            table = self._word_table
+            if table is None or self._words_stamp() == self._words_seen:
+                return
+            i, clip = int(table.selectedRow()), table.enclosingScrollView().contentView()
+            heard = self._words[i]["heard"] if 0 <= i < len(self._words) else None
+            top = clip.bounds().origin
+            self._load_words()
+            clip.scrollToPoint_(clip.constrainBoundsRect_((top, clip.bounds().size))[0])
+            table.enclosingScrollView().reflectScrolledClipView_(clip)
+            i = next((i for i, r in enumerate(self._words) if r["heard"] == heard), None)
+            if i is None:
+                table.deselectAll_(None)
+            else:
+                table.selectRowIndexes_byExtendingSelection_(
+                    NSIndexSet.indexSetWithIndex_(i), False)
 
         @objc.python_method
         def _word_detail(self, row):
@@ -12403,7 +12682,7 @@ def _settings_controller_class():
                 heard = _short(heard, max(20, 48 - len(correct)))
             cell = table.makeViewWithIdentifier_owner_("wordCell", None)
             if cell is None:
-                cell = _WordCell.alloc().init().fill(self)
+                cell = _WordCell.alloc().init().build(self)
                 cell.setIdentifier_("wordCell")
             text = NSMutableAttributedString.alloc().initWithString_attributes_(
                 f"{heard} → {correct}",
@@ -12417,9 +12696,18 @@ def _settings_controller_class():
             text.addAttribute_value_range_(
                 NSFontAttributeName, G.font(G.BODY, G.MEDIUM),
                 (head, text.length() - head))
-            cell.show_word(row, text, self._word_detail(row),
-                           table.tableColumns()[0].width(), i == 0)
+            cell.show_word(row, text, self._word_detail(row))
             return cell
+
+        @objc.python_method
+        def hover_word(self, cell):
+            """At most one row is under the mouse: scrolling can swallow the
+            “exited” of the last one."""
+            was, self._word_hovered = self._word_hovered, cell
+            for c, on in ((was, False), (cell, True)):
+                if c is not None:
+                    c._hover = on
+                    c.refresh()
 
         @objc.python_method
         def _word_row(self, sender):
@@ -12458,7 +12746,7 @@ def _settings_controller_class():
                 gone = delete_correction(heard)
             except Exception as e:  # noqa: BLE001  disk full / damaged file
                 alert = NSAlert.alloc().init()
-                alert.setMessageText_("Couldn't delete the word")
+                alert.setMessageText_("Couldn’t delete the word")
                 alert.setInformativeText_(str(e))
                 alert.addButtonWithTitle_("OK")
                 alert.runModal()
@@ -12541,14 +12829,20 @@ def _settings_controller_class():
             self._perm_tag_to_key[tag] = key
 
         @objc.python_method
-        def _mic_granted(self):
+        def _mic_status(self):
+            """0 never asked, 1 restricted, 2 denied, 3 allowed; None unknown."""
             try:
                 import AVFoundation
-                st = AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
-                    AVFoundation.AVMediaTypeAudio)
-                return st == 3
+                return int(
+                    AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
+                        AVFoundation.AVMediaTypeAudio))
             except Exception:  # noqa: BLE001
                 return None
+
+        @objc.python_method
+        def _mic_granted(self):
+            status = self._mic_status()
+            return None if status is None else status == 3
 
         @objc.python_method
         def _ax_granted(self):
@@ -12592,17 +12886,30 @@ def _settings_controller_class():
             row = self._perm_rows.get(key) if key else None
             if not row:
                 return
+            if key == "mic" and self._mic_status() == 0:
+                # Never asked: früt Flow isn't on that list yet, so opening it would
+                # leave nothing to switch on. Have macOS ask.
+                sender.setEnabled_(False)
+
+                def ask():
+                    ensure_microphone_access()   # returns once it is answered
+                    NSOperationQueue.mainQueue().addOperationWithBlock_(answered)
+
+                def answered():
+                    mic = self._perm_rows.get("mic")
+                    if mic:
+                        mic["button"].setEnabled_(True)
+                    self._refresh_permissions()
+                threading.Thread(target=ask, name="ask-mic", daemon=True).start()
+                return
             _prompt_permission(key)     # puts früt Flow on the pane's list
-            try:
-                subprocess.Popen([OPEN, row["url"]])
-            except Exception:  # noqa: BLE001
-                pass
+            self._open_url(row["url"])
 
         def clearHistory_(self, _sender):
             alert = NSAlert.alloc().init()
             alert.setMessageText_("Clear your dictation history?")
             alert.setInformativeText_(
-                "This permanently removes every saved dictation. Text you've "
+                "This permanently removes every saved dictation. Text you’ve "
                 "already typed stays where it is.")
             alert.addButtonWithTitle_("Clear History")   # first button -> 1000
             alert.addButtonWithTitle_("Cancel")
@@ -12653,10 +12960,10 @@ def _settings_controller_class():
         def _ensure_perm_timer(self):
             if self._perm_timer is not None:
                 return
-            # 1 Hz: reads permission status and sets labels only (allowed by the
-            # no-fast-timer rule; nothing animated, no layout thrash).
+            # 1 Hz: reads permission status and download sizes, and sets labels only
+            # (allowed by the no-fast-timer rule; nothing animated).
             self._perm_timer = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
-                1.0, True, lambda _t: self._refresh_permissions())
+                1.0, True, lambda _t: self._tick())
 
         @objc.python_method
         def _stop_perm_timer(self):
@@ -12894,6 +13201,13 @@ def _settings_controller_class():
                 self._show_hotkey()
 
         @objc.python_method
+        def apply_indicator(self, on):
+            # Switched off during a recording, it goes now, not when the key is let go.
+            hud = getattr(self._app, "_hud", None)
+            if not on and hud is not None:
+                hud.dismiss()
+
+        @objc.python_method
         def apply_limit(self, sec):
             self._save("max_record_seconds", sec)
             # Take effect WITHOUT a restart: the recording loop enforces
@@ -12924,13 +13238,6 @@ def _settings_controller_class():
             return None
 
         @objc.python_method
-        def _wanted_model(self):
-            """The Parakeet checkpoint the next launch loads for these settings."""
-            lang = str(self._cfg("language", "en") or "en").lower()
-            return (PK_V3 if lang != "en" or str(self._cfg(
-                "parakeet_model", PK_V2)).endswith("v3") else PK_V2)
-
-        @objc.python_method
         def _restart_pending(self):
             """True when a value changed in this window differs from what the
             running engine uses (so reverting a change clears the banner)."""
@@ -12951,12 +13258,12 @@ def _settings_controller_class():
             # checkpoint matters (Auto/Español on v2 means loading v3).
             if not self._touched & {"language", "parakeet_model"}:
                 return False
-            return self._wanted_model() != run["parakeet_model"]
+            return _speech_model_repo(self._app.cfg) != run["parakeet_model"]
 
         @objc.python_method
         def apply_backend(self, value):
-            self._save("transcribe_backend", value)
-            self._touched.add("transcribe_backend")
+            self._hold("transcribe_backend", value)
+            self._settle_speech_model()
             self._refresh()                      # Speech model follows the engine
 
         @objc.python_method
@@ -12989,8 +13296,7 @@ def _settings_controller_class():
 
         @objc.python_method
         def apply_pkmodel(self, value):
-            self._save("parakeet_model", PK_V3 if value == "v3" else PK_V2)
-            self._touched.update(("parakeet_model", "language"))
+            self._hold("parakeet_model", PK_V3 if value == "v3" else PK_V2)
             # Mirror of apply_language: the English-only v2 checkpoint cannot
             # serve Auto/Español — at launch _resolve_parakeet_model would load v3
             # anyway and this control would show a model that is not running.
@@ -12998,17 +13304,16 @@ def _settings_controller_class():
             # under it says so).
             if value != "v3" and str(
                     self._cfg("language", "en") or "en").lower() != "en":
-                self._save("language", "en")
+                self._hold("language", "en")
                 print("[flow] English-only Parakeet v2 selected: spoken language "
                       "set to English to match (takes effect after Restart).",
                       flush=True)
-            self._place_banner()
+            self._settle_speech_model()
 
         @objc.python_method
         def apply_language(self, value):
             before = str(self._cfg("language", "en") or "en").lower()
-            self._save("language", value)
-            self._touched.update(("language", "parakeet_model"))
+            self._hold("language", value)
             # The speech model follows the language: the English-only v2 for
             # English (it is the more accurate one there), the multilingual v3 for
             # everything else (v2 would produce garbage). Going back to the
@@ -13019,7 +13324,7 @@ def _settings_controller_class():
             if value == run.get("language") and run.get("parakeet_model"):
                 model = run["parakeet_model"]
             if value != before and model != self._cfg("parakeet_model", PK_V2):
-                self._save("parakeet_model", model)
+                self._hold("parakeet_model", model)
                 print(f"[flow] language set to '{value}': the Parakeet model is now "
                       f"{model.rsplit('-', 1)[-1]} (takes effect after Restart).",
                       flush=True)
@@ -13027,7 +13332,7 @@ def _settings_controller_class():
             # it detects the speech language itself, and cleanup reads the live
             # config — so only an English-only engine actually needs the restart
             # (_restart_pending decides).
-            self._place_banner()
+            self._settle_speech_model()
 
     _SETTINGS_CTRL_CLASS = _SettingsController
     return _SETTINGS_CTRL_CLASS

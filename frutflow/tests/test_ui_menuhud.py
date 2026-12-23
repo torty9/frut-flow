@@ -160,7 +160,7 @@ class MenuTests(_CocoaCase):
         self.problem.side_effect = RuntimeError("no")
         with mock.patch.object(flow, "load_history", boom), \
                 mock.patch.object(flow, "_menu_header", boom), \
-                mock.patch.object(flow, "STYLE_LABELS", None), \
+                mock.patch.object(flow, "_MAC_STYLE_LABELS", None), \
                 redirect_stdout(io.StringIO()):
             titles = self._titles(self._menu())
         self.assertEqual(titles[-3:],
@@ -260,7 +260,7 @@ class MenuTests(_CocoaCase):
 
     def test_verbatim_needs_no_model_and_no_settings_window(self):
         app = _app(style="email")
-        self._click(self._style(self._menu(app), "Verbatim"))
+        self._click(self._style(self._menu(app), "As Spoken"))
         self.assertEqual(app.cfg["style"], "verbatim")
         self.assertIsNone(app._settings_ctrl)
 
@@ -269,7 +269,7 @@ class MenuTests(_CocoaCase):
         app = _app(style="email")
         app._settings_ctrl = mock.Mock()
         with redirect_stdout(io.StringIO()):
-            self._click(self._style(self._menu(app), "Verbatim"))
+            self._click(self._style(self._menu(app), "As Spoken"))
         app._settings_ctrl._config_not_saved.assert_called_once_with()
 
     # -- an open menu holds the keyboard ------------------------------------------

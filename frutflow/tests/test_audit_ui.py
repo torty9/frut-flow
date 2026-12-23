@@ -214,6 +214,13 @@ class SettingsTests(_CocoaCase):
                               "_confirm_modifier_hotkey", return_value=False)
         p.start()
         self.addCleanup(p.stop)
+        # Every speech model counts as downloaded; nothing may really be fetched.
+        for p in (mock.patch.object(flow, "_hf_cached_snapshot",
+                                    return_value=Path("/cached")),
+                  mock.patch.object(flow, "_download_speech_model",
+                                    side_effect=AssertionError("no downloads"))):
+            p.start()
+            self.addCleanup(p.stop)
 
     def _ctrl(self, app=None):
         app = app or _FakeApp()
@@ -308,7 +315,7 @@ class SettingsTests(_CocoaCase):
                 ctrl._save("show_hud", True)
         finally:
             cell.cell_contents = old
-        self.assertEqual(shown, ["Your settings file can't be read, so changes won't be kept"])
+        self.assertEqual(shown, ["Your settings file can’t be read, so changes won’t be kept"])
 
     # -- 2. hotkey capture ------------------------------------------------------
     CMD_L_DOWN = (1 << 20) | 0x08
@@ -399,7 +406,7 @@ class SettingsTests(_CocoaCase):
         ctrl.show_pane("Advanced")
         engine, why = self._choice(ctrl, "Speech engine")
         self.assertEqual(engine, "Whisper")                     # Whisper runs
-        self.assertIn("Parakeet couldn't start", why)
+        self.assertIn("Parakeet couldn’t start", why)
         # German needs the multilingual model, whatever the file says.
         self.assertEqual(self._choice(ctrl, "Speech model")[0], "25 Languages")
         self.assertEqual(app.cfg["language"], "de")             # untouched
@@ -467,7 +474,7 @@ class SettingsTests(_CocoaCase):
                 inner = hasattr(card, "contentView") and card.contentView()
                 for v in (inner.subviews() if inner else ()):
                     s = str(v.stringValue()) if hasattr(v, "stringValue") else ""
-                    if s.startswith(("Downloading", "Getting ready", "Couldn't")):
+                    if s.startswith(("Downloading", "Getting ready", "Couldn’t")):
                         text = s
                     if hasattr(v, "title") and str(v.title()) == "Try Again":
                         button = v
@@ -484,7 +491,8 @@ class SettingsTests(_CocoaCase):
             self.assertIn("Downloading", row()[0])
             self._wait_prep(ctrl)
         text, retry = row()
-        self.assertEqual(text, "Couldn't download the writing model: network is down")
+        self.assertEqual(text, "Couldn’t download. Check your internet connection, "
+                               "then try again.")
         self.assertIsNotNone(retry)
         self.assertEqual(app.preloads, 0)
 
