@@ -1481,5 +1481,23 @@ class StuckKeyTests(unittest.TestCase):
         self.assertFalse(app._ran_to_cap)
 
 
+class ClipboardOnQuitTests(unittest.TestCase):
+    def test_quitting_after_a_paste_brings_the_clipboard_back_first(self):
+        restored = []
+        real = threading.Timer
+        with (mock.patch.object(flow.threading, "Timer", lambda _s, fn: real(0.15, fn)),
+              mock.patch.object(flow, "_clip_change_count", return_value=7),
+              mock.patch.object(flow, "_clip_restore", side_effect=restored.append), _quiet()):
+            flow._clip_schedule_restore(7, ("text", "ORIGINAL"))
+            _app()._shutdown_runtime()
+        self.assertEqual(restored, [("text", "ORIGINAL")])
+
+    def test_nothing_pending_nothing_to_wait_for(self):
+        flow._CLIP_PENDING = None
+        started = time.monotonic()
+        flow._clip_wait_for_restore()
+        self.assertLess(time.monotonic() - started, 0.1)
+
+
 if __name__ == "__main__":
     unittest.main()

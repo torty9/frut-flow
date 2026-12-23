@@ -6330,6 +6330,18 @@ def _clip_take_pending_snapshot():
         return pending["snapshot"]
 
 
+def _clip_wait_for_restore(seconds: float = 2.5) -> None:
+    """Quitting: let a scheduled restore run, or the clipboard you had before the
+    last dictation is lost with the process."""
+    pending = _CLIP_PENDING
+    if pending is None:
+        return
+    try:
+        pending["timer"].join(seconds)
+    except RuntimeError:            # scheduled but not started
+        pass
+
+
 def _clip_schedule_restore(our_count: int, snapshot) -> None:
     global _CLIP_PENDING
 
@@ -15326,6 +15338,7 @@ class FlowApp:
         self._teardown_tap()
         self._teardown_lock_tap()
         self._finish_dictations(self._QUIT_WAIT_SECONDS)
+        _clip_wait_for_restore()
 
         if self._wake_observers:
             try:
