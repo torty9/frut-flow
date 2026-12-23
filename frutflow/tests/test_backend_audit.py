@@ -1071,5 +1071,17 @@ class VariableNamesTests(unittest.TestCase):
             self.assertEqual(flow._drop_stray_letters(text).split(), kept.split())
 
 
+class SplitDecimalTests(unittest.TestCase):
+    def test_a_decimal_that_came_apart_is_refused(self):
+        self.assertFalse(flow._repair_output_ok("it weighs 3.5 kilos in total",
+                                                "It weighs 3. 5 kilos in total."))
+
+    def test_other_ways_to_write_the_number_pass(self):
+        for src, out in (("we sold 1,200 units last week", "We sold 1200 units last week."),
+                         ("meet me at 3.30 pm today", "Meet me at 3:30 pm today."),
+                         ("it was 3, 4 or 5 people", "It was 3, 4 or 5 people.")):
+            self.assertTrue(flow._repair_output_ok(src, out), out)
+
+
 if __name__ == "__main__":
     unittest.main()
