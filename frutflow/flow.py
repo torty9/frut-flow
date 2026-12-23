@@ -4046,6 +4046,7 @@ class _LocalRepairer:
               file=sys.stderr, flush=True)
         self.model, self.tokenizer = load(
             str(cached) if cached is not None else repo_id)
+        self._keep_detokenizer()
         # Bind MLX's default GPU stream + compile kernels on THIS thread, exactly like
         # the Parakeet warm-up — otherwise the first real generate on a worker thread
         # raises "no Stream(gpu, 0) in current thread".
@@ -4055,6 +4056,23 @@ class _LocalRepairer:
         except Exception as e:  # noqa: BLE001
             print(f"[flow] repair model ready. (warm-up issue: {e})",
                   file=sys.stderr, flush=True)
+
+    def _keep_detokenizer(self) -> None:
+        """mlx-lm builds a new streaming detokenizer for every generation, walking
+        the 151,000-token vocabulary twice: ~50 ms per dictation. Build one and
+        hand it back reset. Calls never overlap (they run under the GPU lock).
+        The attribute is private to mlx-lm; without it nothing changes."""
+        tok = self.tokenizer
+        try:
+            one = tok._detokenizer_class(tok)
+            one.reset()
+
+            def reuse(_tokenizer):
+                one.reset()
+                return one
+            tok._detokenizer_class = reuse
+        except Exception:  # noqa: BLE001  mlx-lm changed: keep its own way
+            pass
 
     def generate(self, prompt, *, max_tokens: int, temp: float, **kwargs) -> str:
         try:

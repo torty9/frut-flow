@@ -679,5 +679,36 @@ class PageInKeepsThePromptCacheTests(unittest.TestCase):
         self.assertEqual(calls, [None])
 
 
+class DetokenizerReuseTests(unittest.TestCase):
+    class Detokenizer:
+        built = 0
+
+        def __init__(self, _tokenizer):
+            type(self).built += 1
+            self.text = "left over from an interrupted generation"
+
+        def reset(self):
+            self.text = ""
+
+    def _repairer(self, tokenizer):
+        rep = flow._LocalRepairer.__new__(flow._LocalRepairer)
+        rep.tokenizer = tokenizer
+        rep._keep_detokenizer()
+        return rep
+
+    def test_one_is_built_and_every_use_starts_empty(self):
+        self.Detokenizer.built = 0
+        tok = types.SimpleNamespace(_detokenizer_class=self.Detokenizer)
+        self._repairer(tok)
+        first = tok._detokenizer_class(tok)
+        self.assertEqual(first.text, "")
+        first.text = "half a wo"
+        self.assertEqual(tok._detokenizer_class(tok).text, "")
+        self.assertEqual(self.Detokenizer.built, 1)
+
+    def test_an_mlx_lm_without_the_attribute_is_left_alone(self):
+        self._repairer(types.SimpleNamespace())
+
+
 if __name__ == "__main__":
     unittest.main()
