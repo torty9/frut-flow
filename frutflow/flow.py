@@ -955,6 +955,11 @@ class Recorder:
     _first_block_at = _last_block_at = 0.0
     _overflows = 0
     last_taken_ms = None    # stop request -> the audio thread's last block
+    # Called with the finished clip as soon as its last block is in, while
+    # CoreAudio still takes ~0.1 s to wind down (set by FlowApp.run; see stop()).
+    on_clip = None
+    handed_over = False     # the last stop() gave its clip to on_clip
+    _taken = None           # the clip between the two; never kept after stop()
     last_capture = ""
 
     def __init__(self, sample_rate: int = SAMPLE_RATE):
@@ -1163,6 +1168,8 @@ class Recorder:
 
         worker = threading.Thread(target=run, name="audio-stop", daemon=True)
         worker.start()
+        if self.on_clip is not None and events is not None:
+            self._hand_over(events[0])
         worker.join(self.STOP_TIMEOUT)
         self.last_stop_how = how[0]
         if worker.is_alive():
@@ -1174,6 +1181,23 @@ class Recorder:
         if errors:
             raise errors[0]
         return True
+
+    def _hand_over(self, taken) -> None:
+        """Give the clip to on_clip once the audio thread has acknowledged the
+        stop: it took its last block then, and nothing more is coming. Touches
+        neither the stream nor PortAudio, and never raises, so the stop itself
+        runs exactly as it would without it."""
+        if not taken.wait(self.CALLBACK_STOP_WAIT):
+            return                  # no callback came: stop() returns the clip
+        try:
+            with self._frames_lock:
+                frames, self._frames = self._frames, []
+            self.last_capture = self._capture_report(frames)
+            self._taken = np.concatenate(frames, axis=0).flatten() if frames else None
+            self.on_clip(self._taken)
+            self.handed_over = True
+        except Exception as e:  # noqa: BLE001  stop() returns the clip instead
+            print(f"[flow] couldn't hand the clip over early ({e}).", flush=True)
 
     def _watch_slow_stop(self, worker, stream, t0: float, errors: list) -> None:
         """A stop passed STOP_TIMEOUT. Log diagnostics now, then keep waiting
@@ -1220,6 +1244,9 @@ class Recorder:
                          daemon=True).start()
 
     def stop(self) -> np.ndarray | None:
+        """End the recording and return its audio. With on_clip set the same audio
+        has usually been handed over already by then: see `handed_over`."""
+        self.handed_over, self._taken = False, None
         with self._lock:
             if not self.recording:
                 return None
@@ -1243,10 +1270,14 @@ class Recorder:
                     frames = self._frames
                     self._frames = []
                 self.last_stop_ms = (time.monotonic() - t0) * 1000.0
-                try:
-                    self.last_capture = self._capture_report(frames)
-                except Exception:  # noqa: BLE001  a log phrase, never worth a clip
-                    self.last_capture = ""
+                early, self._taken = self._taken, None
+                if early is None and not self.handed_over:
+                    try:
+                        self.last_capture = self._capture_report(frames)
+                    except Exception:  # noqa: BLE001  a log phrase, never worth a clip
+                        self.last_capture = ""
+        if early is not None:
+            return early
         if not frames:
             return None
         return np.concatenate(frames, axis=0).flatten()
@@ -13807,6 +13838,12 @@ class FlowApp:
 
     def _finish_capture(self, audio) -> None:
         play("Pop", self.cfg)
+        if getattr(self.recorder, "handed_over", False):
+            self._reflect_pipeline_status()     # queued while the mic was closing
+        else:
+            self._queue_clip(audio)
+
+    def _queue_clip(self, audio) -> None:
         if audio is None or len(audio) / SAMPLE_RATE < self.cfg["min_seconds"]:
             print("[flow] (too short, ignored)")
             self._reflect_pipeline_status()
@@ -15423,6 +15460,9 @@ class FlowApp:
         # threads is at most ~6 ms late instead of ~21; it costs 2-7 % of raw
         # Python speed, and only while threads compete.
         sys.setswitchinterval(0.0005)
+        # Transcribe while the mic is still closing. Mac only: Windows looks at a
+        # clip before it queues it (WinFlowApp._finish_capture).
+        self.recorder.on_clip = self._queue_clip
 
         # Start the serial workers before registering wake callbacks. A wake can
         # arrive immediately after launch, and its model warm-up must have a live

@@ -1286,5 +1286,138 @@ class PressWhileTheMicClosesTests(unittest.TestCase):
         self.assertFalse(app._capture_requested or app._press_during_stop)
 
 
+class EarlyHandOverTests(unittest.TestCase):
+    """The clip is complete when the audio thread takes its last block; CoreAudio
+    needs ~0.1 s more to close. Transcription must not wait for that."""
+
+    class Stream:
+        """10 ms blocks numbered 1, 2, 3...; a close that takes `wind_down` s."""
+
+        def __init__(self, wind_down=0.1, answers=True, late_blocks=0):
+            self.wind_down, self.answers, self.late = wind_down, answers, late_blocks
+            self.block = 0
+
+        def __call__(self, *, callback, finished_callback, **_kw):
+            self.callback, self.finished = callback, finished_callback
+            return self
+
+        def _one(self):
+            self.block += 1
+            self.callback(np.full((160, 1), self.block, np.float32), 160, None, None)
+
+        def start(self):
+            self.live = True
+            threading.Thread(target=self._run, daemon=True).start()
+
+        def _run(self):
+            while self.live:
+                time.sleep(0.005)
+                try:
+                    if self.answers or self.block < 5:
+                        self._one()
+                except CallbackStop:
+                    for _ in range(self.late):         # a driver that doesn't stop at once
+                        try:
+                            self._one()
+                        except CallbackStop:
+                            pass
+                    time.sleep(self.wind_down)
+                    self.finished()
+                    return
+
+        def stop(self):
+            self.live = False
+
+        def close(self):
+            pass
+
+    def _recorder(self, stream, on_clip="queue") -> flow.Recorder:
+        rec = flow.Recorder.__new__(flow.Recorder)
+        rec._sd = types.SimpleNamespace(InputStream=stream, CallbackStop=CallbackStop)
+        rec._frames, rec._stream, rec._abandoned, rec.recording = [], None, [], False
+        rec._lock, rec._frames_lock = threading.Lock(), threading.Lock()
+        rec._audio_flowing = threading.Event()
+        self.handed = []
+        rec.on_clip = ((lambda clip: self.handed.append((time.monotonic(), clip)))
+                       if on_clip == "queue" else on_clip)
+        rec.start()
+        self.assertTrue(_wait(lambda: stream.block >= 5))
+        return rec
+
+    def _whole(self, clip):
+        """Consecutive block numbers, i.e. nothing lost, repeated or reordered."""
+        numbers = clip[::160]
+        self.assertTrue(np.array_equal(numbers, np.arange(numbers[0], numbers[-1] + 1)))
+        return len(numbers)
+
+    def test_the_whole_clip_arrives_before_the_mic_has_closed(self):
+        for late in (0, 2):
+            rec = self._recorder(self.Stream(wind_down=0.15, late_blocks=late))
+            t0 = time.monotonic()
+            returned = rec.stop()
+            closed = time.monotonic()
+            self.assertEqual(len(self.handed), 1)
+            at, clip = self.handed[0]
+            self.assertLess(at - t0, 0.1)
+            self.assertGreater(closed - t0, 0.14)
+            self.assertGreaterEqual(self._whole(clip), 4)
+            self.assertIs(returned, clip)
+            self.assertTrue(rec.handed_over)
+            self.assertIsNone(rec._taken)            # no recording is kept around
+            self.assertIn("0 ms missing", rec.last_capture.replace("1 ms", "0 ms"))
+
+    def test_without_a_callback_the_clip_comes_back_the_old_way(self):
+        rec = self._recorder(self.Stream(answers=False))
+        rec.CALLBACK_STOP_WAIT = 0.05
+        clip = rec.stop()
+        self.assertEqual((len(self.handed), rec.handed_over), (0, False))
+        self.assertEqual(self._whole(clip), 5 if clip[0] == 1 else 4)
+
+    def test_a_failing_hand_over_neither_loses_the_clip_nor_skips_the_close(self):
+        def fail(_clip):
+            raise RuntimeError("queue")
+        rec = self._recorder(self.Stream(wind_down=0.1), on_clip=fail)
+        t0 = time.monotonic()
+        with _quiet():
+            clip = rec.stop()
+        self.assertGreater(time.monotonic() - t0, 0.09)
+        self.assertFalse(rec.handed_over)
+        self.assertGreaterEqual(self._whole(clip), 4)
+
+    def _dictate(self, stream, **recorder):
+        app = _app(self._recorder(stream), min_seconds=0.0)
+        for name, value in recorder.items():
+            setattr(app.recorder, name, value)
+        app.recorder.on_clip = app._queue_clip
+        app._restart_after_audio_wedge = mock.Mock()
+        sounds = []
+        with (mock.patch.object(flow, "play", lambda s, *_a, **_k: sounds.append(
+                  (s, app._work_q.qsize(), app._mic_stopping))),
+              mock.patch.object(flow, "_focused_app_info", return_value=(None, None, None)),
+              _quiet()):
+            app._end()
+        return app, sounds
+
+    def test_the_app_queues_one_clip_and_pops_once_the_mic_is_closed(self):
+        app, sounds = self._dictate(self.Stream())
+        self.assertEqual(app._work_q.qsize(), 1)
+        self.assertEqual(sounds, [("Pop", 1, False)])
+
+    def test_a_stuck_close_still_delivers_one_clip_and_restarts(self):
+        app, _sounds = self._dictate(self.Stream(wind_down=0.6), STOP_TIMEOUT=0.1,
+                                     STOP_GIVE_UP=0.3, wedged=True)
+        self.assertEqual(app._work_q.qsize(), 1)
+        app._restart_after_audio_wedge.assert_called_once()
+
+    def test_a_recording_that_is_too_short_is_still_ignored(self):
+        app = _app(self._recorder(self.Stream()), min_seconds=60)
+        app.recorder.on_clip = app._queue_clip
+        with (mock.patch.object(flow, "_focused_app_info", return_value=(None, None, None)),
+              _quiet()):
+            app._end()
+        self.assertTrue(app._work_q.empty())
+        self.assertEqual(app.statuses[-1], "🎙️")
+
+
 if __name__ == "__main__":
     unittest.main()
