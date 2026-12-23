@@ -2622,9 +2622,14 @@ def record_history(text: str, app: "str | None" = None, delivered: bool = True,
         pass
 
 
+_history_clears = 0    # how often history was cleared: Undo stops at a clear
+
+
 def clear_history() -> None:
     """Empty the history atomically (write [] rather than unlink, so a reader
     mid-flight still sees a valid file). Best-effort; never raises."""
+    global _history_clears
+    _history_clears += 1
     try:
         with _HISTORY_LOCK:
             _atomic_write_json(HISTORY_PATH, [])
@@ -2655,6 +2660,52 @@ def pop_history_matching(text: str) -> None:
                     return
     except Exception:  # noqa: BLE001
         pass
+
+
+def _history_ts(e) -> float:
+    """An entry's time, read the way load_history reads it."""
+    return _clamp_number(e.get("ts", 0), 0.0, 0.0, 4e10)
+
+
+def delete_history_entry(ts: float, text: str) -> "dict | None":
+    """Delete one dictation, found by when it was and what it says: its position
+    moves whenever another dictation lands. Returns the stored entry, for
+    restore_history_entry; None when it was already gone or the write failed."""
+    try:
+        with _HISTORY_LOCK:
+            data = _read_json(HISTORY_PATH, [])
+            for i in range(len(data) - 1, -1, -1):
+                e = data[i]
+                if (isinstance(e, dict) and e.get("text") == text
+                        and _history_ts(e) == ts):
+                    del data[i]
+                    _atomic_write_json(HISTORY_PATH, data)
+                    return e
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def restore_history_entry(entry: dict) -> bool:
+    """Put back what delete_history_entry removed, in its place by time. The cap
+    still holds: False when newer dictations have pushed it out since."""
+    try:
+        with _HISTORY_LOCK:
+            data = _read_json(HISTORY_PATH, [])
+            if not isinstance(data, list):
+                data = []
+            if entry in data:
+                return True
+            i = len(data)
+            while i and isinstance(data[i - 1], dict) and (
+                    _history_ts(data[i - 1]) > _history_ts(entry)):
+                i -= 1
+            data.insert(i, entry)
+            data = data[-HISTORY_CAP:]
+            _atomic_write_json(HISTORY_PATH, data)
+            return entry in data
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _clean_usage_stats(data) -> dict:
@@ -6953,11 +7004,13 @@ def _build_main_menu(target):
          ours("Quit früt Flow", "quit:", "q"))
     menu("File",
          ours("Transcribe File…", "transcribeFile:", "o"),
-         ours("Teach a Word…", "teachWord:"), None,
+         ("Teach a Word…", "teachWord:", "t"), None,    # History adds its sentence
          ("Close", "performClose:", "w"))
     menu("Edit",
          ("Undo", "undo:", "z"), ("Redo", "redo:", "z", CMD | SHIFT), None,
-         ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"),
+         ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
+         ("Copy as Spoken", "copyAsSpoken:", "c", CMD | OPT),     # in History
+         ("Paste", "paste:", "v"),
          ("Delete", "delete:"), ("Select All", "selectAll:", "a"), None,
          ("Find", "findInWindow:", "f"))      # a window's delegate answers it
     window = menu("Window",
@@ -8694,135 +8747,302 @@ def _transcribe_controller_class():
     return _TRANSCRIBE_CTRL_CLASS
 
 
+_APP_ICONS = {}       # app name -> NSImage, or None when no such app was found
+_APP_PATHS = {}       # lower-case app name -> .app path, filled on the first miss
+
+
+def _app_icon_named(name):
+    """The real icon of an app, from the NAME history keeps for it (no bundle id
+    is stored). None when no app of that name is running or installed."""
+    if not name:
+        return None
+    if name in _APP_ICONS:
+        return _APP_ICONS[name]
+    icon = None
+    try:
+        import plistlib
+        from Cocoa import NSFileManager, NSWorkspace
+        ws = NSWorkspace.sharedWorkspace()
+        for a in ws.runningApplications():
+            if str(a.localizedName() or "") == name:
+                icon = a.icon()
+                break
+        if icon is None:
+            folders = [Path(p) for p in (
+                "/Applications", "/Applications/Utilities", "/System/Applications",
+                "/System/Applications/Utilities", "/System/Library/CoreServices")]
+            folders.append(Path.home() / "Applications")
+            path = next((str(p) for p in (f / f"{name}.app" for f in folders)
+                         if p.is_dir()), None) if "/" not in name else None
+            if path is None:
+                # The file can be named differently ("Code" is Visual Studio
+                # Code.app, and system apps have translated names), so look the
+                # name up in every app once: about 0.1 s, then remembered.
+                if not _APP_PATHS:
+                    fm = NSFileManager.defaultManager()
+                    for p in (p for f in folders for pat in ("*.app", "*/*.app")
+                              for p in f.glob(pat)):
+                        names = [fm.displayNameAtPath_(str(p))]
+                        try:
+                            with open(p / "Contents" / "Info.plist", "rb") as fh:
+                                info = plistlib.load(fh)
+                            names += [info.get("CFBundleDisplayName"),
+                                      info.get("CFBundleName")]
+                        except Exception:  # noqa: BLE001
+                            pass
+                        for n in names:
+                            if n:
+                                _APP_PATHS.setdefault(str(n).lower(), str(p))
+                path = _APP_PATHS.get(name.lower())
+            if path is not None:
+                # Safari in /Applications is a link, whose icon has an arrow.
+                icon = ws.iconForFile_(os.path.realpath(path))
+    except Exception:  # noqa: BLE001  an icon is decoration
+        icon = None
+    _APP_ICONS[name] = icon
+    return icon
+
+
 _HISTORY_CTRL_CLASS = None
 
 
 def _history_controller_class():
-    """Lazily build the History window controller: the last 10 dictations
-    (newest first) as a flat list in a flipped NSStackView — hairline separators,
-    a hover fill, and a Copy button only on the hovered row — grouped into
-    Today / Earlier. A toolbar carries the title, the lifetime stats line, a
-    search field and the Transcribe / Settings buttons. (Clearing the history
-    lives in Settings ▸ Privacy: destructive and rare, it has no business
-    beside a search field.) Empty / no-results states. Re-reads history.json on
-    every show(). Deferred AppKit import. Mirrors
-    _transcribe_controller_class's patterns."""
+    """Lazily build the History window controller: the app's home page, where you
+    come to get back something you said. The saved dictations, newest first, in a
+    native inset table grouped Today / Yesterday / Earlier, under a unified
+    toolbar with search. Every command on a dictation (Copy, Copy as Spoken,
+    Teach a Word…, Delete) is on its hover buttons, in its context menu and on
+    the keyboard; as the window's delegate the controller answers the main menu's
+    copy:, delete:, undo:, teachWord: and findInWindow:. Clearing everything
+    lives in Settings ▸ Privacy. Deferred AppKit import."""
     global _HISTORY_CTRL_CLASS
     if _HISTORY_CTRL_CLASS is not None:
         return _HISTORY_CTRL_CLASS
     import objc
     from Cocoa import (
-        NSObject, NSView, NSWindow, NSScrollView, NSStackView, NSTextField,
-        NSButton, NSImageView, NSApplication, NSTrackingArea,
-        NSMakeRect, NSMakeSize, NSMakePoint, NSOperationQueue, NSTimer,
-        NSApplicationActivationPolicyRegular,
+        NSObject, NSWindow, NSScrollView, NSStackView, NSTextField, NSTextView,
+        NSTableView, NSTableColumn, NSTableCellView, NSImageView, NSApplication,
+        NSTrackingArea, NSColor, NSDate, NSIndexSet, NSMenu, NSMenuItem, NSScreen,
+        NSToolbar, NSToolbarItem, NSSearchToolbarItem, NSWorkspace,
+        NSMakeRect, NSMakeSize, NSMakePoint, NSIntersectionRect,
+        NSOperationQueue, NSTimer, NSApplicationActivationPolicyRegular,
         NSWindowStyleMaskTitled, NSWindowStyleMaskClosable,
         NSWindowStyleMaskResizable, NSWindowStyleMaskMiniaturizable,
-        NSBackingStoreBuffered, NSViewWidthSizable, NSViewHeightSizable,
-        NSViewMinXMargin, NSViewMaxXMargin, NSViewMinYMargin, NSViewMaxYMargin,
-        NSTextAlignmentCenter,
+        NSWindowStyleMaskFullSizeContentView, NSBackingStoreBuffered,
+        NSEventTrackingRunLoopMode,
     )
-    # Layout constants that some pyobjc builds don't export by name (raw values
-    # are stable across macOS): stack orientation / distribution / alignment.
-    try:
-        from Cocoa import (
-            NSUserInterfaceLayoutOrientationVertical as _VERT,
-            NSStackViewDistributionFill as _FILL,
-            NSLayoutAttributeLeading as _ALIGN_LEADING,
-        )
-    except ImportError:  # pragma: no cover
-        _VERT, _FILL, _ALIGN_LEADING = 1, 0, 5
-    # Image scaling mode for the empty-state glyph (proportional up/down).
-    try:
-        from Cocoa import NSImageScaleProportionallyUpOrDown as _SCALE_FIT
-    except ImportError:  # pragma: no cover
-        _SCALE_FIT = 3
-    # Tracking-area option flags for the row hover.
-    try:
-        from Cocoa import (
-            NSTrackingMouseEnteredAndExited as _TR_ENTER_EXIT,
-            NSTrackingActiveAlways as _TR_ACTIVE_ALWAYS,
-            NSTrackingInVisibleRect as _TR_IN_VISIBLE,
-        )
-    except ImportError:  # pragma: no cover
-        _TR_ENTER_EXIT, _TR_ACTIVE_ALWAYS, _TR_IN_VISIBLE = 0x01, 0x80, 0x200
 
     G = _glass()
-    PAD = 16.0          # window inner padding
-    TOOLBAR_H = 88.0    # title + stats line · search · Transcribe · Settings
-    # A FRAME-placed label draws its text 2pt inside its frame; start those this
-    # much early so the glyphs — not the frame — sit on the 16pt line. (Auto
-    # Layout already aligns a label by its glyphs, so the rows need no offset.)
-    BEARING = 2.0
-    LINE_GAP = 3.5      # body line-height 1.46: 13pt text on 19pt lines
+    LINE_GAP = 3.0             # body text: 13pt on 19pt lines
+    ENTRY, GROUP, NOTICE, FOOTER = "entry", "group", "notice", "footer"
+    T_TRANSCRIBE, T_SETTINGS, T_SEARCH = "transcribe", "settings", "search"
+    NO_SELECTION = NSIndexSet.indexSet()
 
-    # Map a few common bundle/app names to an SF Symbol so the meta line can show
-    # a tiny glyph next to the app name (pure lookup; unknown -> just the name).
-    _APP_SYMBOLS = {
-        "safari": "safari", "google chrome": "globe", "chrome": "globe",
-        "arc": "globe", "firefox": "globe",
-        "mail": "envelope", "messages": "message", "notes": "note.text",
-        "slack": "number", "discord": "message", "telegram": "paperplane",
-        "notion": "doc.text", "obsidian": "doc.text",
-        "code": "chevron.left.forwardslash.chevron.right",
-        "visual studio code": "chevron.left.forwardslash.chevron.right",
-        "terminal": "terminal", "iterm2": "terminal", "iterm": "terminal",
-        "textedit": "doc.plaintext", "pages": "doc.richtext",
-        "finder": "folder", "reminders": "checklist", "calendar": "calendar",
-        "whatsapp": "message", "microsoft word": "doc.richtext",
-    }
+    def _on(*constraints):
+        for c in constraints:
+            c.setActive_(True)
 
-    def _app_symbol(name):
-        if not name:
-            return None
-        return _APP_SYMBOLS.get(str(name).strip().lower())
+    def _free(view):
+        view.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        return view
 
-    # A flipped document view so the stack lays out TOP-DOWN (AppKit's default
-    # origin is bottom-left); the newest row ends up at the top.
-    class _FlippedDoc(NSView):
-        def isFlipped(self):
-            return True
+    def _label(size=G.BODY, weight=G.REGULAR, color=G.TEXT_1, wraps=False):
+        f = (NSTextField.wrappingLabelWithString_("") if wraps
+             else NSTextField.labelWithString_(""))
+        f.setSelectable_(False)
+        f.setFont_(G.font(size, weight))
+        f.setTextColor_(color)
+        if not wraps:
+            f.setLineBreakMode_(4)                       # truncate the tail
+        return _free(f)
 
-    # One flat list row. Hovering fills the full row width and reveals the row's
-    # Copy button — a button visible on every row is twenty buttons competing
-    # with the text. A plain NSView subclass, retained as a subview, so there is
-    # no closure/lambda owner that could be GC'd out from under the run loop.
-    class _HistoryRow(NSView):
+    # Text selected inside a dictation is copied as plain words: this window's font
+    # and colour must not travel into an email.
+    class _HistoryFieldEditor(NSTextView):
+        def writablePasteboardTypes(self):
+            return ["NSStringPboardType"]        # NSTextView only knows the old name
+
+    class _HistoryTable(NSTableView):
+        def keyDown_(self, ev):
+            mods = int(ev.modifierFlags()) & (1 << 18 | 1 << 19 | 1 << 20)  # ⌃⌥⌘
+            ch = str(ev.charactersIgnoringModifiers() or "")
+            if mods or not self.delegate().handle_key(ch, ev.isARepeat()):
+                objc.super(_HistoryTable, self).keyDown_(ev)
+
+        def validateProposedFirstResponder_forEvent_(self, responder, ev):
+            # A click on a dictation's text selects its ROW (then ⌘C is Copy).
+            # mouseDown_ hands the text a drag; a right-click inside text that is
+            # already selected keeps the text's own menu.
+            if isinstance(responder, (NSTextField, NSTextView)):
+                return bool(isinstance(responder, NSTextView) and ev is not None
+                            and ev.type() == 3)          # right mouse down
+            return objc.super(
+                _HistoryTable, self).validateProposedFirstResponder_forEvent_(
+                    responder, ev)
+
+        def mouseDown_(self, ev):
+            body = self.delegate().body_at(ev)
+            if body is not None and ev.clickCount() == 1 and self._drags(ev):
+                self.deselectAll_(None)
+                body.mouseDown_(ev)                      # selects text
+                return
+            objc.super(_HistoryTable, self).mouseDown_(ev)
+
         @objc.python_method
-        def configure(self, highlight, copy_button):
-            self._highlight = highlight     # full-bleed fill, hidden until hover
-            self._copy = copy_button
+        def _drags(self, ev):
+            """True once the mouse has moved off a press, False if it was let go.
+            Leaves the mouse-up in the queue for whoever handles the press."""
+            a = ev.locationInWindow()
+            while True:
+                nxt = self.window().nextEventMatchingMask_untilDate_inMode_dequeue_(
+                    1 << 2 | 1 << 6, NSDate.distantFuture(),
+                    NSEventTrackingRunLoopMode, False)
+                if nxt is None or nxt.type() != 6:       # not a left drag
+                    return False
+                b = nxt.locationInWindow()
+                if abs(a.x - b.x) + abs(a.y - b.y) >= 4:
+                    return True
+                self.window().nextEventMatchingMask_(1 << 6)     # drop the jitter
+
+    class _HistoryCell(NSTableCellView):
+        """One dictation: its text, then a quiet line saying where and when it
+        went, with the Copy and More buttons at the end of that line. The buttons
+        show under the mouse and on the selected row."""
+
+        @objc.python_method
+        def build(self, ctrl):
+            self._ctrl, self._hover, self._copied = ctrl, False, False
+            body = self._body = _label(wraps=True)
+            body.setSelectable_(True)
+            # Without this, selecting the text hands it to the field editor as a
+            # plain string and the line spacing collapses under the cursor.
+            body.setAllowsEditingTextAttributes_(True)
+            self._icon = _free(NSImageView.alloc().init())
+            self._icon.setAccessibilityElement_(False)   # the name says it
+            self._app = _label(G.CAPTION, color=G.TEXT_2)
+            self._detail = _label(G.CAPTION, color=G.TEXT_2)
+            meta = self._meta = _free(NSStackView.stackViewWithViews_(
+                [self._icon, self._app, self._detail]))
+            meta.setSpacing_(5.0)
+            meta.setCustomSpacing_afterView_(3.0, self._app)
+            # The window sets the width (at priority 500): long words wrap and a
+            # long app name gives way before the time does.
+            for v, give in ((body, 250), (self._app, 200), (self._detail, 250)):
+                v.setContentCompressionResistancePriority_forOrientation_(give, 0)
+            self._copy = _free(G.icon_button("doc.on.doc", "Copy", ctrl, "copyRow:"))
+            self._more = _free(G.icon_button("ellipsis.circle", "More", ctrl,
+                                             "moreRow:"))
+            for v in (body, meta, self._copy, self._more):
+                self.addSubview_(v)
+            self.setTextField_(body)         # the lines between rows start here
+            _on(body.leadingAnchor().constraintEqualToAnchor_(self.leadingAnchor()),
+                body.trailingAnchor().constraintEqualToAnchor_(self.trailingAnchor()),
+                body.topAnchor().constraintEqualToAnchor_constant_(
+                    self.topAnchor(), 10.0),
+                self._icon.widthAnchor().constraintEqualToConstant_(16.0),
+                self._icon.heightAnchor().constraintEqualToConstant_(16.0),
+                meta.leadingAnchor().constraintEqualToAnchor_(self.leadingAnchor()),
+                meta.centerYAnchor().constraintEqualToAnchor_(
+                    self._copy.centerYAnchor()),
+                meta.trailingAnchor().constraintLessThanOrEqualToAnchor_constant_(
+                    self._copy.leadingAnchor(), -8.0),
+                self._copy.topAnchor().constraintEqualToAnchor_constant_(
+                    body.bottomAnchor(), 0.0),
+                self._copy.bottomAnchor().constraintEqualToAnchor_constant_(
+                    self.bottomAnchor(), -6.0),
+                self._more.centerYAnchor().constraintEqualToAnchor_(
+                    self._copy.centerYAnchor()),
+                self._more.leadingAnchor().constraintEqualToAnchor_constant_(
+                    self._copy.trailingAnchor(), 4.0),
+                self._more.trailingAnchor().constraintEqualToAnchor_constant_(
+                    self.trailingAnchor(), 4.0))
+            for b in (self._copy, self._more):
+                _on(b.widthAnchor().constraintEqualToConstant_(24.0),
+                    b.heightAnchor().constraintEqualToConstant_(24.0))
             return self
 
-        def updateTrackingAreas(self):
-            objc.super(_HistoryRow, self).updateTrackingAreas()
-            try:
-                for ta in list(self.trackingAreas()):
-                    self.removeTrackingArea_(ta)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                ta = NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
-                    self.bounds(),
-                    _TR_ENTER_EXIT | _TR_ACTIVE_ALWAYS | _TR_IN_VISIBLE,
-                    self, None)
-                self.addTrackingArea_(ta)
-            except Exception:  # noqa: BLE001
-                pass
-
-        def mouseEntered_(self, _ev):
-            self.set_hovered(True)
-
-        def mouseExited_(self, _ev):
-            self.set_hovered(False)
+        @objc.python_method
+        def fill(self, e, copied):
+            self._hover, self._copied = False, copied
+            G.text(self._body, str(e.get("text", "")), G.font(G.BODY), G.TEXT_1,
+                   line_spacing=LINE_GAP)
+            name = e.get("app") or ""
+            icon = _app_icon_named(name)
+            self._icon.setImage_(icon)
+            self._icon.setHidden_(icon is None)
+            self._app.setStringValue_(name)
+            self._app.setHidden_(not name)
+            self.fill_detail(e)
+            self.refresh()
 
         @objc.python_method
-        def set_hovered(self, on):
-            try:
-                self._highlight.setHidden_(not on)
-                self._copy.setHidden_(not on)
-            except Exception:  # noqa: BLE001
-                pass
+        def fill_detail(self, e):
+            """The words after the app name; the time in them grows old."""
+            bits = [relative_time(e.get("ts"))]
+            if not e.get("delivered", True):
+                bits.append("Copied, not pasted")
+            if e.get("original"):
+                bits.append("Rewritten")
+            text = " · ".join(b for b in bits if b)
+            self._detail.setStringValue_("· " + text if e.get("app") else text)
+            self._meta.setToolTip_(_details(e))
+
+        def setBackgroundStyle_(self, style):
+            objc.super(_HistoryCell, self).setBackgroundStyle_(style)
+            self.refresh()
+
+        @objc.python_method
+        def refresh(self):
+            """Which buttons show, and in what colour."""
+            row = self.superview()
+            lit = self.backgroundStyle() == 1            # on the accent colour
+            selected = bool(row is not None
+                            and row.respondsToSelector_("isSelected")
+                            and row.isSelected())
+            show = self._hover or selected or self._copied
+            white = NSColor.alternateSelectedControlTextColor()
+            self._copy.setImage_(_symbol_image(
+                "checkmark" if self._copied else "doc.on.doc", 13.0,
+                weight=G.SEMIBOLD if self._copied else None,
+                desc="Copied" if self._copied else "Copy"))
+            self._copy.setContentTintColor_(
+                white if lit else
+                NSColor.systemGreenColor() if self._copied else G.ICON)
+            self._more.setContentTintColor_(white if lit else G.ICON)
+            self._copy.setHidden_(not show)
+            self._more.setHidden_(not show)
+
+        def updateTrackingAreas(self):
+            objc.super(_HistoryCell, self).updateTrackingAreas()
+            for ta in list(self.trackingAreas()):
+                self.removeTrackingArea_(ta)
+            self.addTrackingArea_(
+                NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
+                    self.bounds(), 0x01 | 0x80 | 0x200,  # enter/exit, always, visible
+                    self, None))
+
+        def mouseEntered_(self, _ev):
+            self._ctrl.hover(self)
+
+        def mouseExited_(self, _ev):
+            if self._hover:
+                self._ctrl.hover(None)
+
+    def _details(e):
+        """The tooltip: exactly when, how long, and what was said if a writing
+        style changed it."""
+        n = int(e.get("words") or 0)
+        lines = ["1 word" if n == 1 else f"{n:,} words"]
+        if e.get("ts"):
+            from Cocoa import NSDateFormatter
+            lines.insert(0, str(
+                NSDateFormatter.localizedStringFromDate_dateStyle_timeStyle_(
+                    NSDate.dateWithTimeIntervalSince1970_(e["ts"]), 4, 1)))
+        said = e.get("original")
+        if said:
+            said = said if len(said) <= 600 else said[:600] + "…"
+            lines.append(f"\nA writing style rewrote this. You said:\n{said}")
+        return "\n".join(lines)
 
     class _HistoryController(NSObject):
         def initWithApp_(self, app):
@@ -8830,241 +9050,136 @@ def _history_controller_class():
             if self is None:
                 return None
             self._app = app
-            self._all = []        # history dicts, newest-first, cached per show()
-            self._rows = {}       # button tag -> row text (keeps Copy targets valid)
-            self._bodies = []     # body labels, for responsive re-wrap on resize
-            self._next_tag = 1
-            self._filter_timer = None   # debounce live search (coalesce keystrokes)
-            self._resize_timer = None   # coalesce live-drag resize re-layout
-            self._row_index = []        # [(entry key, row view, body label)]
+            self._all = []              # history dicts, newest first
+            self._rows = []             # [(key, kind, history dict or text)]
+            self._hovered = None        # the row view under the mouse
+            self._copied = None         # key of the row showing the checkmark
+            self._copied_timer = None
+            self._filter_timer = None   # live search, a moment after the last key
+            self._clears = _history_clears
+            self._editor = None         # plain-text field editor, made on first use
             self._build()
             return self
 
-        # ---- window construction -----------------------------------------
+        # ---- window --------------------------------------------------------
         @objc.python_method
         def _build(self):
-            style = (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
-                     | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
             win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-                NSMakeRect(0, 0, 560, 640), style, NSBackingStoreBuffered, False)
-            win.setTitle_("History — früt Flow")
-            win.setReleasedWhenClosed_(False)
-            win.setDelegate_(self)
-            # Wide enough that the toolbar's stats line clears the search field.
-            win.setMinSize_(NSMakeSize(460, 380))
-            G.dress_window(win)
-
-            frame = win.contentView().frame()
-            content = G.backing(frame)
-            win.setContentView_(content)
-            W = frame.size.width
-            H = frame.size.height
-            list_h = H - TOOLBAR_H
-
-            # --- toolbar: title + stats line · search · Transcribe · Settings ---
-            # 40pt of top padding clears the traffic lights; the title bar strip
-            # above it stays empty.
-            bar = NSView.alloc().initWithFrame_(
-                NSMakeRect(0, list_h, W, TOOLBAR_H))
-            bar.setAutoresizingMask_(NSViewWidthSizable | NSViewMinYMargin)
-            G.fill(bar, fill="TOOLBAR_FILL")
-            rule = G.hairline(NSMakeRect(0, 0, W, 1), "DIVIDER")
-            rule.setAutoresizingMask_(NSViewWidthSizable)
-            bar.addSubview_(rule)
-            content.addSubview_(bar)
-
-            BTN, GAP, SEARCH_W = 26.0, 10.0, 150.0
-            ctrl_y = 20.0
-            tools_w = SEARCH_W + GAP + BTN + GAP + BTN
-            tools_x = W - PAD - tools_w
-
-            title = NSTextField.labelWithString_("History")
-            title.setFont_(G.font(G.TITLE, G.SEMIBOLD))
-            title.setTextColor_(G.TEXT_1)
-            title.setFrame_(NSMakeRect(PAD - BEARING, 30, 160, G.LINE_H[G.TITLE]))
-            bar.addSubview_(title)
-
-            # "128 dictations · 3.4 hours saved": everything the old saved-time
-            # card and title-bar count pill said, in one quiet line.
-            stats = NSTextField.labelWithString_("")
-            stats.setFont_(G.font(G.CAPTION, G.REGULAR))
-            stats.setTextColor_(G.TEXT_3)
-            stats.setFrame_(NSMakeRect(PAD - BEARING, 14,
-                                       tools_x - GAP - (PAD - BEARING),
-                                       G.LINE_H[G.CAPTION]))
-            stats.setAutoresizingMask_(NSViewWidthSizable)
-            try:
-                stats.setLineBreakMode_(4)     # NSLineBreakByTruncatingTail
-            except Exception:  # noqa: BLE001
-                pass
-            bar.addSubview_(stats)
-            self._stats = stats
-
-            # The search field keeps AppKit's own magnifier, cancel button and
-            # editing behaviour; only its bezel is ours, so it matches the two
-            # icon buttons beside it.
-            sbox = NSView.alloc().initWithFrame_(
-                NSMakeRect(tools_x, ctrl_y, SEARCH_W, BTN))
-            sbox.setAutoresizingMask_(NSViewMinXMargin)
-            G.fill(sbox, "CONTROL_FILL", "RIM", G.R_CONTROL)
-            # We lay the magnifier and the text field out ourselves rather than use
-            # NSSearchField: on modern macOS its magnifier is an internal SUBVIEW
-            # whose position ignores the cell's rect overrides, so on a bezel-less
-            # field it draws on top of the text. Our own glyph + a plain field with
-            # fixed frames can't overlap. ICON_X..ICON_X+ICON_W is the magnifier;
-            # the field starts after it.
-            ICON_X, ICON_W = 8.0, 13.0
-            TEXT_X = ICON_X + ICON_W + 5.0        # 26: clears the magnifier
-            mag = NSImageView.alloc().initWithFrame_(
-                NSMakeRect(ICON_X, (BTN - ICON_W) / 2.0, ICON_W, ICON_W))
-            magimg = _phosphor_sf("magnifyingglass", "Search", point=ICON_W)
-            if magimg is not None:
-                mag.setImage_(magimg)
-                mag.setImageScaling_(_SCALE_FIT)
-                try:
-                    mag.setContentTintColor_(G.white(0.35))
-                except Exception:  # noqa: BLE001
-                    pass
-            sbox.addSubview_(mag)
-
-            search = NSTextField.alloc().initWithFrame_(
-                NSMakeRect(TEXT_X, 3, SEARCH_W - TEXT_X - 6, 19))
-            search.setFont_(G.font(G.SECONDARY, G.REGULAR))
-            search.setTextColor_(G.TEXT_1)
-            # A borderless field top-aligns its text, so a tall frame parks the
-            # text near the top of the box. Shrink the frame to one line's height
-            # (font metrics, not cellSize — that varies once a placeholder is set)
-            # and centre it on the box's mid-line, level with the glyph.
-            try:
-                _fnt = search.font()
-                _fh = round(_fnt.ascender() - _fnt.descender()) + 2.0
-            except Exception:  # noqa: BLE001
-                _fh = 16.0
-            search.setFrame_(NSMakeRect(
-                TEXT_X, (BTN - _fh) / 2.0, SEARCH_W - TEXT_X - 6, _fh))
-            try:
-                search.setBezeled_(False)
-                search.setBordered_(False)
-                search.setDrawsBackground_(False)
-                search.setFocusRingType_(1)    # NSFocusRingTypeNone
-                search.setEditable_(True)
-                search.setSelectable_(True)
-                search.cell().setScrollable_(True)   # keep on one line, scroll it
-                search.cell().setWraps_(False)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                from Cocoa import (NSAttributedString, NSFontAttributeName,
-                                   NSForegroundColorAttributeName)
-                search.setPlaceholderAttributedString_(
-                    NSAttributedString.alloc().initWithString_attributes_(
-                        "Search", {
-                            NSFontAttributeName: G.font(G.SECONDARY, G.REGULAR),
-                            NSForegroundColorAttributeName: G.white(0.35)}))
-            except Exception:  # noqa: BLE001
-                search.setPlaceholderString_("Search")
-            search.setDelegate_(self)                 # controlTextDidChange_ -> live filter
-            search.setTarget_(self)
-            search.setAction_("searchChanged:")
-            sbox.addSubview_(search)
-            bar.addSubview_(sbox)
-            self._search = search
-
-            for i, (symbol, action, tip) in enumerate((
-                    ("waveform", "openTranscribe:", "Transcribe Audio File…"),
-                    ("gearshape", "openSettings:", "Settings"))):
-                btn = G.quiet_button("", self, action, symbol=symbol,
-                                     symbol_pt=14.0)
-                btn.setFrame_(NSMakeRect(
-                    tools_x + SEARCH_W + GAP + i * (BTN + GAP), ctrl_y, BTN, BTN))
-                btn.setAutoresizingMask_(NSViewMinXMargin)
-                btn.setToolTip_(tip)
-                bar.addSubview_(btn)
-
-            # --- scroll view + flipped stack of rows ---------------------------
-            scroll = NSScrollView.alloc().initWithFrame_(
-                NSMakeRect(0, 0, W, list_h))
-            scroll.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
-            scroll.setHasVerticalScroller_(True)
-            scroll.setDrawsBackground_(False)
-            scroll.setBorderType_(0)            # NSNoBorder
-
-            doc = _FlippedDoc.alloc().initWithFrame_(NSMakeRect(0, 0, W, 10))
-            doc.setAutoresizingMask_(NSViewWidthSizable)
-
-            stack = NSStackView.alloc().initWithFrame_(NSMakeRect(0, 0, W, 10))
-            stack.setOrientation_(_VERT)
-            stack.setAlignment_(_ALIGN_LEADING)
-            stack.setDistribution_(_FILL)
-            stack.setSpacing_(0.0)              # rows carry their own padding
-            stack.setEdgeInsets_((0.0, 0.0, PAD, 0.0))   # top,left,bottom,right
-            stack.setTranslatesAutoresizingMaskIntoConstraints_(False)
-            doc.addSubview_(stack)
-            # Pin the stack to the flipped doc: full width, top-anchored. Its height
-            # is driven by the arranged rows (each sizes to its wrapped text).
-            stack.leadingAnchor().constraintEqualToAnchor_(doc.leadingAnchor()).setActive_(True)
-            stack.trailingAnchor().constraintEqualToAnchor_(doc.trailingAnchor()).setActive_(True)
-            stack.topAnchor().constraintEqualToAnchor_(doc.topAnchor()).setActive_(True)
-
-            scroll.setDocumentView_(doc)
-            content.addSubview_(scroll)
-            self._scroll = scroll
-            self._doc = doc
-            self._stack = stack
-
-            # Empty / no-results state: a bare glyph + title + body, centered in
-            # the list area; shown only when there are no rows.
-            empty = NSView.alloc().initWithFrame_(
-                NSMakeRect(0, 0, W, list_h))
-            empty.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
-            cy = list_h / 2
-            centered = (NSViewMinXMargin | NSViewMaxXMargin
-                        | NSViewMinYMargin | NSViewMaxYMargin)
-
-            micv = NSImageView.alloc().initWithFrame_(
-                NSMakeRect(W / 2 - 15, cy + 20, 30, 30))
-            micv.setAutoresizingMask_(centered)
-            micv.setImageScaling_(_SCALE_FIT)
-            micimg = _phosphor_sf(
-                "mic", "Dictations", point=30.0)
-            if micimg is not None:
-                micv.setImage_(micimg)
-                try:
-                    micv.setContentTintColor_(G.white(0.30))
-                except Exception:  # noqa: BLE001
-                    pass
-            empty.addSubview_(micv)
-
-            etitle = NSTextField.labelWithString_("No dictations yet")
-            etitle.setFont_(G.font(G.TITLE, G.SEMIBOLD))
-            etitle.setTextColor_(G.white(0.85))
-            etitle.setAlignment_(NSTextAlignmentCenter)
-            etitle.setFrame_(NSMakeRect(0, cy - 15, W, G.LINE_H[G.TITLE]))
-            etitle.setAutoresizingMask_(
-                NSViewWidthSizable | NSViewMinYMargin | NSViewMaxYMargin)
-            empty.addSubview_(etitle)
-            self._empty_title = etitle
-
-            ebody = NSTextField.wrappingLabelWithString_(
-                "Your dictations will appear here as you use früt Flow.")
-            ebody.setFont_(G.font(G.SECONDARY, G.REGULAR))
-            ebody.setTextColor_(G.TEXT_3)
-            ebody.setAlignment_(NSTextAlignmentCenter)
-            try:
-                ebody.cell().setTruncatesLastVisibleLine_(True)
-            except Exception:  # noqa: BLE001
-                pass
-            ebody.setFrame_(NSMakeRect(W / 2 - 130, cy - 54, 260, 34))
-            ebody.setAutoresizingMask_(centered)
-            empty.addSubview_(ebody)
-            self._empty_body = ebody
-
-            empty.setHidden_(True)
-            content.addSubview_(empty)
-            self._empty = empty
-
-            win.center()
+                NSMakeRect(0, 0, 620, 640),
+                NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
+                | NSWindowStyleMaskFullSizeContentView,
+                NSBackingStoreBuffered, False)
             self._win = win
+            win.setTitle_("History")
+            win.setReleasedWhenClosed_(False)
+            win.setMinSize_(NSMakeSize(420, 360))
+            win.setTabbingMode_(2)                       # no Show Tab Bar item
+            win.setDelegate_(self)
+            _apply_appearance(win)
+
+            self._search_item = NSSearchToolbarItem.alloc().initWithItemIdentifier_(
+                T_SEARCH)
+            search = self._search = self._search_item.searchField()
+            # Left alone it takes all the room and cuts the subtitle short.
+            _on(search.widthAnchor().constraintLessThanOrEqualToConstant_(180.0))
+            search.setDelegate_(self)            # controlTextDidChange_: live filter
+            search.setTarget_(self)              # Return and the ⓧ: at once
+            search.setAction_("searchChanged:")
+            search.setSendsWholeSearchString_(True)
+
+            bar = NSToolbar.alloc().initWithIdentifier_("frut.history")
+            bar.setDelegate_(self)
+            bar.setDisplayMode_(2)                       # icons only
+            bar.setAllowsUserCustomization_(False)
+            win.setToolbar_(bar)
+            win.setToolbarStyle_(3)                      # unified
+
+            table = self._table = _HistoryTable.alloc().initWithFrame_(
+                NSMakeRect(0, 0, 560, 600))
+            col = NSTableColumn.alloc().initWithIdentifier_("dictation")
+            col.setResizingMask_(1)                      # follows the window
+            table.addTableColumn_(col)
+            table.setHeaderView_(None)
+            table.setStyle_(2)                           # inset
+            table.setUsesAutomaticRowHeights_(True)
+            table.setRowHeight_(64.0)            # the guess for rows not seen yet
+            table.setIntercellSpacing_(NSMakeSize(0, 0))
+            table.setFloatsGroupRows_(False)
+            table.setAllowsTypeSelect_(False)
+            table.setGridStyleMask_(2)                   # lines between rows
+            table.setDataSource_(self)
+            table.setDelegate_(self)
+            table.setTarget_(self)
+            table.setDoubleAction_("copyDoubleClicked:")
+            table.setAccessibilityLabel_("Dictations")
+            menu = NSMenu.alloc().init()
+            menu.setDelegate_(self)              # filled for the row clicked
+            table.setMenu_(menu)
+
+            content = win.contentView()
+            scroll = self._scroll = NSScrollView.alloc().initWithFrame_(
+                content.bounds())
+            scroll.setAutoresizingMask_(2 | 16)          # width and height
+            scroll.setHasVerticalScroller_(True)
+            scroll.setDocumentView_(table)
+            content.addSubview_(scroll)
+            table.sizeLastColumnToFit()
+
+            self._build_empty(content)
+            win.setInitialFirstResponder_(table)
+            win.setAutorecalculatesKeyViewLoop_(True)
+            win.center()
+            win.setFrameAutosaveName_("frut.history")
+
+        @objc.python_method
+        def _build_empty(self, content):
+            """The centred message shown instead of rows. One view, re-worded."""
+            self._empty_icon = _free(NSImageView.alloc().init())
+            self._empty_icon.setContentTintColor_(G.TEXT_2)
+            self._empty_title = _label(G.TITLE, G.SEMIBOLD, wraps=True)
+            self._empty_body = _label(color=G.TEXT_2, wraps=True)
+            self._empty_button = _free(G.button("", self, "emptyAction:"))
+            box = self._empty = _free(NSStackView.stackViewWithViews_(
+                [self._empty_icon, self._empty_title, self._empty_body,
+                 self._empty_button]))
+            box.setOrientation_(1)
+            box.setSpacing_(6.0)
+            box.setCustomSpacing_afterView_(12.0, self._empty_icon)
+            box.setCustomSpacing_afterView_(16.0, self._empty_body)
+            for f in (self._empty_title, self._empty_body):
+                f.setAlignment_(1)                       # centred
+                f.setPreferredMaxLayoutWidth_(300.0)
+                _on(f.widthAnchor().constraintLessThanOrEqualToConstant_(300.0))
+            content.addSubview_(box)
+            safe = content.safeAreaLayoutGuide()
+            _on(box.centerXAnchor().constraintEqualToAnchor_(safe.centerXAnchor()),
+                box.centerYAnchor().constraintEqualToAnchor_(safe.centerYAnchor()))
+            box.setHidden_(True)
+
+        def toolbarDefaultItemIdentifiers_(self, _bar):
+            return ["NSToolbarFlexibleSpaceItem", T_TRANSCRIBE, T_SETTINGS, T_SEARCH]
+
+        def toolbarAllowedItemIdentifiers_(self, bar):
+            return self.toolbarDefaultItemIdentifiers_(bar)
+
+        def toolbar_itemForItemIdentifier_willBeInsertedIntoToolbar_(
+                self, _bar, ident, _inserted):
+            if ident == T_SEARCH:
+                return self._search_item
+            symbol, label, tip, action = {
+                T_TRANSCRIBE: ("waveform.badge.plus", "Transcribe File…",
+                               "Turn an audio file into text", "openTranscribe:"),
+                T_SETTINGS: ("gearshape", "Settings…", "Settings", "openSettings:"),
+            }[ident]
+            item = NSToolbarItem.alloc().initWithItemIdentifier_(ident)
+            item.setImage_(_symbol_image(symbol, 15.0, desc=label))
+            item.setLabel_(label)
+            item.setToolTip_(tip)
+            item.setBordered_(True)
+            item.setTarget_(self)
+            item.setAction_(action)
+            return item
 
         # ---- show / activation policy ------------------------------------
         @objc.python_method
@@ -9072,513 +9187,594 @@ def _history_controller_class():
             app = NSApplication.sharedApplication()
             app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
             app.activateIgnoringOtherApps_(True)
-            self._reload(keep_place=False)       # re-read history.json every show
-            self._win.makeKeyAndOrderFront_(None)
-            self._win.makeFirstResponder_(self._search)
+            win = self._win
+            opening = not (win.isVisible() or win.isMiniaturized())
+            if opening:
+                self._search.setStringValue_("")
+            self._reload(keep_place=not opening)     # re-reads history.json
+            if opening:
+                # The newest dictation is what people usually come back for: with
+                # it selected, Return or ⌘C is all it takes.
+                self._select(next(iter(self._entry_keys()), None))
+                self._keep_on_screen()
+            win.makeKeyAndOrderFront_(None)
+            if opening:
+                win.makeFirstResponder_(self._table)
+
+        @objc.python_method
+        def _keep_on_screen(self):
+            """The remembered frame can belong to a display that is gone: if the
+            title bar can't be reached, start again on the main screen."""
+            f = self._win.frame()
+            grip = NSMakeRect(f.origin.x, f.origin.y + f.size.height - 40.0,
+                              f.size.width, 40.0)
+            for s in NSScreen.screens():
+                seen = NSIntersectionRect(grip, s.visibleFrame()).size
+                if seen.width >= 120.0 and seen.height >= 20.0:
+                    return
+            screen = NSScreen.mainScreen()
+            if screen is not None:
+                room = screen.visibleFrame().size
+                self._win.setFrame_display_(
+                    NSMakeRect(0, 0, min(f.size.width, room.width),
+                               min(f.size.height, room.height)), False)
+            self._win.center()
+
+        def windowDidBecomeKey_(self, _note):
+            self._reload()          # "2 min ago" went stale while we were away
 
         def windowWillClose_(self, note):
-            # Kill any pending debounced work so a timer can't fire into a closed
-            # window (touching a torn-down view hierarchy).
-            self._cancel_timers()
+            # A timer must not fire into a closed window.
+            for t in (self._filter_timer, self._copied_timer):
+                if t is not None:
+                    t.invalidate()
+            self._filter_timer = self._copied_timer = self._copied = None
             # Defer one runloop turn so the closing window is no longer counted as
             # visible, then revert to Accessory ONLY if no other window remains.
             NSOperationQueue.mainQueue().addOperationWithBlock_(
                 lambda: _sync_activation_policy())
 
-        def windowDidResize_(self, note):
-            # Coalesce live-drag resize ticks: re-wrapping every row on each
-            # intermediate frame is janky, so run the re-fit once the drag settles.
-            if self._resize_timer is not None:
-                self._resize_timer.invalidate()
-            self._resize_timer = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
-                0.05, False, lambda _t: self._resize_doc())
-            _timer_in_common_modes(self._resize_timer)   # fire during the live resize too
-
-        @objc.python_method
-        def _cancel_timers(self):
-            for attr in ("_filter_timer", "_resize_timer"):
-                t = getattr(self, attr, None)
-                if t is not None:
-                    try:
-                        t.invalidate()
-                    except Exception:  # noqa: BLE001
-                        pass
-                    setattr(self, attr, None)
+        def windowWillReturnFieldEditor_toObject_(self, _win, client):
+            if not isinstance(client, NSTextField) or client == self._search:
+                return None
+            if self._editor is None:
+                self._editor = _HistoryFieldEditor.alloc().initWithFrame_(
+                    NSMakeRect(0, 0, 10, 10))
+                self._editor.setFieldEditor_(True)
+            return self._editor
 
         # ---- data -> rows ------------------------------------------------
         @objc.python_method
         def _reload(self, keep_place=True):
-            """Re-read history.json and rebuild. A new dictation finishing
-            while the window is open reloads it too: keep_place keeps the rows
-            the user was reading where they were (and any text they had
-            selected), instead of jumping to the top."""
-            place = sel = None
-            if keep_place:
-                place, sel = self._place_anchor(), self._selection_anchor()
-            self._all = load_history()           # newest-first, best-effort
-            self._update_stats_summary()
-            self._rebuild(str(self._search.stringValue() or ""))
-            if keep_place:
-                self._restore_place(place, sel)
+            """Re-read history.json. A dictation finishing while the window is
+            open reloads it too: keep_place leaves the rows being read, the
+            selection and any search where they were."""
+            place = self._place() if keep_place else None
+            self._all = load_history()
+            if self._clears != _history_clears:
+                # Clear History means gone: Undo must not bring a dictation back.
+                self._clears = _history_clears
+                self._win.undoManager().removeAllActionsWithTarget_(self)
+            self._update_subtitle()
+            self._apply()
+            if place is not None:
+                self._scroll_to(place)
+            elif not keep_place:
+                self._scroll_to(None)
 
         @objc.python_method
-        def _entry_key(self, e):
-            return (e.get("ts"), str(e.get("text", "")))
-
-        @objc.python_method
-        def _row_top(self, row):
-            """A row's top edge in the (flipped) document's coordinates."""
-            return row.convertRect_toView_(row.bounds(), self._doc).origin.y
-
-        @objc.python_method
-        def _place_anchor(self):
-            """(key of the first row in view, how far into it the view starts),
-            or None when the list is scrolled to the top — then the top is
-            where it should stay, so a new dictation shows up."""
-            try:
-                y = self._scroll.contentView().bounds().origin.y
-                if y <= 0.5:
-                    return None
-                for key, row, _body in self._row_index:
-                    top = self._row_top(row)
-                    if top + row.frame().size.height > y:
-                        return (key, y - top)
-            except Exception:  # noqa: BLE001
-                pass
-            return None
-
-        @objc.python_method
-        def _selection_anchor(self):
-            """(key, selected range) when the user has text selected in a row."""
-            try:
-                fr = self._win.firstResponder()
-                if fr is None or not fr.isKindOfClass_(
-                        objc.lookUpClass("NSTextView")) or not fr.isFieldEditor():
-                    return None
-                owner = fr.delegate()
-                for key, _row, body in self._row_index:
-                    if owner == body:
-                        return (key, fr.selectedRange())
-            except Exception:  # noqa: BLE001
-                pass
-            return None
-
-        @objc.python_method
-        def _restore_place(self, place, sel):
-            rows = {key: (row, body) for key, row, body in self._row_index}
-            try:
-                if place is not None and place[0] in rows:
-                    y = self._row_top(rows[place[0]][0]) + place[1]
-                    self._doc.scrollPoint_(NSMakePoint(0, max(0.0, y)))
-                if sel is not None and sel[0] in rows:
-                    body = rows[sel[0]][1]
-                    if self._win.makeFirstResponder_(body):
-                        ed = body.currentEditor()
-                        if ed is not None:
-                            ed.setSelectedRange_(sel[1])
-            except Exception:  # noqa: BLE001
-                pass
-
-        @objc.python_method
-        def _update_stats_summary(self):
-            """The toolbar's one stats line: lifetime dictations and time saved
-            (estimated against 40 WPM typing). Short on purpose — it shares its
-            row with the search field."""
-            try:
-                stats = load_usage_stats()
-                d = int(stats.get("dictations", 0))
-                d_label = "1 dictation" if d == 1 else f"{d:,} dictations"
-                self._stats.setStringValue_(
-                    f"{d_label} · {format_saved_hours(stats)} saved")
-            except Exception:  # noqa: BLE001
-                pass
-
-        @objc.python_method
-        def _is_today(self, ts):
-            """True iff `ts` (epoch) falls on the same local calendar day as now."""
-            try:
-                a = time.localtime()
-                b = time.localtime(float(ts))
-                return (a.tm_year, a.tm_yday) == (b.tm_year, b.tm_yday)
-            except Exception:  # noqa: BLE001
-                return False
-
-        @objc.python_method
-        def _section_header(self, title):
-            """A section label ('TODAY' / 'EARLIER'): small caps-style caption,
-            14pt above and 6pt below. Full-width, so it lays out like a row."""
-            box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 480, 34))
-            box.setTranslatesAutoresizingMaskIntoConstraints_(False)
-            lbl = NSTextField.labelWithString_("")
-            G.text(lbl, title.upper(), G.font(G.CAPTION, G.MEDIUM), G.white(0.38),
-                   tracking=0.05)
-            lbl.setTranslatesAutoresizingMaskIntoConstraints_(False)
-            box.addSubview_(lbl)
-            lbl.leadingAnchor().constraintEqualToAnchor_constant_(
-                box.leadingAnchor(), PAD).setActive_(True)
-            lbl.topAnchor().constraintEqualToAnchor_constant_(
-                box.topAnchor(), 14.0).setActive_(True)
-            lbl.bottomAnchor().constraintEqualToAnchor_constant_(
-                box.bottomAnchor(), -6.0).setActive_(True)
-            return box
-
-        @objc.python_method
-        def _rebuild(self, query):
-            """Tear down and repopulate the stack from self._all, filtered by
-            query and grouped Today / Earlier (newest-first within each group).
-            Rebuilding the whole stack is the simplest correct filter; at the
-            10-cap it is imperceptible."""
-            for v in list(self._stack.arrangedSubviews()):
-                self._stack.removeArrangedSubview_(v)
-                v.removeFromSuperview()
-            self._rows.clear()
-            self._bodies = []
-            self._row_index = []
-            self._next_tag = 1
-
-            q = query.strip().lower()
-            items = self._all
-            if q:
-                # Only what the row SHOWS: matching the hidden as-spoken words
-                # listed rows with no visible trace of the search term.
-                items = [e for e in items
-                         if q in str(e.get("text", "")).lower()
-                         or q in str(e.get("app") or "").lower()]
-
-            if not items:
-                # Empty (no history at all) vs no-results (search matched nothing).
-                if q:
-                    # Quote a long query shortened: the message has two lines.
-                    shown = query.strip()
-                    if len(shown) > 24:
-                        shown = shown[:23].rstrip() + "…"
-                    self._empty_title.setStringValue_("No matches")
-                    self._empty_body.setStringValue_(
-                        "No dictations match “%s”. Try a different search."
-                        % shown)
-                else:
-                    self._empty_title.setStringValue_("No dictations yet")
-                    self._empty_body.setStringValue_(
-                        "Your dictations will appear here as you use früt Flow.")
-                self._empty.setHidden_(False)
-                avail = self._scroll.contentSize()
-                self._doc.setFrameSize_(NSMakeSize(avail.width, avail.height))
-                return
-            self._empty.setHidden_(True)
-
-            # items are already newest-first; partition preserving order.
-            today = [e for e in items if self._is_today(e.get("ts"))]
-            earlier = [e for e in items if not self._is_today(e.get("ts"))]
-
-            def _add_full_width(view):
-                # Edge to edge: the hover fill runs the full width of the window,
-                # so each row carries its own 16pt side padding.
-                self._stack.addArrangedSubview_(view)
-                view.widthAnchor().constraintEqualToAnchor_(
-                    self._stack.widthAnchor()).setActive_(True)
-
-            for title, group in (("Today", today), ("Earlier", earlier)):
-                if not group:
-                    continue
-                _add_full_width(self._section_header(title))
-                for i, e in enumerate(group):
-                    # Hairlines separate rows; a group does not end on one.
-                    row = self._make_row(e, separator=i < len(group) - 1)
-                    _add_full_width(row)
-                    self._row_index.append(
-                        (self._entry_key(e), row, self._bodies[-1]))
-            self._resize_doc()
-            # A reload or a filter change should always show results from the top,
-            # not leave the flipped list parked in blank space where it was scrolled.
-            self._doc.scrollPoint_(NSMakePoint(0, 0))
-
-        @objc.python_method
-        def _resize_doc(self):
-            """Let Auto Layout size the stack, then match the flipped doc height to
-            it so the scroller reflects real content height. Re-wraps body labels
-            to the current width first (so they report a correct multi-line height)."""
-            self._stack.layoutSubtreeIfNeeded()
-            for b in self._bodies:
-                w = b.frame().size.width
-                if w > 1:
-                    b.setPreferredMaxLayoutWidth_(w)
-            self._stack.layoutSubtreeIfNeeded()
-            h = self._stack.fittingSize().height
-            avail = self._scroll.contentSize()
-            self._doc.setFrameSize_(NSMakeSize(avail.width, max(h, avail.height)))
-
-        @objc.python_method
-        def _make_row(self, entry, separator=True):
-            """One flat list row: wrapping+selectable body text, a meta line
-            (relative time · N words · app-with-glyph · 'clipboard only' ·
-            'as spoken') and an icon-only Copy button that appears on hover. No
-            fill, no rim, no shadow — a hairline below it, inset to the text.
-            Auto Layout sizes the row to its text. The buttons target `self` (the
-            retained controller); the row text is stashed in self._rows[tag] — so
-            there is NO per-row objc object that could be GC'd out from under the
-            run loop."""
-            text = str(entry.get("text", ""))
-            app_name = entry.get("app")
-            words = int(entry.get("words") or len(text.split()))
-            when = relative_time(entry.get("ts"))
-            delivered = bool(entry.get("delivered", True))
-
-            row = _HistoryRow.alloc().initWithFrame_(NSMakeRect(0, 0, 480, 60))
-            row.setTranslatesAutoresizingMaskIntoConstraints_(False)
-
-            def _pin(view, edges=("leading", "trailing", "top", "bottom")):
-                for edge in edges:
-                    anchor = edge + "Anchor"
-                    getattr(view, anchor)().constraintEqualToAnchor_(
-                        getattr(row, anchor)()).setActive_(True)
-
-            highlight = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 480, 60))
-            highlight.setTranslatesAutoresizingMaskIntoConstraints_(False)
-            G.fill(highlight, fill="ROW_HOVER")
-            highlight.setHidden_(True)
-            row.addSubview_(highlight)
-            _pin(highlight)
-
-            # Body: wrapping, selectable dictation text. Both horizontal edges are
-            # pinned, so the label wraps to that width and self-sizes its height.
-            body = NSTextField.wrappingLabelWithString_("")
-            G.text(body, text, G.font(G.BODY, G.REGULAR), G.TEXT_1,
-                   line_spacing=LINE_GAP)
-            body.setSelectable_(True)
-            # Without this, selecting the text hands it to the field editor as a
-            # plain string and the line spacing collapses under the cursor.
-            body.setAllowsEditingTextAttributes_(True)
-            body.setTranslatesAutoresizingMaskIntoConstraints_(False)
-            row.addSubview_(body)
-            self._bodies.append(body)
-
-            # Copy button — icon-only, top-right, hidden until the row is hovered.
-            # Target = controller; identity via tag.
-            tag = self._next_tag
-            self._next_tag += 1
-            self._rows[tag] = text
-            cimg = _phosphor_sf(
-                "doc.on.doc", "Copy", point=13.0)
-            if cimg is not None:
-                copy = NSButton.buttonWithImage_target_action_(cimg, self, "copyCard:")
-            else:
-                copy = NSButton.buttonWithTitle_target_action_("Copy", self, "copyCard:")
-                copy.setFont_(G.font(G.CAPTION, G.REGULAR))
-            copy.setTag_(tag)
-            copy.setBordered_(False)
-            copy.setToolTip_("Copy")
-            try:
-                copy.setContentTintColor_(G.white(0.70))
-            except Exception:  # noqa: BLE001
-                pass
-            G.fill(copy, fill="SELECTED_FILL", radius=G.R_CONTROL)
-            copy.setHidden_(True)
-            copy.setTranslatesAutoresizingMaskIntoConstraints_(False)
-            row.addSubview_(copy)
-            row.configure(highlight, copy)
-
-            # Meta line: relative time · N words · <glyph> app (· clipboard only)
-            # (· as spoken). A small horizontal stack, so the optional pieces lay
-            # out cleanly. It is metadata: one size, one grey, no badges.
-            from Cocoa import NSStackView as _HStack
-            try:
-                from Cocoa import (
-                    NSUserInterfaceLayoutOrientationHorizontal as _HORIZ,
-                    NSLayoutAttributeCenterY as _ALIGN_CY,
-                )
-            except ImportError:  # pragma: no cover
-                _HORIZ, _ALIGN_CY = 0, 9
-            meta = _HStack.alloc().initWithFrame_(NSMakeRect(0, 0, 300, 14))
-            meta.setOrientation_(_HORIZ)
-            try:
-                meta.setAlignment_(_ALIGN_CY)
-            except Exception:  # noqa: BLE001
-                pass
-            meta.setSpacing_(5.0)       # + the separator dot's own side bearings
-            meta.setTranslatesAutoresizingMaskIntoConstraints_(False)
-
-            def _meta_label(s, color=G.TEXT_3):
-                lbl = NSTextField.labelWithString_(s)
-                lbl.setFont_(G.font(G.CAPTION, G.REGULAR))
-                lbl.setTextColor_(color)
-                return lbl
-
-            def _dot():
-                meta.addArrangedSubview_(_meta_label("·", G.white(0.22)))
-
-            if when:
-                meta.addArrangedSubview_(_meta_label(when))
-                _dot()
-            meta.addArrangedSubview_(
-                _meta_label("1 word" if words == 1 else "%d words" % words))
-            if app_name:
-                _dot()
-                sym = _app_symbol(app_name)
-                if sym:
-                    aimg = _phosphor_sf(
-                        sym, str(app_name), point=11.0)
-                    if aimg is not None:
-                        av = NSImageView.alloc().initWithFrame_(
-                            NSMakeRect(0, 0, 11, 11))
-                        av.setImage_(aimg)
-                        try:
-                            av.setContentTintColor_(G.TEXT_3)
-                        except Exception:  # noqa: BLE001
-                            pass
-                        meta.addArrangedSubview_(av)
-                meta.addArrangedSubview_(_meta_label(str(app_name)))
-            if not delivered:
-                _dot()
-                meta.addArrangedSubview_(
-                    _meta_label("clipboard only", G.white(0.34)))
-            original = entry.get("original")
-            if isinstance(original, str) and original.strip():
-                # A writing style rewrote this one. Keep the words as spoken one
-                # click away: hover to read them, click to copy them.
-                otag = self._next_tag
-                self._next_tag += 1
-                self._rows[otag] = original
-                _dot()
-                spoken = NSButton.buttonWithTitle_target_action_(
-                    "as spoken", self, "copyOriginal:")
-                spoken.setTag_(otag)
-                spoken.setBordered_(False)
-                spoken.setFont_(G.font(G.CAPTION, G.REGULAR))
-                try:
-                    spoken.setContentTintColor_(G.TEXT_2)
-                except Exception:  # noqa: BLE001
-                    pass
-                self._set_spoken_title(spoken, "as spoken")
-                spoken.setToolTip_(
-                    "Rewritten by a writing style. As you said it (click to copy):"
-                    "\n\n" + (original if len(original) <= 600
-                              else original[:600] + "…"))
-                meta.addArrangedSubview_(spoken)
-            row.addSubview_(meta)
-
-            # --- Auto Layout: 12pt above and below, 16pt sides; the body stops
-            # 40pt short of the right padding so it never runs under Copy.
-            copy.topAnchor().constraintEqualToAnchor_constant_(
-                row.topAnchor(), 11.0).setActive_(True)
-            copy.trailingAnchor().constraintEqualToAnchor_constant_(
-                row.trailingAnchor(), -12.0).setActive_(True)
-            copy.widthAnchor().constraintEqualToConstant_(24.0).setActive_(True)
-            copy.heightAnchor().constraintEqualToConstant_(24.0).setActive_(True)
-
-            body.leadingAnchor().constraintEqualToAnchor_constant_(
-                row.leadingAnchor(), PAD).setActive_(True)
-            # Line spacing falls BELOW each line (the last one too), where CSS
-            # line-height splits it: shift the text down by half of it.
-            body.topAnchor().constraintEqualToAnchor_constant_(
-                row.topAnchor(), 12.0 + LINE_GAP / 2.0).setActive_(True)
-            body.trailingAnchor().constraintEqualToAnchor_constant_(
-                row.trailingAnchor(), -(PAD + 40.0)).setActive_(True)
-
-            meta.leadingAnchor().constraintEqualToAnchor_(body.leadingAnchor()).setActive_(True)
-            meta.trailingAnchor().constraintLessThanOrEqualToAnchor_constant_(
-                row.trailingAnchor(), -PAD).setActive_(True)
-            meta.topAnchor().constraintEqualToAnchor_constant_(
-                body.bottomAnchor(), 6.0 - LINE_GAP / 2.0).setActive_(True)
-            meta.bottomAnchor().constraintEqualToAnchor_constant_(
-                row.bottomAnchor(), -12.0).setActive_(True)
-
-            if separator:
-                rule = G.hairline(NSMakeRect(0, 0, 480, 1))
-                rule.setTranslatesAutoresizingMaskIntoConstraints_(False)
-                row.addSubview_(rule)
-                rule.leadingAnchor().constraintEqualToAnchor_constant_(
-                    row.leadingAnchor(), PAD).setActive_(True)
-                _pin(rule, ("trailing", "bottom"))
-                rule.heightAnchor().constraintEqualToConstant_(1.0).setActive_(True)
-            return row
-
-        # ---- actions (Obj-C selectors — names match the action strings) --
-        def searchChanged_(self, sender):
-            # Return / search-commit: filter immediately, cancelling any pending
-            # debounced rebuild so the two paths can't both fire.
+        def _rebuild(self):
+            """Apply what is typed in the search field, showing the top."""
             if self._filter_timer is not None:
                 self._filter_timer.invalidate()
                 self._filter_timer = None
-            self._rebuild(str(sender.stringValue() or ""))
+            self._apply()
+            self._scroll_to(None)
 
-        def controlTextDidChange_(self, note):
-            # Debounce live typing: rebuilding the whole list on every keystroke
-            # stutters the field, so coalesce to one rebuild ~0.12s after
-            # the last keypress. searchChanged_ (Return) remains the immediate path.
+        @objc.python_method
+        def _update_subtitle(self):
+            """Lifetime dictations and time saved (against typing at 40 WPM)."""
+            stats = load_usage_stats()
+            d = int(stats.get("dictations", 0))
+            line = "1 dictation" if d == 1 else f"{d:,} dictations"
+            saved = format_saved_hours(stats)
+            if not saved.startswith("0.0 "):
+                line += f" · {saved} saved"
+            self._win.setSubtitle_(line if d else "")
+
+        @objc.python_method
+        def _history_off(self):
+            return not self._app.cfg.get("history_enabled", True)
+
+        @objc.python_method
+        def _section(self, ts):
+            from datetime import date
+            days = (date.today() - date.fromtimestamp(ts)).days
+            return "Today" if days < 1 else "Yesterday" if days == 1 else "Earlier"
+
+        @objc.python_method
+        def _wanted_rows(self):
+            """[(key, kind, payload)] for the current search. A key says which
+            dictation a row is: its position changes under it."""
+            q = str(self._search.stringValue() or "").strip().lower()
+            # Only what the row SHOWS: matching the hidden as-spoken words listed
+            # rows with no visible trace of the search term.
+            items = [e for e in self._all if not q or q in e["text"].lower()
+                     or q in (e.get("app") or "").lower()]
+            rows = []
+            if items and self._history_off():
+                rows.append((NOTICE, NOTICE, None))
+            section = None
+            for e in items:
+                name = self._section(e["ts"])
+                if name != section:
+                    section = name
+                    rows.append((name, GROUP, name))
+                rows.append(((e["ts"], e["text"]), ENTRY, e))
+            if items and not q and len(self._all) >= HISTORY_CAP:
+                rows.append((FOOTER, FOOTER, None))
+            return rows
+
+        @objc.python_method
+        def _apply(self):
+            """Make the table show _wanted_rows, keeping what is selected."""
+            table, marked = self._table, self._marked_text()
+            old, new = [r[0] for r in self._rows], self._wanted_rows()
+            keys, selected = [r[0] for r in new], self._selected_key()
+            self._rows, has = new, set(keys)
+            gone = [i for i, k in enumerate(old) if k not in has]
+            if keys == [k for k in old if k in has]:
+                if gone:                         # only deletions: close the gap
+                    rows = NSIndexSet.indexSet().mutableCopy()
+                    for i in gone:
+                        rows.addIndex_(i)
+                    calm = (NSWorkspace.sharedWorkspace()
+                            .accessibilityDisplayShouldReduceMotion())
+                    table.removeRowsAtIndexes_withAnimation_(
+                        rows, 0 if calm else 1 | 16)     # fade, slide up
+            else:
+                # Not insertRows: with automatic row heights AppKit trips over
+                # itself there ("reentrant operation … will become an assert").
+                table.reloadData()
+                self._select(selected)
+                self._mark_text(marked)
+            for i, cell in self._cells():
+                cell.fill_detail(new[i][2])
+            self._show_empty()
+
+        @objc.python_method
+        def _show_empty(self):
+            q = str(self._search.stringValue() or "").strip()
+            self._empty.setHidden_(bool(self._rows))
+            if self._rows:
+                return
+            button = ""
+            if self._all:
+                q = q if len(q) <= 24 else q[:23].rstrip() + "…"
+                symbol, title = "magnifyingglass", f"No Results for “{q}”"
+                body = "Try another word, or the name of an app."
+                if len(self._all) >= HISTORY_CAP:
+                    body += f"\nfrüt Flow keeps your last {HISTORY_CAP} dictations."
+                button = "Clear Search"
+            elif self._history_off():
+                symbol, title = "clock.arrow.circlepath", "History Is Off"
+                body = ("What you say isn’t being saved.\n"
+                        "Turn on history to find your dictations here.")
+                button = "Open Privacy Settings"
+            else:
+                symbol, title = "waveform", "No Dictations Yet"
+                key = _hotkey_display_name(
+                    getattr(self._app, "hotkey_name", None) or "alt_r")
+                hold = self._app.cfg.get("mode", "hold") == "hold"
+                body = (f"Hold {key} and speak." if hold else
+                        f"Tap {key}, speak, then tap it again.")
+                body += "\nWhat you say will show up here."
+            self._empty_icon.setImage_(_symbol_image(symbol, 36.0))
+            self._empty_title.setStringValue_(title)
+            self._empty_body.setStringValue_(body)
+            self._empty_button.setTitle_(button)
+            self._empty_button.setHidden_(not button)
+
+        # ---- place and selection -----------------------------------------
+        @objc.python_method
+        def _top(self):
+            """The document y at the top of the view, below the toolbar (the list
+            scrolls under it)."""
+            return (self._scroll.contentView().bounds().origin.y
+                    + self._scroll.contentInsets().top)
+
+        @objc.python_method
+        def _place(self):
+            """(key of the first dictation in view, how far into it the view
+            starts), or None at the top: there a new dictation should show up."""
+            y = self._top()
+            if y <= 0.5:
+                return None
+            for i, (key, kind, _e) in enumerate(self._rows):
+                r = self._table.rectOfRow_(i)
+                if kind == ENTRY and r.origin.y + r.size.height > y:
+                    return key, y - r.origin.y
+            return None
+
+        @objc.python_method
+        def _scroll_to(self, place):
+            clip, inset = self._scroll.contentView(), self._scroll.contentInsets().top
+            row = self._row_of(place[0]) if place else -1
+            # A row has a guessed height until it is seen or asked for: ask for the
+            # ones above, and aim again once those below have been laid out.
+            for i in range(row):
+                self._table.rectOfRow_(i)
+            for _ in range(4):
+                y = (self._table.rectOfRow_(row).origin.y + place[1]
+                     if row >= 0 else 0.0)
+                if abs(self._top() - y) < 0.5:
+                    return
+                clip.scrollToPoint_(clip.constrainBoundsRect_(NSMakeRect(
+                    0, y - inset, *clip.bounds().size)).origin)
+                self._scroll.reflectScrolledClipView_(clip)
+                self._table.layoutSubtreeIfNeeded()
+
+        @objc.python_method
+        def _row_of(self, key):
+            return next((i for i, r in enumerate(self._rows)
+                         if r[0] == key and r[1] == ENTRY), -1)
+
+        @objc.python_method
+        def _entry_keys(self):
+            return [k for k, kind, _e in self._rows if kind == ENTRY]
+
+        @objc.python_method
+        def _selected_key(self):
+            i = self._table.selectedRow()
+            return self._rows[i][0] if 0 <= i < len(self._rows) else None
+
+        @objc.python_method
+        def _select(self, key):
+            i = self._row_of(key)
+            self._table.selectRowIndexes_byExtendingSelection_(
+                NSIndexSet.indexSetWithIndex_(i) if i >= 0 else NO_SELECTION, False)
+
+        @objc.python_method
+        def hover(self, cell):
+            """At most one row is under the mouse: scrolling can swallow the
+            "exited" of the last one."""
+            was, self._hovered = self._hovered, cell
+            for c, on in ((was, False), (cell, True)):
+                if c is not None:
+                    c._hover = on
+                    c.refresh()
+
+        @objc.python_method
+        def _marked_text(self):
+            """(key, range) of the words selected inside a dictation, or None."""
+            ed = self._editor
+            if ed is not None and self._win.firstResponder() == ed:
+                for i, cell in self._cells():
+                    if cell._body == ed.delegate():
+                        return self._rows[i][0], ed.selectedRange()
+            return None
+
+        @objc.python_method
+        def _mark_text(self, marked):
+            i = self._row_of(marked[0]) if marked else -1
+            if i >= 0:
+                cell = self._table.viewAtColumn_row_makeIfNecessary_(0, i, True)
+                cell._body.selectText_(None)
+                self._editor.setSelectedRange_(marked[1])
+
+        @objc.python_method
+        def _cells(self):
+            """[(row, dictation view)] of the rows that have a view right now."""
+            out = []
+            for i in range(len(self._rows)):
+                if self._rows[i][1] == ENTRY:
+                    v = self._table.viewAtColumn_row_makeIfNecessary_(0, i, False)
+                    if v is not None:
+                        out.append((i, v))
+            return out
+
+        # ---- table ---------------------------------------------------------
+        def numberOfRowsInTableView_(self, _table):
+            return len(self._rows)
+
+        def tableView_isGroupRow_(self, _table, i):
+            return self._rows[i][1] == GROUP
+
+        def tableView_shouldSelectRow_(self, _table, i):
+            return self._rows[i][1] == ENTRY
+
+        def tableView_didAddRowView_forRow_(self, _table, view, _i):
+            for cell in view.subviews():
+                if isinstance(cell, _HistoryCell):
+                    cell.refresh()               # now it knows if it is selected
+
+        def tableViewSelectionDidChange_(self, _note):
+            for _i, cell in self._cells():
+                cell.refresh()
+
+        def tableView_viewForTableColumn_row_(self, table, _col, i):
+            key, kind, e = self._rows[i]
+            v = table.makeViewWithIdentifier_owner_(kind, None)
+            if v is None:
+                v = (_HistoryCell.alloc().init().build(self) if kind == ENTRY
+                     else self._plain_cell(kind))
+                v.setIdentifier_(kind)
+            if kind == ENTRY:
+                v.fill(e, copied=key == self._copied)
+            elif kind == GROUP:
+                v.textField().setStringValue_(e)
+            return v
+
+        @objc.python_method
+        def _plain_cell(self, kind):
+            """A section title, the "History is off" notice, or the last line."""
+            v = NSTableCellView.alloc().init()
+            # AppKit adds its own space above a group row.
+            top, bottom = {GROUP: (2.0, 4.0), NOTICE: (12.0, 12.0),
+                           FOOTER: (14.0, 16.0)}[kind]
+            if kind == GROUP:
+                f = _label(weight=G.SEMIBOLD, color=G.TEXT_2)
+            else:
+                f = _label(G.CAPTION if kind == FOOTER else G.BODY,
+                           color=G.TEXT_2, wraps=True)
+                f.setStringValue_(
+                    f"früt Flow keeps your last {HISTORY_CAP} dictations."
+                    if kind == FOOTER else
+                    "History is off. New dictations aren’t saved here.")
+            v.addSubview_(f)
+            v.setTextField_(f)
+            _on(f.leadingAnchor().constraintEqualToAnchor_(v.leadingAnchor()),
+                f.topAnchor().constraintEqualToAnchor_constant_(v.topAnchor(), top),
+                f.bottomAnchor().constraintEqualToAnchor_constant_(
+                    v.bottomAnchor(), -bottom))
+            end = v.trailingAnchor()
+            if kind == FOOTER:
+                f.setAlignment_(1)
+            elif kind == NOTICE:
+                b = _free(G.button("Open Privacy Settings", self, "openPrivacy:"))
+                b.setContentHuggingPriority_forOrientation_(750, 0)  # text stretches
+                v.addSubview_(b)
+                _on(b.trailingAnchor().constraintEqualToAnchor_(end),
+                    b.centerYAnchor().constraintEqualToAnchor_(f.centerYAnchor()))
+                end = b.leadingAnchor()
+            _on(f.trailingAnchor().constraintEqualToAnchor_constant_(
+                end, -12.0 if kind == NOTICE else 0.0))
+            return v
+
+        @objc.python_method
+        def body_at(self, ev):
+            """The dictation text under a mouse event, or None."""
+            p = self._table.convertPoint_fromView_(ev.locationInWindow(), None)
+            i = self._table.rowAtPoint_(p)
+            for row, cell in self._cells():
+                if row == i:
+                    b = cell._body
+                    q = b.convertPoint_fromView_(ev.locationInWindow(), None)
+                    return b if b.mouse_inRect_(q, b.bounds()) else None
+            return None
+
+        # ---- keyboard and menus --------------------------------------------
+        @objc.python_method
+        def handle_key(self, ch, held=False):
+            """A plain key pressed in the list. False: not one of ours."""
+            if ch == "\x1b" and self._search.stringValue():
+                self.clearSearch_(None)
+                return True
+            act = {"\r": self.copy_, "\x03": self.copy_, "\x7f": self.delete_,
+                   "\uf728": self.delete_}.get(ch)      # Return, Enter, ⌫, ⌦
+            if act is None or self._selected_key() is None:
+                return False
+            if not held:                 # ⌫ held down must not empty the list
+                act(None)
+            return True
+
+        def validateMenuItem_(self, item):
+            action = item.action()
+            action = action.decode() if isinstance(action, bytes) else str(action)
+            if action in ("copy:", "delete:"):
+                return self._selected_key() is not None
+            if action == "copyAsSpoken:":
+                e = self._entry(self._selected_key())
+                return bool(e and e.get("original"))
+            return True
+
+        def copy_(self, _sender):
+            self._copy(self._selected_key())
+
+        def copyAsSpoken_(self, _sender):
+            self._copy(self._selected_key(), "original")
+
+        def delete_(self, _sender):
+            self._delete(self._selected_key())
+
+        def teachWord_(self, _sender):
+            self._teach(self._selected_key())
+
+        def findInWindow_(self, _sender):
+            # In a narrow window this also unfolds the field. (Not
+            # beginSearchInteraction: it takes the focus a quarter second later.)
+            self._win.makeFirstResponder_(self._search)
+
+        def menuNeedsUpdate_(self, menu):
+            """The context menu, for the row that was right-clicked."""
+            i = self._table.clickedRow()
+            menu.removeAllItems()
+            if 0 <= i < len(self._rows) and self._rows[i][1] == ENTRY:
+                self._fill_menu(menu, self._rows[i][0])
+
+        @objc.python_method
+        def _fill_menu(self, menu, key):
+            e = self._entry(key)
+            if e is None:
+                return
+            for title, action in (("Copy", "menuCopy:"),
+                                  ("Copy as Spoken", "menuCopyAsSpoken:"),
+                                  ("Teach a Word…", "menuTeach:"),
+                                  (None, None),
+                                  ("Delete", "menuDelete:")):
+                if title is None:
+                    menu.addItem_(NSMenuItem.separatorItem())
+                elif action != "menuCopyAsSpoken:" or e.get("original"):
+                    item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                        title, action, "")
+                    item.setTarget_(self)
+                    item.setRepresentedObject_(key)
+                    menu.addItem_(item)
+
+        def menuCopy_(self, item):
+            self._copy(item.representedObject())
+
+        def menuCopyAsSpoken_(self, item):
+            self._copy(item.representedObject(), "original")
+
+        def menuTeach_(self, item):
+            self._teach(item.representedObject())
+
+        def menuDelete_(self, item):
+            self._delete(item.representedObject())
+
+        def copyDoubleClicked_(self, table):
+            i = table.clickedRow()
+            if 0 <= i < len(self._rows) and self._rows[i][1] == ENTRY:
+                self._copy(self._rows[i][0])
+
+        def copyRow_(self, button):
+            self._copy(self._rows[self._table.rowForView_(button)][0])
+
+        def moreRow_(self, button):
+            menu = NSMenu.alloc().init()
+            self._fill_menu(menu, self._rows[self._table.rowForView_(button)][0])
+            menu.popUpMenuPositioningItem_atLocation_inView_(
+                None, NSMakePoint(0, button.bounds().size.height + 4.0), button)
+
+        # ---- what the commands do --------------------------------------------
+        @objc.python_method
+        def _entry(self, key):
+            return next((e for k, _kind, e in self._rows if k == key and e), None)
+
+        @objc.python_method
+        def _copy(self, key, what="text"):
+            e = self._entry(key)
+            if e is None or not e.get(what):
+                return
+            _clip_set(e[what])
+            self._show_copied(key)
+            if self._copied_timer is not None:
+                self._copied_timer.invalidate()
+            self._copied_timer = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
+                1.2, False, lambda _t: self._show_copied(None))
+            try:
+                from Cocoa import (NSAccessibilityPostNotificationWithUserInfo,
+                                   NSAccessibilityAnnouncementRequestedNotification,
+                                   NSAccessibilityAnnouncementKey)
+                NSAccessibilityPostNotificationWithUserInfo(
+                    self._win, NSAccessibilityAnnouncementRequestedNotification,
+                    {NSAccessibilityAnnouncementKey: "Copied"})
+            except Exception:  # noqa: BLE001
+                pass
+
+        @objc.python_method
+        def _show_copied(self, key):
+            """Turn the Copy button of one row into a checkmark (None: back)."""
+            self._copied = key
+            for i, cell in self._cells():
+                cell._copied = key is not None and self._rows[i][0] == key
+                cell.refresh()
+
+        @objc.python_method
+        def _teach(self, key):
+            e = self._entry(key) or {}
+            self._app._show_teach_window(sentence=e.get("text", ""),
+                                         app=e.get("app") or "")
+
+        @objc.python_method
+        def _delete(self, key):
+            """Delete one dictation at once; ⌘Z puts it back."""
+            if self._entry(key) is None:
+                return
+            keys, selected = self._entry_keys(), self._selected_key() == key
+            at = keys.index(key)
+            near = (keys[at + 1:] or keys[:at][-1:] or [None])[0]
+            gone = delete_history_entry(*key)
+            if gone is not None:
+                undo = self._win.undoManager()
+                undo.registerUndoWithTarget_selector_object_(self, "putBack:", gone)
+                undo.setActionName_("Delete Dictation")
+            self._reload()
+            if selected and gone is not None:
+                self._select(near)               # so ⌫ can be pressed again
+
+        def putBack_(self, gone):
+            """Undo of a delete: back in its place in the list."""
+            if self._clears == _history_clears and restore_history_entry(gone):
+                undo = self._win.undoManager()
+                undo.registerUndoWithTarget_selector_object_(self, "takeOut:", gone)
+                undo.setActionName_("Delete Dictation")
+            self._reload()
+            key = (_history_ts(gone), gone["text"])
+            if self._row_of(key) >= 0:
+                self._select(key)
+                self._table.scrollRowToVisible_(self._row_of(key))
+
+        def takeOut_(self, gone):
+            self._delete((_history_ts(gone), gone["text"]))
+
+        # ---- search ----------------------------------------------------------
+        def searchChanged_(self, _sender):
+            self._rebuild()
+
+        def controlTextDidChange_(self, _note):
+            # Filtering on every keystroke makes the field stutter: wait for a
+            # short pause in the typing.
             if self._filter_timer is not None:
                 self._filter_timer.invalidate()
             self._filter_timer = NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
-                0.12, False, lambda _t: self._rebuild(str(self._search.stringValue() or "")))
+                0.12, False, lambda _t: self._rebuild())
             _timer_in_common_modes(self._filter_timer)
 
-        def copyCard_(self, sender):
-            txt = self._rows.get(int(sender.tag()))
-            if not txt:
-                return
-            _clip_set(txt)
-            # Icon-only button: flash a checkmark instead of a title, then restore.
-            done = _phosphor_sf(
-                "checkmark", "Copied", point=13.0)
-            if done is not None:
-                sender.setImage_(done)
+        def control_textView_doCommandBySelector_(self, control, _view, command):
+            """In the search field: Return and ↓ go to the results, Esc clears."""
+            if control != self._search:
+                return False
+            command = (command.decode() if isinstance(command, bytes)
+                       else str(command))
+            if command == "cancelOperation:":
+                self.clearSearch_(None)
+            elif command in ("insertNewline:", "moveDown:"):
+                self._rebuild()
+                if self._selected_key() is None:
+                    self._select(next(iter(self._entry_keys()), None))
+                self._win.makeFirstResponder_(self._table)
             else:
-                sender.setTitle_("✓")
-            NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
-                1.1, False, lambda _t: self._restore_copy(sender))
+                return False
+            return True
 
-        def copyOriginal_(self, sender):
-            txt = self._rows.get(int(sender.tag()))
-            if not txt:
-                return
-            _clip_set(txt)
-            self._set_spoken_title(sender, "copied ✓")
+        def clearSearch_(self, _sender):
+            self._search.setStringValue_("")
+            self._rebuild()
+            if self._table.selectedRow() >= 0:           # what was found, in place
+                self._table.scrollRowToVisible_(self._table.selectedRow())
+            self._search_item.endSearchInteraction()
+            self._win.makeFirstResponder_(self._table)
 
-            def _back(_t):
-                try:
-                    self._set_spoken_title(sender, "as spoken")
-                except Exception:  # noqa: BLE001
-                    pass
-            NSTimer.scheduledTimerWithTimeInterval_repeats_block_(1.1, False, _back)
+        # ---- the buttons -------------------------------------------------------
+        def emptyAction_(self, sender):
+            if self._all:
+                self.clearSearch_(sender)
+            else:
+                self.openPrivacy_(sender)
 
-        @objc.python_method
-        def _set_spoken_title(self, btn, title):
-            """(Re)title an "as spoken" link exactly as wide as its text. The meta
-            stack spaces its items by their alignment rects, which for a label
-            is the text itself but for a button is the whole frame — so any side
-            padding would open a wider gap in front of the link than elsewhere."""
-            btn.setTitle_(title)
-            w = G.title_width(title, G.font(G.CAPTION, G.REGULAR))
+        def openTranscribe_(self, _sender):
+            self._app._show_transcribe_window()
+
+        def openSettings_(self, _sender):
+            self._app._show_settings_window()
+
+        def openPrivacy_(self, _sender):
+            self._app._show_settings_window()
             try:
-                for c in btn.constraints():
-                    if c.firstAttribute() == 7 and c.secondItem() is None:
-                        c.setConstant_(w)          # NSLayoutAttributeWidth
-                        return
-                btn.widthAnchor().constraintEqualToConstant_(w).setActive_(True)
-            except Exception:  # noqa: BLE001
-                pass
-
-        @objc.python_method
-        def _restore_copy(self, sender):
-            try:
-                back = _phosphor_sf(
-                    "doc.on.doc", "Copy", point=13.0)
-                if back is not None:
-                    sender.setImage_(back)
-                else:
-                    sender.setTitle_("Copy")
-            except Exception:  # noqa: BLE001
-                pass
-
-        def openTranscribe_(self, sender):
-            try:
-                self._app._show_transcribe_window()
-            except Exception:  # noqa: BLE001
-                pass
-
-        def openSettings_(self, sender):
-            try:
-                self._app._show_settings_window()
-            except Exception:  # noqa: BLE001
+                self._app._settings_ctrl.show(pane="Privacy")
+            except Exception:  # noqa: BLE001  Settings is open at least
                 pass
 
     _HISTORY_CTRL_CLASS = _HistoryController
