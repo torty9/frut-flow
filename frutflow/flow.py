@@ -4027,7 +4027,7 @@ def _may_capitalize(text: str, i: int) -> bool:
 _STRAY_LETTER_PREV = frozenset("""
     letter letters plan vitamin grade option type class section part point row
     column key press hit button drive size cup tier group version model variable
-    an than equals plus minus times over of
+    an than equals plus minus times over of function
 """.split())
 _STRAY_LETTER_NUMBERS = frozenset("""
     zero one two three four five six seven eight nine ten twenty thirty forty
@@ -4043,7 +4043,8 @@ _STRAY_LETTER_NEXT = frozenset("""
     equals minus times squared cubed divided over greater less is was are
     clock coordinate coordinates chromosome vitamin
 """.split())
-_STRAY_LETTER_RE = re.compile(r"(?<=[ \t])[b-hj-np-z](?=[ \t])")
+# x, y and z are left alone everywhere: "set x to 5 and y to 10".
+_STRAY_LETTER_RE = re.compile(r"(?<=[ \t])[b-hj-np-w](?=[ \t])")
 _WORD_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
 
 

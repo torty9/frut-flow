@@ -1059,5 +1059,17 @@ class LearnOnlyMishearingsTests(unittest.TestCase):
             self.assertEqual(self._learned(*pair.split()), [tuple(pair.split())], pair)
 
 
+class VariableNamesTests(unittest.TestCase):
+    def test_x_y_and_z_are_kept(self):
+        for text in ("Set x to five and y to ten.", "Solve for x in this equation.",
+                     "Rotate it around z by ten degrees.", "Call function f with it."):
+            self.assertEqual(flow._drop_stray_letters(text), text)
+
+    def test_cut_off_word_starts_still_go(self):
+        for text, kept in (("So s deploy the agents.", "So deploy the agents."),
+                           ("We need to n dial the client.", "We need to dial the client.")):
+            self.assertEqual(flow._drop_stray_letters(text).split(), kept.split())
+
+
 if __name__ == "__main__":
     unittest.main()
