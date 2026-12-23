@@ -558,26 +558,26 @@ class HistoryTests(_CocoaCase):
         ])
         ctrl = self._ctrl()
         ctrl._reload(keep_place=False)
-        ctrl._rebuild("zebra")
-        self.assertEqual([k[1] for k, _r, _b in ctrl._row_index],
+        ctrl._search.setStringValue_("zebra")
+        ctrl._rebuild()
+        self.assertEqual([text for _ts, text in ctrl._entry_keys()],
                          ["The zebra crossing."])
 
     def test_new_dictation_keeps_scroll_position(self):
         now = time.time() - 3600
-        entries = [{"text": f"Dictation number {i}. " * 12, "ts": now + i}
-                   for i in range(9)]
+        entries = [{"text": f"Dictation number {i}. " * (12 + 20 * (i % 3)),
+                    "ts": now + i} for i in range(9)]
         self._write(entries)
         ctrl = self._ctrl()
         ctrl._reload(keep_place=False)
-        key, row, _body = ctrl._row_index[2]
-        top = ctrl._row_top(row)
-        ctrl._doc.scrollPoint_((0, top + 5))
+        key = ctrl._entry_keys()[2]
+        ctrl._scroll_to((key, 5.0))
         entries.append({"text": "A brand new one. " * 12, "ts": now + 100})
         self._write(entries)
         ctrl._reload()
-        rows = {k: r for k, r, _b in ctrl._row_index}
-        y = ctrl._scroll.contentView().bounds().origin.y
-        self.assertAlmostEqual(y, ctrl._row_top(rows[key]) + 5, delta=1.0)
+        self.assertEqual(ctrl._entry_keys()[0][1], entries[-1]["text"])
+        top = ctrl._table.rectOfRow_(ctrl._row_of(key)).origin.y
+        self.assertAlmostEqual(ctrl._top(), top + 5, delta=1.0)
 
     def test_reload_at_top_stays_at_top(self):
         now = time.time() - 3600
@@ -588,7 +588,7 @@ class HistoryTests(_CocoaCase):
         entries.append({"text": "Newest.", "ts": now + 50})
         self._write(entries)
         ctrl._reload()
-        self.assertEqual(ctrl._scroll.contentView().bounds().origin.y, 0.0)
+        self.assertEqual(ctrl._top(), 0.0)
 
 
 class TranscribeWindowTests(_CocoaCase):
