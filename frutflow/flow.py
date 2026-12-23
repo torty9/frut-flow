@@ -13466,6 +13466,8 @@ class FlowApp:
     _capture_target = None       # the app in front when the last capture ended
     _press_during_stop = False   # hold mode: the key went down again meanwhile
     _ran_to_cap = False          # the watchdog ended the last recording
+    _pop_due = False             # the clip is on its way, its "Pop" still to come
+    _cues_after_pop = ()
     _wedge_restart_started = False
     # Hold-mode release backstop: [capture generation, key seen down, misses].
     _release_watch = None
@@ -13817,6 +13819,8 @@ class FlowApp:
         # Noted now, not when the worker gets to it: with another clip still being
         # transcribed you may have switched apps by then.
         self._capture_target = _focused_app_info()
+        self._cues_after_pop = []
+        self._pop_due = True
         with self._state_lock:
             self._mic_stopping = True
             self._press_during_stop = False
@@ -13840,9 +13844,13 @@ class FlowApp:
             try:
                 self._finish_capture(audio)
             finally:
+                self._pop_due = False
                 self._restart_after_audio_wedge()
             return
-        self._finish_capture(audio)          # first: a hanging audio reset must not hold it
+        try:
+            self._finish_capture(audio)      # first: a hanging audio reset must not hold it
+        finally:
+            self._pop_due = False
         self._refresh_audio_if_pending()
         self._start_the_press_that_waited()
 
@@ -13863,9 +13871,26 @@ class FlowApp:
     def _finish_capture(self, audio) -> None:
         play("Pop", self.cfg)
         if getattr(self.recorder, "handed_over", False):
+            for sound, volume in self._cues_after_pop:
+                play(sound, self.cfg, volume=volume)
             self._reflect_pipeline_status()     # queued while the mic was closing
         else:
             self._queue_clip(audio)
+
+    def _queue_cue(self, sound: str, volume: float = 1.0) -> None:
+        """A sound about queueing. "Pop" comes first, also for a clip that is
+        queued while the microphone is still closing."""
+        if self._mic_stopping:
+            self._cues_after_pop.append((sound, volume))
+        else:
+            play(sound, self.cfg, volume=volume)
+
+    def _wait_for_pop(self) -> None:
+        """Before a result sound: a very short clip can be typed before the mic has
+        closed, and its "Glass" would come ahead of its "Pop"."""
+        deadline = time.monotonic() + 0.5
+        while self._pop_due and time.monotonic() < deadline:
+            time.sleep(0.005)
 
     def _queue_clip(self, audio) -> None:
         if audio is None or len(audio) / SAMPLE_RATE < self.cfg["min_seconds"]:
@@ -13880,7 +13905,7 @@ class FlowApp:
             print("[flow] transcription queue is full — dropping this clip so "
                   "memory cannot grow without bound. Restart früt Flow if text "
                   "has stopped appearing.", flush=True)
-            play("Basso", self.cfg)
+            self._queue_cue("Basso")
             self._reflect_pipeline_status()
             return
         self._reflect_pipeline_status()
@@ -13888,7 +13913,7 @@ class FlowApp:
         if depth > 1:
             print(f"[flow] queued — {depth} clips waiting to transcribe.")
             # Distinct cue so you know earlier text is still on its way.
-            play("Morse", self.cfg, volume=self.cfg.get("ding_volume", 0.25))
+            self._queue_cue("Morse", self.cfg.get("ding_volume", 0.25))
 
     def _restart_after_audio_wedge(self) -> None:
         """Relaunch once the clip that was recording is transcribed and pasted.
@@ -14321,6 +14346,7 @@ class FlowApp:
                                      cfg=cfg, original=original)
                 self._record_usage_stats(text, audio_duration)
                 recorded = True
+                self._wait_for_pop()
                 play("Glass", self.cfg, volume=self.cfg.get("ding_volume", 0.25))
                 if cfg.get("learn_from_edits", True):
                     # Finalize the PREVIOUS paste's pending learn before arming this
@@ -14335,6 +14361,7 @@ class FlowApp:
                                      delivered=False, cfg=cfg, original=original)
                 self._record_usage_stats(text, audio_duration)
                 recorded = True
+                self._wait_for_pop()
                 play("Basso", self.cfg)
             # Learn your vocabulary from the FINAL text (after delivery, so it
             # never delays the paste). No model retraining — just word stats that

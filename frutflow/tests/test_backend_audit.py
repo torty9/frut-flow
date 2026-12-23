@@ -1499,5 +1499,35 @@ class ClipboardOnQuitTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.1)
 
 
+class SoundOrderTests(EarlyHandOverTests):
+    """Early hand-over must not change what you hear: "Pop" comes first."""
+
+    def _sounds(self, waiting=0, full=False):
+        app = _app(self._recorder(self.Stream()), min_seconds=0.0)
+        app.recorder.on_clip = app._queue_clip
+        for _ in range(5 if full else waiting):
+            app._work_q.put("an earlier clip")
+        heard = []
+        with (mock.patch.object(flow, "play", lambda s, *_a, **_k: heard.append(s)),
+              mock.patch.object(flow, "_focused_app_info", return_value=(None, None, None)),
+              _quiet()):
+            app._end()
+        self.assertFalse(app._pop_due)
+        return heard
+
+    def test_queue_cues_follow_the_pop(self):
+        self.assertEqual(self._sounds(waiting=1), ["Pop", "Morse"])
+        self.assertEqual(self._sounds(full=True), ["Pop", "Basso"])
+        self.assertEqual(self._sounds(), ["Pop"])
+
+    def test_a_result_that_beats_the_closing_mic_waits_for_the_pop(self):
+        app = _app()
+        app._pop_due = True
+        threading.Timer(0.08, setattr, (app, "_pop_due", False)).start()
+        started = time.monotonic()
+        app._wait_for_pop()
+        self.assertTrue(0.06 < time.monotonic() - started < 0.3)
+
+
 if __name__ == "__main__":
     unittest.main()
