@@ -22,6 +22,6 @@ jellyfish==1.3.0
 # learning from your edits, the "never mind" safety check).
 comtypes==1.4.17
 # Transcribe Audio File: decodes m4a/mp3/flac/ogg/… (FFmpeg's libraries).
-av==19.0.1
+av==19.1.0
 # The cleanup model runs in llama.cpp's own server (build/llama, fetched by
 # packaging/fetch_llama.py), not a Python package.
