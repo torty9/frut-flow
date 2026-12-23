@@ -1419,5 +1419,19 @@ class EarlyHandOverTests(unittest.TestCase):
         self.assertEqual(app.statuses[-1], "🎙️")
 
 
+class StatusAfterAWarmupTests(IdleWarmupTests):
+    def test_the_pill_does_not_stay_on_transcribing(self):
+        # A long clip is in the works when the key is brushed: its warm-up token
+        # is still queued when that clip ends.
+        app = self._app(idle=60)
+        app._work_q.put((np.zeros(10, np.float32), time.monotonic()))
+        app._process = lambda audio, **_kw: app._work_q.put(app._idle_warm_token)
+        with _quiet():
+            _start_workers(self, app)
+            self.assertTrue(_wait(lambda: self.log == ["speech", "cleanup"]))
+            self.assertTrue(_wait(lambda: app._work_q.unfinished_tasks == 0))
+            self.assertTrue(_wait(lambda: app.statuses[-1:] == ["🎙️"]), app.statuses)
+
+
 if __name__ == "__main__":
     unittest.main()

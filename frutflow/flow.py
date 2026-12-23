@@ -13966,6 +13966,10 @@ class FlowApp:
                     self._warm_idle_models()
                 finally:
                     self._work_q.task_done()
+                # While it waited here a clip may have ended, and taken the queue
+                # for work still to do ("Transcribing").
+                if not self.recorder.recording:
+                    self._reflect_pipeline_status()
                 continue
             if item is self._repair_preload_token:
                 try:
