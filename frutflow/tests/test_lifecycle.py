@@ -8,7 +8,6 @@ model.
 
 from __future__ import annotations
 
-import gc
 import io
 import json
 import os
@@ -20,7 +19,6 @@ import threading
 import time
 import types
 import unittest
-import weakref
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -436,74 +434,6 @@ class RecorderRefreshTests(unittest.TestCase):
         self.assertTrue(app._refresh_audio_if_pending())
         self.assertFalse(app._audio_refresh_pending)
         self.assertEqual(app.recorder.calls, 2)
-
-
-class ThemedLayerRegistryTests(unittest.TestCase):
-    class Layer:
-        def __init__(self):
-            self.colors = []
-
-        def setBackgroundColor_(self, color):
-            self.colors.append(("background", color))
-
-        def setBorderColor_(self, color):
-            self.colors.append(("border", color))
-
-    class DynamicColor:
-        def __init__(self, value):
-            self.value = value
-
-        def CGColor(self):
-            return self.value
-
-    def setUp(self):
-        self.old_registry = list(flow._THEMED_LAYERS)
-        flow._THEMED_LAYERS.clear()
-
-    def tearDown(self):
-        flow._THEMED_LAYERS[:] = self.old_registry
-
-    def test_paint_prunes_dead_weakrefs_and_deduplicates_live_layer(self):
-        dead = self.Layer()
-        dead_ref = weakref.ref(dead)
-        del dead
-        gc.collect()
-        self.assertIsNone(dead_ref())
-
-        existing = self.Layer()
-        old_color = self.DynamicColor("old")
-        flow._THEMED_LAYERS.extend([
-            (dead_ref, "setBackgroundColor_", old_color),
-            (weakref.ref(existing), "setBorderColor_", old_color),
-        ])
-
-        fake_objc = types.ModuleType("objc")
-        fake_objc.WeakRef = weakref.ref
-        fresh = self.Layer()
-        first_color = self.DynamicColor("first")
-        second_color = self.DynamicColor("second")
-
-        with mock.patch.dict(sys.modules, {"objc": fake_objc}), \
-                mock.patch.object(flow, "_current_appearance", return_value=None):
-            flow._paint(fresh, "setBackgroundColor_", first_color)
-            flow._paint(fresh, "setBackgroundColor_", second_color)
-
-        registrations = [
-            (ref(), setter, color)
-            for ref, setter, color in flow._THEMED_LAYERS
-        ]
-        self.assertNotIn(None, [layer for layer, _setter, _color in registrations])
-        self.assertEqual(len(registrations), 2)
-        self.assertTrue(any(layer is existing and setter == "setBorderColor_"
-                            for layer, setter, _color in registrations))
-        fresh_entries = [entry for entry in registrations if entry[0] is fresh]
-        self.assertEqual(fresh_entries, [
-            (fresh, "setBackgroundColor_", second_color),
-        ])
-        self.assertEqual(fresh.colors, [
-            ("background", "first"),
-            ("background", "second"),
-        ])
 
 
 class RelativeTimeTests(unittest.TestCase):

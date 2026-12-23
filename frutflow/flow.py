@@ -7236,17 +7236,13 @@ def _build_main_menu(target):
 
 
 # ---------------------------------------------------------------------------
-# Shared UI helpers + design tokens, used by every window, the popover and the
-# HUD. All AppKit imports are deferred so CLI paths never load Cocoa. Every
-# newer API (continuous corner curve, some materials) is version-guarded: an
-# older macOS degrades to a plain-but-fine look, not a crash.
+# Shared UI helpers, used by every window, the menu and the recording pill. All
+# AppKit imports are deferred so CLI paths never load Cocoa. Newer API is always
+# optional: an older macOS gets a plainer look, not a crash.
 # ---------------------------------------------------------------------------
 _GLASS = None
 
-# The windows are dark charcoal (the design is dark-first). This module-level
-# preference lets one place — and the Settings "Appearance" control — re-theme
-# every window at once. Default "dark" to match the design; "system" follows
-# macOS; "light" forces Aqua.
+# The theme of every window, as chosen in Settings ▸ General ▸ Appearance.
 _APPEARANCE_PREF = "dark"   # "system" | "light" | "dark"
 
 
@@ -7263,29 +7259,6 @@ def _appearance_for(pref):
     return None
 
 
-# ---------------------------------------------------------------------------
-# Light-mode readability: the redesign was built dark-only — nearly every color
-# is a hardcoded white-on-dark sRGB literal. When the user picks Light, the
-# glass turns light but those whites stay white (white-on-white). These helpers
-# make a color adapt to the appearance WITHOUT changing Dark at all: every dark
-# rgba passed here is the exact literal already in the file, so under DarkAqua
-# the resolved color is byte-identical, and on any old-pyobjc/macOS failure the
-# helpers fall back to that same static dark color (today's behavior).
-#
-#   _dyn(dark, light)  -> a dynamic NSColor for TEXT/tint (setTextColor_ /
-#                         setContentTintColor_ / attributed foreground). It
-#                         re-resolves LIVE when the window/app appearance flips,
-#                         so no per-view rewiring is needed.
-#   _paint(layer, which, dyn) -> for CALayer CGColor sites (a CGColor carries no
-#                         appearance, so it is resolved under the CURRENT app
-#                         appearance at build time and REGISTERED so it can be
-#                         re-resolved on every theme switch).
-#
-# NOTE: the registry holds each layer via objc.WeakRef, NOT the stdlib
-# weakref.ref — pyobjc Cocoa objects (a CALayer here) are not weakly-
-# referenceable by weakref.ref (it raises TypeError), whereas objc.WeakRef is
-# pyobjc's zeroing weak reference and reads back the same way (wr() -> obj/None).
-# ---------------------------------------------------------------------------
 def _timer_in_common_modes(timer) -> None:
     """Also run an already-scheduled NSTimer in NSRunLoopCommonModes, so it keeps
     firing while a menu is open, a window is dragged/resized, or a panel is up
@@ -7299,129 +7272,18 @@ def _timer_in_common_modes(timer) -> None:
         pass
 
 
-_THEMED_LAYERS = []   # list of (objc.WeakRef(layer), which_str, dyn_NSColor)
-
-
 def _dyn(dark_rgba, light_rgba):
-    """A dynamic NSColor: the DARK color under DarkAqua, the LIGHT color under
-    Aqua. `dark_rgba` MUST be the exact literal already in the file so Dark is
-    unchanged. Falls back to the plain dark sRGB color on old pyobjc/macOS."""
+    """An NSColor that is one sRGB colour on a dark window and another on a light
+    one, for the few fills the system has no name for."""
     from Cocoa import NSColor
-    dr, dg, db, da = dark_rgba
-    dark = NSColor.colorWithSRGBRed_green_blue_alpha_(dr, dg, db, da)
-    try:
-        lr, lg, lb, la = light_rgba
-        light = NSColor.colorWithSRGBRed_green_blue_alpha_(lr, lg, lb, la)
+    dark = NSColor.colorWithSRGBRed_green_blue_alpha_(*dark_rgba)
+    light = NSColor.colorWithSRGBRed_green_blue_alpha_(*light_rgba)
 
-        def _provider(ap):
-            try:
-                names = ["NSAppearanceNameAqua", "NSAppearanceNameDarkAqua"]
-                best = ap.bestMatchFromAppearancesWithNames_(names)
-                return light if best == "NSAppearanceNameAqua" else dark
-            except Exception:  # noqa: BLE001
-                return dark
-        return NSColor.colorWithName_dynamicProvider_("frutDyn", _provider)
-    except Exception:  # noqa: BLE001
-        return dark   # old pyobjc / macOS < 10.15 -> identical to today
-
-
-def _current_appearance():
-    from Cocoa import NSApplication
-    try:
-        return NSApplication.sharedApplication().effectiveAppearance()
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _cgcolor_under(dyn, appearance):
-    """Resolve `dyn` to a CGColor UNDER `appearance` explicitly (not whatever
-    ambient drawing appearance happens to be current), so build order can't
-    matter. Never raises; falls back to the ambient CGColor."""
-    from Cocoa import NSAppearance
-    try:
-        box = {}
-
-        def _do():
-            box["cg"] = dyn.CGColor()
-        try:
-            appearance.performAsCurrentDrawingAppearance_(_do)   # macOS 12+
-            if "cg" in box:
-                return box["cg"]
-        except Exception:  # noqa: BLE001
-            pass
-        try:  # older-macOS fallback: set-current then restore
-            saved = (NSAppearance.currentDrawingAppearance()
-                     if hasattr(NSAppearance, "currentDrawingAppearance")
-                     else None)
-            NSAppearance.setCurrentAppearance_(appearance)
-            try:
-                return dyn.CGColor()
-            finally:
-                NSAppearance.setCurrentAppearance_(saved)
-        except Exception:  # noqa: BLE001
-            return dyn.CGColor()   # final fallback: ambient
-    except Exception:  # noqa: BLE001
-        try:
-            return dyn.CGColor()
-        except Exception:  # noqa: BLE001
-            return None
-
-
-def _paint(layer, which, dyn):
-    """Set layer.<which>(dyn resolved to CGColor UNDER the current app
-    appearance) and register it so it re-resolves on theme switch. `which` is
-    the ObjC setter name: 'setBackgroundColor_','setBorderColor_',
-    'setShadowColor_'. Never raises."""
-    if layer is None:
-        return
-    try:
-        ap = _current_appearance()
-        cg = _cgcolor_under(dyn, ap) if ap is not None else dyn.CGColor()
-        if cg is not None:
-            getattr(layer, which)(cg)
-        try:
-            import objc
-            # Dedup by (layer identity, which): callers like the permissions
-            # refresh and the onboarding step-dots re-_paint the SAME layer
-            # repeatedly, so drop any prior record for this exact layer+setter
-            # before re-registering. Keeps the registry bounded; behavior is
-            # unchanged (last write already won). Identity via `is` on the
-            # deref'd object avoids CALayer's own equality semantics.
-            live = []
-            for r, w, d in _THEMED_LAYERS:
-                existing = r()
-                if existing is None:          # prune dead rebuilt-card layers now
-                    continue
-                if w == which and existing is layer:
-                    continue                  # replace this exact registration
-                live.append((r, w, d))
-            _THEMED_LAYERS[:] = live
-            _THEMED_LAYERS.append((objc.WeakRef(layer), which, dyn))
-        except Exception:  # noqa: BLE001
-            pass   # can't register -> build-time color still set, just no live re-theme
-    except Exception:  # noqa: BLE001
-        pass
-
-
-def _reresolve_layer_colors(appearance):
-    """Re-set each live registered layer's color under `appearance`; prune dead
-    weakrefs. Never raises. Called by _set_appearance_pref after flipping the
-    window appearances so layer CGColors track the new theme live."""
-    if appearance is None:
-        appearance = _current_appearance()
-    live = []
-    for ref, which, dyn in _THEMED_LAYERS:
-        layer = ref()
-        if layer is None:
-            continue
-        live.append((ref, which, dyn))
-        try:
-            cg = _cgcolor_under(dyn, appearance)
-            if cg is not None:
-                getattr(layer, which)(cg)
-        except Exception:  # noqa: BLE001
-            pass
-    _THEMED_LAYERS[:] = live
+    def _provider(ap):
+        best = ap.bestMatchFromAppearancesWithNames_(
+            ["NSAppearanceNameAqua", "NSAppearanceNameDarkAqua"])
+        return light if best == "NSAppearanceNameAqua" else dark
+    return NSColor.colorWithName_dynamicProvider_("frutDyn", _provider)
 
 
 # The identifier _apply_appearance stamps on a window, so a theme switch can find
@@ -7439,21 +7301,10 @@ def _apply_appearance(win):
         pass
 
 
-def _pin_dark(win):
-    """Keep a window dark whatever the theme: for a window whose content is
-    pinned dark, so its title bar and traffic lights match it. Never raises."""
-    try:
-        win.setAppearance_(_appearance_for("dark"))
-        win.setIdentifier_("frut.pinned-dark")   # theme switches pass it by
-    except Exception:  # noqa: BLE001
-        pass
-
-
 def _set_appearance_pref(pref):
-    """Change the global UI theme and apply it EVERYWHERE at once: the app-wide
-    appearance plus every themed window (our glass windows carry a per-window
-    appearance that overrides the app's, so they must be re-applied explicitly).
-    Used by the Settings 'Appearance' control and at launch. Never raises."""
+    """Change the UI theme and apply it everywhere at once: the app, plus every
+    window that carries an appearance of its own (_apply_appearance). Used by
+    Settings and at launch. Never raises."""
     global _APPEARANCE_PREF
     _APPEARANCE_PREF = pref if pref in ("system", "light", "dark") else "dark"
     try:
@@ -7462,18 +7313,9 @@ def _set_appearance_pref(pref):
         ap = _appearance_for(_APPEARANCE_PREF)
         app.setAppearance_(ap)
         for w in app.windows():
-            # Only the windows _apply_appearance themed. Alerts, panels and the
-            # HUD follow the app's appearance on their own; the popover and the
-            # windows pinned dark must keep the one they were given.
-            try:
-                if w.identifier() == _THEMED_WINDOW_ID:
-                    w.setAppearance_(ap)
-            except Exception:  # noqa: BLE001
-                pass
-        # Layer CGColors carry no appearance, so re-resolve every registered
-        # themed layer under the new appearance (text colors are dynamic and
-        # adapt on their own). Also runs at launch (7592) => correct first paint.
-        _reresolve_layer_colors(ap if ap is not None else app.effectiveAppearance())
+            # The recording pill keeps the dark look it was given.
+            if w.identifier() == _THEMED_WINDOW_ID:
+                w.setAppearance_(ap)
     except Exception:  # noqa: BLE001
         pass
 
@@ -7563,117 +7405,62 @@ def _show_status_glyph(item, glyph):
         pass
 
 
-def _phosphor_sf(sf_name, desc=None, point=17.0):
-    """Old name of _symbol_image, for screens not yet moved over."""
-    return _symbol_image(sf_name, point, desc=desc)
-
-
 def _glass():
-    """Lazily build & cache the shared UI namespace: the design tokens (one type
-    family, a five-step type scale, three weights, two radii, one palette) and
-    the few view helpers every screen uses — so the six screens cannot drift
-    apart again. A class with static methods + resolved constants."""
+    """Lazily build & cache what every screen shares: the type scale, the colours
+    and a few small helpers. Everything here is the system's own wherever it has
+    one, so windows follow the theme, Increase Contrast and new macOS versions by
+    themselves. A class with static methods + resolved constants."""
     global _GLASS
     if _GLASS is not None:
         return _GLASS
 
     from Cocoa import (
-        NSView, NSButton, NSColor, NSFont,
-        NSViewWidthSizable, NSViewHeightSizable,
+        NSButton, NSColor, NSFont,
+        NSFontWeightRegular, NSFontWeightMedium, NSFontWeightSemibold,
+        NSVisualEffectBlendingModeBehindWindow, NSVisualEffectStateActive,
     )
-
-    # Vibrancy material / blend / state — import by name, fall back to the stable
-    # raw enum values (an unimported constant is a runtime NameError, not compile).
-    try:
-        from Cocoa import (
-            NSVisualEffectMaterialUnderWindowBackground as _MAT_WINDOW,
-            NSVisualEffectBlendingModeBehindWindow as _BLEND_BEHIND,
-            NSVisualEffectStateActive as _STATE_ACTIVE,
-        )
-    except ImportError:  # pragma: no cover — very old pyobjc
-        _MAT_WINDOW, _BLEND_BEHIND, _STATE_ACTIVE = 21, 0, 1
-
-    try:
-        from Cocoa import (NSFontWeightRegular as _W_REGULAR,
-                           NSFontWeightMedium as _W_MEDIUM,
-                           NSFontWeightSemibold as _W_SEMIBOLD)
-    except ImportError:  # pragma: no cover
-        _W_REGULAR, _W_MEDIUM, _W_SEMIBOLD = 0.0, 0.23, 0.3
-
-    # Continuous "squircle" corner curve. On this pyobjc it lives in Quartz; the
-    # KVC string value 'continuous' is an equivalent fallback.
-    _CURVE = None
     try:
         from Quartz import kCACornerCurveContinuous as _CURVE
     except Exception:  # noqa: BLE001
         _CURVE = "continuous"
 
-    _SIZABLE = NSViewWidthSizable | NSViewHeightSizable
     _font_cache = {}
-    _white_cache = {}
-
-    def _srgb(rgba):
-        r, g, b, a = rgba
-        return NSColor.colorWithSRGBRed_green_blue_alpha_(r, g, b, a)
-
-    _ACCENT_RGBA = (0.788, 0.925, 0.431, 1.0)          # #c9ec6e — the früt lime
-
-    # token            dark: the design's literal        light twin
-    _PALETTE = (
-        ("WINDOW_BG",     (0.118, 0.118, 0.125, 1.0),    (0.962, 0.962, 0.968, 1.0)),
-        ("TEXT_1",        (1, 1, 1, 0.92),               (0, 0, 0, 0.85)),
-        ("TEXT_2",        (1, 1, 1, 0.55),               (0, 0, 0, 0.60)),
-        ("TEXT_3",        (1, 1, 1, 0.42),               (0, 0, 0, 0.50)),
-        ("TEXT_4",        (1, 1, 1, 0.30),               (0, 0, 0, 0.36)),
-        ("ICON_ACTIVE",   (1, 1, 1, 0.75),               (0, 0, 0, 0.72)),
-        ("ICON",          (1, 1, 1, 0.55),               (0, 0, 0, 0.55)),
-        ("ICON_QUIET",    (1, 1, 1, 0.40),               (0, 0, 0, 0.42)),
-        ("SIDEBAR_FILL",  (1, 1, 1, 0.035),              (0, 0, 0, 0.030)),
-        ("CARD_FILL",     (1, 1, 1, 0.045),              (0, 0, 0, 0.030)),
-        ("TOOLBAR_FILL",  (1, 1, 1, 0.03),               (0, 0, 0, 0.025)),
-        ("ROW_HOVER",     (1, 1, 1, 0.04),               (0, 0, 0, 0.035)),
-        ("HOVER_FILL",    (1, 1, 1, 0.08),               (0, 0, 0, 0.06)),
-        ("SELECTED_FILL", (1, 1, 1, 0.10),               (0, 0, 0, 0.08)),
-        ("CONTROL_FILL",  (1, 1, 1, 0.07),               (0, 0, 0, 0.05)),
-        ("SEPARATOR",     (1, 1, 1, 0.06),               (0, 0, 0, 0.08)),
-        ("DIVIDER",       (1, 1, 1, 0.07),               (0, 0, 0, 0.10)),   # full-width
-        ("RIM",           (1, 1, 1, 0.06),               (0, 0, 0, 0.10)),
-        # Lime used as TEXT or a glyph tint washes out on a light window, so it
-        # darkens there. ACCENT itself (a fill) is the same lime in both themes.
-        ("ACCENT_TXT",    _ACCENT_RGBA,                  (0.34, 0.52, 0.10, 1.0)),
-    )
 
     class _Dark:
-        """The palette as STATIC dark colours, for the three surfaces pinned to
-        a dark appearance whatever the theme (popover, HUD, Transcribe). A
-        _paint-ed CGColor resolves under the APP appearance, which would hand
-        those always-dark surfaces their light twins."""
+        """For the recording pill, which is dark whatever the theme."""
 
         @staticmethod
         def white(alpha):
             return NSColor.whiteColor().colorWithAlphaComponent_(alpha)
 
     class _Glass:
-        MAT_WINDOW = _MAT_WINDOW
-        BLEND_BEHIND, STATE_ACTIVE = _BLEND_BEHIND, _STATE_ACTIVE
+        BLEND_BEHIND = NSVisualEffectBlendingModeBehindWindow
+        STATE_ACTIVE = NSVisualEffectStateActive
 
-        # ---- type: one family (the system font), five sizes, three weights ----
+        # ---- type: the system font, five sizes, three weights -----------------
         CAPTION, SECONDARY, BODY, TITLE, DISPLAY = 11.0, 12.0, 13.0, 15.0, 22.0
-        REGULAR, MEDIUM, SEMIBOLD = _W_REGULAR, _W_MEDIUM, _W_SEMIBOLD
+        REGULAR, MEDIUM, SEMIBOLD = (NSFontWeightRegular, NSFontWeightMedium,
+                                     NSFontWeightSemibold)
         # A single-line label's natural height at each size (NSTextField.sizeToFit).
         LINE_H = {11.0: 14.0, 12.0: 15.0, 13.0: 16.0, 15.0: 19.0, 22.0: 26.0}
 
-        # ---- radii: controls, containers; pills are height / 2 ----------------
-        R_CONTROL, R_CONTAINER = 6.0, 10.0
+        R_CONTAINER = 10.0               # a group of rows
 
-        # ---- colour: lime for recording, the one primary action, a setting that
-        # is on, and the on-device trust mark. Everything else is monochrome. ----
-        ACCENT = _srgb(_ACCENT_RGBA)
-        INK = _srgb((0.078, 0.090, 0.043, 1.0))         # #14170b — text on ACCENT
+        # ---- colour ------------------------------------------------------------
+        TEXT_1 = NSColor.labelColor()
+        TEXT_2 = NSColor.secondaryLabelColor()
+        ICON = NSColor.secondaryLabelColor()
+        SEPARATOR = NSColor.separatorColor()
+        CARD_FILL = _dyn((1, 1, 1, 0.045), (0, 0, 0, 0.030))
+        RIM = _dyn((1, 1, 1, 0.06), (0, 0, 0, 0.10))
+        # #c9ec6e, the früt lime: your voice, live. Nothing else is lime; controls
+        # take the accent colour chosen in System Settings.
+        ACCENT = NSColor.colorWithSRGBRed_green_blue_alpha_(
+            0.788, 0.925, 0.431, 1.0)
         dark = _Dark
 
         @staticmethod
-        def font(size, weight=_W_REGULAR):
+        def font(size, weight=NSFontWeightRegular):
             """The system font (SF Pro) at size/weight. Cached."""
             key = (float(size), float(weight))
             f = _font_cache.get(key)
@@ -7681,17 +7468,6 @@ def _glass():
                 f = NSFont.systemFontOfSize_weight_(size, weight)
                 _font_cache[key] = f
             return f
-
-        @staticmethod
-        def white(alpha):
-            """A one-off white-at-alpha TEXT/glyph colour from the design, dynamic
-            so it stays readable on a light window (black, a touch stronger).
-            Fills and hairlines use the palette tokens instead. Cached."""
-            c = _white_cache.get(alpha)
-            if c is None:
-                c = _dyn((1, 1, 1, alpha), (0, 0, 0, min(0.88, alpha + 0.08)))
-                _white_cache[alpha] = c
-            return c
 
         @staticmethod
         def text(field, string, font, color, tracking=0.0, line_spacing=0.0,
@@ -7726,31 +7502,6 @@ def _glass():
                 field.setTextColor_(color)
 
         @staticmethod
-        def dress_window(win):
-            """Edge-to-edge chrome: the content runs under a transparent title
-            bar, so each window draws its own header beside the traffic lights.
-            Safe on all recent macOS; degrades to a plain window."""
-            try:
-                from Cocoa import (NSWindowStyleMaskFullSizeContentView,
-                                   NSWindowTitleHidden)
-                win.setStyleMask_(win.styleMask() | NSWindowStyleMaskFullSizeContentView)
-                win.setTitlebarAppearsTransparent_(True)
-                win.setTitleVisibility_(NSWindowTitleHidden)
-                win.setMovableByWindowBackground_(True)
-                _apply_appearance(win)   # dark charcoal unless the user chose otherwise
-            except Exception:  # noqa: BLE001
-                pass
-
-        @staticmethod
-        def backing(frame):
-            """A window's content view, painted the flat window background."""
-            v = NSView.alloc().initWithFrame_(frame)
-            v.setWantsLayer_(True)
-            _paint(v.layer(), "setBackgroundColor_", _Glass.WINDOW_BG)
-            v.setAutoresizingMask_(_SIZABLE)
-            return v
-
-        @staticmethod
         def round_layer(view, radius, mask=True):
             """Layer-back `view`, round it, and use the continuous curve when
             available. Caller owns any shadow (a masked layer can't cast one)."""
@@ -7766,78 +7517,6 @@ def _glass():
                 except Exception:  # noqa: BLE001
                     pass
             return layer
-
-        @staticmethod
-        def fill(view, fill=None, rim=None, radius=None, dark=False):
-            """Give `view` a flat fill and/or a 1px rim (palette token NAMES) and
-            a radius. `dark=True` paints the static dark colours, for the
-            surfaces pinned dark; otherwise the colours re-theme live."""
-            if radius is not None:
-                layer = _Glass.round_layer(view, radius)
-            else:
-                view.setWantsLayer_(True)
-                layer = view.layer()
-            if layer is None:
-                return None
-            for which, token in (("setBackgroundColor_", fill),
-                                 ("setBorderColor_", rim)):
-                if token is None:
-                    continue
-                if dark:
-                    getattr(layer, which)(getattr(_Dark, token).CGColor())
-                else:
-                    _paint(layer, which, getattr(_Glass, token))
-            if rim is not None:
-                layer.setBorderWidth_(1.0)
-            return layer
-
-        @staticmethod
-        def hairline(frame, token="SEPARATOR", dark=False):
-            """A 1pt separator view."""
-            v = NSView.alloc().initWithFrame_(frame)
-            _Glass.fill(v, fill=token, dark=dark)
-            return v
-
-        @staticmethod
-        def card(view, dark=False):
-            """Style `view` as a grouped container: flat card fill, 1px rim,
-            container radius. No blur and no shadow — a column of them must read
-            as a list, not as floating rectangles."""
-            return _Glass.fill(view, "CARD_FILL", "RIM", _Glass.R_CONTAINER, dark)
-
-        @staticmethod
-        def set_button_title(btn, title, color, font=None):
-            """(Re)title a borderless button in `color`. A plain setTitle_ drops
-            the attributed colour, so every title change goes through here."""
-            font = font or _Glass.font(_Glass.BODY, _Glass.MEDIUM)
-            try:
-                from Cocoa import (NSAttributedString, NSFontAttributeName,
-                                   NSForegroundColorAttributeName,
-                                   NSParagraphStyleAttributeName,
-                                   NSMutableParagraphStyle, NSTextAlignmentCenter)
-                para = NSMutableParagraphStyle.alloc().init()
-                para.setAlignment_(NSTextAlignmentCenter)
-                btn.setAttributedTitle_(
-                    NSAttributedString.alloc().initWithString_attributes_(
-                        title, {NSForegroundColorAttributeName: color,
-                                NSFontAttributeName: font,
-                                NSParagraphStyleAttributeName: para}))
-            except Exception:  # noqa: BLE001
-                btn.setTitle_(title)
-                btn.setFont_(font)
-
-        @staticmethod
-        def title_width(title, font=None):
-            """Rendered width of `title`, for buttons sized as text + padding."""
-            font = font or _Glass.font(_Glass.BODY, _Glass.MEDIUM)
-            try:
-                import math
-                from Cocoa import NSAttributedString, NSFontAttributeName
-                s = NSAttributedString.alloc().initWithString_attributes_(
-                    title, {NSFontAttributeName: font})
-                return float(math.ceil(s.size().width))
-            except Exception:  # noqa: BLE001
-                return 7.0 * len(title)
 
         @staticmethod
         def button(title, target, action, primary=False, destructive=False,
@@ -7878,86 +7557,6 @@ def _glass():
             btn.setToolTip_(label)
             btn.setAccessibilityLabel_(label)
             return btn
-
-        @staticmethod
-        def accent_button(title, target, action, symbol=None):
-            """THE primary action: flat lime, control radius, ink title. At most
-            one per screen. Returns a borderless layer-backed NSButton; the
-            caller frames it (title_width + padding)."""
-            btn = NSButton.buttonWithTitle_target_action_(title, target, action)
-            btn.setBordered_(False)
-            if symbol is not None:
-                img = _phosphor_sf(symbol, point=13.0)
-                if img is not None:
-                    btn.setImage_(img)
-                    try:
-                        from Cocoa import NSImageLeft
-                        btn.setImagePosition_(NSImageLeft)
-                        btn.setImageHugsTitle_(True)      # glyph beside the title
-                    except Exception:  # noqa: BLE001
-                        pass
-            try:
-                btn.setContentTintColor_(_Glass.INK)      # tints the symbol
-            except Exception:  # noqa: BLE001
-                pass
-            if btn.image() is not None:
-                title = "\u2009" + title     # a hair of air after the glyph
-            _Glass.set_button_title(btn, title, _Glass.INK)
-            layer = _Glass.round_layer(btn, _Glass.R_CONTROL)
-            if layer is not None:
-                layer.setBackgroundColor_(_Glass.ACCENT.CGColor())
-            return btn
-
-        @staticmethod
-        def quiet_button(title, target, action, symbol=None, dark=False,
-                         symbol_pt=13.0):
-            """A secondary button: control fill, 1px rim, control radius. With an
-            empty `title` it is an icon button."""
-            img = _phosphor_sf(symbol, point=symbol_pt) if symbol else None
-            if not title and img is not None:
-                btn = NSButton.buttonWithImage_target_action_(img, target, action)
-            else:
-                btn = NSButton.buttonWithTitle_target_action_(title, target, action)
-                if img is not None:
-                    btn.setImage_(img)
-                    try:
-                        from Cocoa import NSImageLeft
-                        btn.setImagePosition_(NSImageLeft)
-                        btn.setImageHugsTitle_(True)      # glyph beside the title
-                    except Exception:  # noqa: BLE001
-                        pass
-            btn.setBordered_(False)
-            ns = _Dark if dark else _Glass
-            color = ns.white(0.72)
-            try:
-                btn.setContentTintColor_(color)
-            except Exception:  # noqa: BLE001
-                pass
-            if title:
-                if btn.image() is not None:
-                    title = "\u2009" + title     # a hair of air after the glyph
-                _Glass.set_button_title(
-                    btn, title, color, _Glass.font(_Glass.BODY, _Glass.REGULAR))
-            _Glass.fill(btn, "CONTROL_FILL", "RIM", _Glass.R_CONTROL, dark)
-            return btn
-
-    for _name, _dark_rgba, _light_rgba in _PALETTE:
-        setattr(_Glass, _name, _dyn(_dark_rgba, _light_rgba))
-        setattr(_Dark, _name, _srgb(_dark_rgba))
-
-    # Text, lines and the window background are the system's own colours: they
-    # follow the theme, Increase Contrast and desktop tinting by themselves.
-    for _name, _sel in (("WINDOW_BG", "windowBackgroundColor"),
-                        ("TEXT_1", "labelColor"),
-                        ("TEXT_2", "secondaryLabelColor"),
-                        ("TEXT_3", "secondaryLabelColor"),
-                        ("TEXT_4", "tertiaryLabelColor"),
-                        ("ICON_ACTIVE", "labelColor"),
-                        ("ICON", "secondaryLabelColor"),
-                        ("ICON_QUIET", "tertiaryLabelColor"),
-                        ("SEPARATOR", "separatorColor"),
-                        ("DIVIDER", "separatorColor")):
-        setattr(_Glass, _name, getattr(NSColor, _sel)())
 
     _GLASS = _Glass
     return _GLASS
@@ -10435,11 +10034,7 @@ def _history_controller_class():
             self._app._show_settings_window()
 
         def openPrivacy_(self, _sender):
-            self._app._show_settings_window()
-            try:
-                self._app._settings_ctrl.show(pane="Privacy")
-            except Exception:  # noqa: BLE001  Settings is open at least
-                pass
+            self._app._show_settings_window("Privacy")
 
     _HISTORY_CTRL_CLASS = _HistoryController
     return _HISTORY_CTRL_CLASS
@@ -11550,14 +11145,6 @@ def _settings_controller_class():
                 # at the next launch without a word (a trailing comma in a
                 # hand-edited config.json was enough).
                 self._config_not_saved()
-            if key == "mode":
-                # The popover bakes hold/toggle into its pill + Start button
-                # at build time — rebuild it on next open so it can't show
-                # "Hold to talk" after a live switch to Toggle.
-                try:
-                    self._app._invalidate_popover()
-                except Exception:  # noqa: BLE001
-                    pass
 
         @objc.python_method
         def _config_problem(self):

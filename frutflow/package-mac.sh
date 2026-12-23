@@ -47,9 +47,8 @@ done
 # installer archive. Neither does "Install frut Flow from GitHub.command": that is
 # the OTHER delivery route's single-file entry point, and inside this payload it
 # would only land in the install directory as a button that re-downloads the app.
-mkdir -p "$STAGE/assets/phosphor"
+mkdir -p "$STAGE/assets"
 cp -p "$ROOT/assets/frut-flow.icns" "$STAGE/assets/"
-rsync -a --exclude ".DS_Store" "$ROOT/assets/phosphor/" "$STAGE/assets/phosphor/"
 
 cat > "$STAGE/README_FIRST.txt" <<'README'
 frut Flow - quick setup

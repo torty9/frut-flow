@@ -463,6 +463,6 @@ an app out of History altogether — for a single app.
 - **Repair model:** [Qwen2.5-1.5B-Instruct](https://huggingface.co/mlx-community/Qwen2.5-1.5B-Instruct-4bit)
   (Apache-2.0) via [mlx-lm](https://github.com/ml-explore/mlx-lm), used by the
   optional on-device cleanup.
-- **Icons:** [Phosphor Icons](https://phosphoricons.com) — MIT License,
-  © Phosphor Icons.
+- **Icons (Windows version):** [Phosphor Icons](https://phosphoricons.com) — MIT
+  License, © Phosphor Icons. The Mac app uses Apple's SF Symbols.
 - **Libraries:** rapidfuzz, jellyfish, sounddevice, pynput, numpy, pyobjc.

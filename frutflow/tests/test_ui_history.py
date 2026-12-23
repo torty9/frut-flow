@@ -245,7 +245,7 @@ class HistoryWindowTests(_CocoaCase):
         ctrl._reload()
         self.assertEqual(said()[0], "History Is Off")
         ctrl._empty_button.performClick_(None)
-        self.app._settings_ctrl.show.assert_called_once_with(pane="Privacy")
+        self.app._show_settings_window.assert_called_with("Privacy")
         _write(_entry("kept from before"))
         ctrl._reload()
         self.assertEqual(ctrl._rows[0][1], "notice")             # above what is left
