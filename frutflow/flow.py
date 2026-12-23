@@ -2439,6 +2439,23 @@ def update_correction(old_heard: str, heard: str, correct: str, *,
     return True
 
 
+def delete_correction(heard: str) -> bool:
+    """Forget one saved correction and its example. False when no row is saved
+    under exactly `heard`."""
+    heard = _clean_text_value(heard, max_chars=160)
+    with _PERSONALIZATION_LOCK:
+        corr = _load_corrections_for_update()
+        if corr.pop(heard, None) is None:
+            return False
+        _write_private_json(CORRECTIONS_PATH, corr, indent=2)
+        raw_ex, ok = _read_json_for_update(CORRECTION_EXAMPLES_PATH, {})
+        if ok:      # optional metadata; a damaged file is left as it is
+            examples = _sanitize_correction_examples(raw_ex)
+            if examples.pop(heard, None) is not None:
+                _write_private_json(CORRECTION_EXAMPLES_PATH, examples, indent=2)
+    return True
+
+
 # --- technical literals ------------------------------------------------------
 # URLs, e-mail addresses, paths, identifiers and `code` are copied, not spoken
 # prose: rewriting part of "https://vercel.com/versal" or "user_versal" changes
@@ -6636,63 +6653,6 @@ def _relaunch_app_detached(delay: float = 1.0) -> None:
     )
 
 
-def _teach_word_interactive() -> None:
-    """Menu 'Teach a Word…' — the same two-dialog flow as the .command file, but
-    in-process. Run on a background thread so the menu click never blocks the run
-    loop while the dialogs are up."""
-    def _ask(prompt: str, save: bool = False, default: str = "") -> str:
-        btn = "Save" if save else "Next"
-        # ensure_ascii=False is REQUIRED: AppleScript string literals accept
-        # literal UTF-8 but reject json's \\uXXXX escapes, so accented words
-        # (früt, café) would otherwise fail to compile and silently not save.
-        script = (
-            'try\n'
-            f'  set r to text returned of (display dialog {json.dumps(prompt, ensure_ascii=False)} '
-            f'default answer {json.dumps(default, ensure_ascii=False)} with title "Teach früt Flow" '
-            f'buttons {{"Cancel", "{btn}"}} default button "{btn}")\n'
-            '  return r\n'
-            'on error\n  return ""\nend try'
-        )
-        try:
-            out = subprocess.run([OSASCRIPT, "-e", script],
-                                 capture_output=True, text=True, timeout=300)
-            return out.stdout.strip()
-        except Exception:  # noqa: BLE001
-            return ""
-
-    heard = _ask("Teach früt Flow a fix.\n\nWhat did it type WRONG?  "
-                 "(the word it got wrong)")
-    if not heard:
-        return
-    correct = _ask(f'What should it have typed instead of "{heard}"?')
-    if not correct:
-        return
-    context_hint = _ask(
-        "Optional context.\n\nAdd the sentence or situation where this fix matters "
-        "(leave blank to skip).")
-    app_hint = _ask(
-        "Optional app.\n\nUse this fix especially in which app? "
-        "(leave blank to use it everywhere).",
-        save=True,
-        default=_focused_app_name() or "",
-    )
-    try:
-        add_correction(heard, correct, context=context_hint, app=app_hint)
-    except Exception as e:  # noqa: BLE001
-        print(f"[flow] teach-a-word failed: {e}", flush=True)
-        return
-    msg = (f'Saved. früt Flow will now type "{correct}" instead of "{heard}" '
-           'from your next dictation on.')
-    try:
-        subprocess.run([OSASCRIPT, "-e",
-                        f'display dialog {json.dumps(msg, ensure_ascii=False)} '
-                        'with title "früt Flow" '
-                        'buttons {"Great"} default button "Great"'],
-                       capture_output=True, text=True, timeout=120)
-    except Exception:  # noqa: BLE001
-        pass
-
-
 _MENU_ACTIONS_CLASS = None
 
 
@@ -7964,29 +7924,615 @@ def _sync_activation_policy():
         pass
 
 
+def _snap_to_words(text: str, start: int, end: int) -> tuple:
+    """Grow the selection text[start:end] to whole words, without the punctuation
+    around them. (start, start) when it holds no word."""
+    def gap(ch):
+        return ch.isspace() or ch in "—–"
+    a, b = max(0, start), min(len(text), end)
+    while a < b and gap(text[a]):
+        a += 1
+    while b > a and gap(text[b - 1]):
+        b -= 1
+    if a >= b:
+        return start, start
+    while a > 0 and not gap(text[a - 1]):
+        a -= 1
+    while b < len(text) and not gap(text[b]):
+        b += 1
+    while a < b and text[a] in _LITERAL_LEAD + "„":
+        a += 1
+    while b > a and text[b - 1] in _LITERAL_TRAIL:
+        b -= 1
+    return a, b
+
+
+def _example_around(text: str, word: str, limit: int = 300) -> str:
+    """The sentence of a dictation that holds `word`, short enough to be saved as
+    its example: the whole dictation would be cut off before reaching a word
+    near its end."""
+    i = text.lower().find(word.lower())
+    if i < 0:
+        return text[:limit].strip()
+    a = max(text.rfind(c, 0, i) for c in ".!?\n") + 1
+    ends = [e for e in (text.find(c, i + len(word)) for c in ".!?\n") if e >= 0]
+    b = min(ends) + 1 if ends else len(text)
+    if b - a > limit:
+        a = max(a, i - max(0, limit - len(word)) // 2)
+        b = a + limit
+    return text[a:b].strip()
+
+
+_TEACH_CTRL_CLASS = None
+
+
+def _teach_controller_class():
+    """Lazily build the controller for the Teach a Word panel: one small window
+    that adds a correction, or edits and deletes a saved one.
+
+    "When früt Flow writes" [heard] / "Change it to" [correct], a "Mainly in" app
+    and an optional example sentence. Opened from a dictation it shows that text
+    so the wrong word can be selected instead of retyped. Problems show on one
+    line under the fields, never as an alert. It keeps nothing between uses."""
+    global _TEACH_CTRL_CLASS
+    if _TEACH_CTRL_CLASS is not None:
+        return _TEACH_CTRL_CLASS
+    import objc
+    from Cocoa import (
+        NSObject, NSView, NSWindow, NSScrollView, NSTextView, NSTextField,
+        NSImageView, NSStackView, NSButton, NSPopUpButton, NSMenuItem, NSColor,
+        NSWorkspace, NSApplication, NSTimer, NSOperationQueue,
+        NSApplicationActivationPolicyRegular, NSBackingStoreBuffered,
+        NSWindowStyleMaskTitled, NSWindowStyleMaskClosable,
+        NSMakeRect, NSMakeSize, NSMakeRange, NSAttributedString,
+        NSFontAttributeName, NSStringDrawingUsesLineFragmentOrigin,
+    )
+    G = _glass()
+    WIDTH, PAD = 420.0, 20.0
+    INNER = WIDTH - 2 * PAD
+    VERTICAL, HORIZONTAL = 1, 0
+    LEADING, CENTER_X, CENTER_Y = 5, 9, 10      # NSLayoutAttribute
+
+    def _stack(views, orientation, spacing, alignment):
+        st = NSStackView.stackViewWithViews_(views)
+        st.setOrientation_(orientation)
+        st.setSpacing_(spacing)
+        st.setAlignment_(alignment)
+        st.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        return st
+
+    def _wrapping(text, size, color):
+        f = NSTextField.wrappingLabelWithString_(text)
+        f.setFont_(G.font(size))
+        f.setTextColor_(color)
+        f.setSelectable_(False)
+        f.setPreferredMaxLayoutWidth_(INNER)
+        f.setContentCompressionResistancePriority_forOrientation_(250, 0)
+        return f
+
+    def _tilde(error):
+        return str(error).replace(str(Path.home()), "~")
+
+    def _running_apps():
+        """(name, icon) of every app with a Dock icon, by name."""
+        found = {}
+        for a in NSWorkspace.sharedWorkspace().runningApplications():
+            if a.activationPolicy() != 0 or a.processIdentifier() == os.getpid():
+                continue
+            name = a.localizedName()
+            if name and str(name) != "früt Flow":
+                found[str(name)] = a.icon()
+        return sorted(found.items(), key=lambda kv: kv[0].casefold())
+
+    # A click or drag in the sentence is over when mouseDown_ returns (AppKit
+    # tracks the mouse inside it), so only then may the focus move on.
+    class _SentenceView(NSTextView):
+        def keyDown_(self, event):
+            if event.keyCode() == 48:       # Tab moves on: nothing to type here
+                back = event.modifierFlags() & (1 << 17)
+                if back:
+                    self.window().selectPreviousKeyView_(self)
+                else:
+                    self.window().selectNextKeyView_(self)
+                return
+            objc.super(_SentenceView, self).keyDown_(event)
+
+        def mouseDown_(self, event):
+            objc.super(_SentenceView, self).mouseDown_(event)
+            ctrl = getattr(self, "_ctrl", None)
+            if ctrl is not None:
+                ctrl._take_selection(True)
+
+    class _TeachController(NSObject):
+        def initWithApp_(self, app):
+            self = objc.super(_TeachController, self).init()
+            if self is None:
+                return None
+            self._app = app
+            self._edit = None
+            self._sentence = ""
+            self._on_done = None
+            self._timer = None
+            self._clash = None
+            self._failure = None
+            self._selecting = False
+            self._build()
+            return self
+
+        # -- build ----------------------------------------------------------
+        @objc.python_method
+        def _build(self):
+            win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+                NSMakeRect(0, 0, WIDTH, 260),
+                NSWindowStyleMaskTitled | NSWindowStyleMaskClosable,
+                NSBackingStoreBuffered, False)
+            win.setReleasedWhenClosed_(False)
+            win.setDelegate_(self)
+            win.setAutorecalculatesKeyViewLoop_(True)
+            _apply_appearance(win)
+            self._win = win
+            content = win.contentView()
+
+            self._lead = _wrapping("", G.BODY, G.TEXT_2)
+
+            # the dictation to pick the wrong word from
+            scroll = NSScrollView.alloc().initWithFrame_(
+                NSMakeRect(0, 0, INNER, 60))
+            scroll.setBorderType_(2)            # NSBezelBorder
+            scroll.setHasVerticalScroller_(True)
+            scroll.setAutohidesScrollers_(True)
+            size = scroll.contentSize()
+            tv = _SentenceView.alloc().initWithFrame_(
+                NSMakeRect(0, 0, size.width, size.height))
+            tv.setEditable_(False)
+            tv.setSelectable_(True)
+            tv.setRichText_(False)
+            tv.setFont_(G.font(G.BODY))
+            tv.setTextColor_(G.TEXT_1)
+            tv.setTextContainerInset_(NSMakeSize(4, 6))
+            tv.setVerticallyResizable_(True)
+            tv.setAutoresizingMask_(2)          # NSViewWidthSizable
+            tv.setAccessibilityLabel_("Dictation")
+            tv._ctrl = self
+            tv.setDelegate_(self)
+            scroll.setDocumentView_(tv)
+            scroll.setTranslatesAutoresizingMaskIntoConstraints_(False)
+            self._scroll, self._tv = scroll, tv
+            self._scroll_h = scroll.heightAnchor().constraintEqualToConstant_(60)
+            self._scroll_h.setActive_(True)
+
+            def _field(label, placeholder):
+                title = NSTextField.labelWithString_(label)
+                title.setFont_(G.font(G.BODY))
+                f = NSTextField.textFieldWithString_("")
+                f.setFont_(G.font(G.BODY))
+                f.setPlaceholderString_(placeholder)
+                f.setDelegate_(self)
+                f.cell().setScrollable_(True)
+                f.setAccessibilityLabel_(label)
+                f.setContentCompressionResistancePriority_forOrientation_(250, 0)
+                return title, f
+
+            l1, self._heard = _field("When früt Flow writes", "The wrong word")
+            l2, self._correct = _field("Change it to", "The right word")
+
+            app_label = NSTextField.labelWithString_("Mainly in")
+            app_label.setFont_(G.font(G.BODY))
+            pop = NSPopUpButton.alloc().initWithFrame_pullsDown_(
+                NSMakeRect(0, 0, 200, 26), False)
+            pop.setAccessibilityLabel_("Mainly in")
+            # Not a filter: the fix applies everywhere (apply_corrections); the
+            # app only tells the clean-up step where it matters most.
+            pop.setToolTip_("The fix works in every app. This says where it "
+                            "matters most.")
+            pop.setContentCompressionResistancePriority_forOrientation_(250, 0)
+            self._apps = pop
+            app_row = _stack([app_label, pop], HORIZONTAL, 8.0, CENTER_Y)
+
+            more = NSButton.buttonWithTitle_target_action_(
+                "\u2009Add an example sentence", self, "toggleExample:")
+            more.setBordered_(False)
+            more.setFont_(G.font(G.BODY))
+            more.setImagePosition_(2)           # NSImageLeft
+            more.setImageHugsTitle_(True)
+            self._more = more
+            example = NSTextField.wrappingLabelWithString_("")
+            example.setEditable_(True)
+            example.setBezeled_(True)
+            example.setDrawsBackground_(True)
+            example.setFont_(G.font(G.BODY))
+            example.setPlaceholderString_("A sentence where you say this word")
+            example.setAccessibilityLabel_("Example sentence")
+            example.setPreferredMaxLayoutWidth_(INNER)
+            example.setContentCompressionResistancePriority_forOrientation_(250, 0)
+            example.setTranslatesAutoresizingMaskIntoConstraints_(False)
+            example.heightAnchor().constraintEqualToConstant_(54).setActive_(True)
+            self._example = example
+
+            warn = NSImageView.alloc().init()
+            warn.setImage_(_symbol_image("exclamationmark.triangle.fill", 13.0,
+                                         desc="Warning"))
+            warn.setContentHuggingPriority_forOrientation_(751, 0)
+            self._warn = warn
+            self._message = _wrapping("", G.SECONDARY, G.TEXT_1)
+            self._message.setPreferredMaxLayoutWidth_(INNER - 24)
+            self._problem = _stack([warn, self._message], HORIZONTAL, 6.0, 3)
+
+            self._delete = G.button("Delete", self, "deleteWord:",
+                                    destructive=True, large=True)
+            self._cancel = G.button("Cancel", self, "cancel:", large=True)
+            self._cancel.setKeyEquivalent_("\x1b")
+            self._save = G.button("Save", self, "save:", primary=True,
+                                  large=True)
+            gap = NSView.alloc().init()
+            gap.setContentHuggingPriority_forOrientation_(1, 0)
+            buttons = _stack([self._delete, gap, self._cancel, self._save],
+                             HORIZONTAL, 8.0, CENTER_Y)
+            for b in (self._cancel, self._save):
+                b.widthAnchor().constraintGreaterThanOrEqualToConstant_(
+                    84).setActive_(True)
+
+            form = _stack([self._lead, scroll, l1, self._heard, l2,
+                           self._correct, app_row, more, example,
+                           self._problem, buttons], VERTICAL, 6.0, LEADING)
+            for v, after in ((self._lead, 10.0), (scroll, 14.0),
+                             (self._heard, 12.0), (self._correct, 14.0),
+                             (app_row, 10.0), (more, 14.0), (example, 16.0),
+                             (self._problem, 16.0)):
+                form.setCustomSpacing_afterView_(after, v)
+            self._form = form
+            content.addSubview_(form)
+            for v in (self._lead, scroll, self._heard, self._correct, example,
+                      self._problem, buttons):
+                v.widthAnchor().constraintEqualToAnchor_(
+                    form.widthAnchor()).setActive_(True)
+            app_row.widthAnchor().constraintLessThanOrEqualToAnchor_(
+                form.widthAnchor()).setActive_(True)
+
+            # shown in the form's place for a moment after Save or Delete
+            tick = NSImageView.alloc().init()
+            tick.setImage_(_symbol_image(
+                "checkmark.circle.fill", 34.0, desc="Done",
+                colors=[NSColor.whiteColor(), NSColor.systemGreenColor()]))
+            self._done_text = _wrapping("", G.BODY, G.TEXT_1)
+            self._done_text.setAlignment_(1)    # centre
+            done = _stack([tick, self._done_text], VERTICAL, 12.0, CENTER_X)
+            done.setHidden_(True)
+            self._done = done
+            content.addSubview_(done)
+
+            for c in (
+                    form.topAnchor().constraintEqualToAnchor_constant_(
+                        content.topAnchor(), 16.0),
+                    form.leadingAnchor().constraintEqualToAnchor_constant_(
+                        content.leadingAnchor(), PAD),
+                    form.widthAnchor().constraintEqualToConstant_(INNER),
+                    done.centerXAnchor().constraintEqualToAnchor_(
+                        content.centerXAnchor()),
+                    done.centerYAnchor().constraintEqualToAnchor_(
+                        content.centerYAnchor()),
+                    done.widthAnchor().constraintEqualToConstant_(INNER),
+                    self._done_text.widthAnchor().constraintEqualToAnchor_(
+                        done.widthAnchor())):
+                c.setActive_(True)
+
+        @objc.python_method
+        def _resize(self):
+            """Fit the window's height to the form, keeping its top edge put."""
+            win = self._win
+            win.contentView().layoutSubtreeIfNeeded()
+            height = self._form.fittingSize().height + 16.0 + PAD
+            new = win.frameRectForContentRect_(NSMakeRect(0, 0, WIDTH, height))
+            old = win.frame()
+            top = old.origin.y + old.size.height
+            win.setFrame_display_(NSMakeRect(
+                old.origin.x, top - new.size.height, new.size.width,
+                new.size.height), True)
+
+        # -- opening --------------------------------------------------------
+        @objc.python_method
+        def show(self, sentence="", app="", edit=None, on_done=None):
+            self._stop_timer()
+            saved = load_corrections()
+            edit = str(edit) if edit else None
+            heard, correct, context = "", "", ""
+            if edit is not None:
+                heard = edit
+                if edit in saved:
+                    example = load_correction_examples().get(edit, {})
+                    correct = saved[edit]
+                    context = example.get("context", "")
+                    app = example.get("app", "")
+                else:
+                    edit = None         # gone meanwhile: offer to add it again
+            self._edit = edit
+            self._sentence = str(sentence or "").strip() if edit is None else ""
+            self._on_done = on_done
+            self._clash = self._failure = None
+
+            self._win.setTitle_("Edit Word" if edit else "Teach a Word")
+            self._lead.setStringValue_(
+                "Select the word that came out wrong." if self._sentence
+                else "Fix a word that keeps coming out wrong.")
+            self._lead.setHidden_(edit is not None)
+            self._selecting = True
+            self._tv.setString_(self._sentence)
+            self._tv.setSelectedRange_(NSMakeRange(0, 0))
+            self._selecting = False
+            self._scroll.setHidden_(not self._sentence)
+            if self._sentence:
+                self._fit_sentence()
+            self._heard.setStringValue_(heard)
+            self._correct.setStringValue_(correct)
+            self._example.setStringValue_(context)
+            # A dictation is its own example sentence.
+            self._more.setHidden_(bool(self._sentence))
+            self._set_example_open(bool(context) and not self._sentence)
+            self._fill_apps(str(app or ""))
+            self._delete.setHidden_(edit is None)
+            self._form.setHidden_(False)
+            self._done.setHidden_(True)
+            self._refresh()
+            self._bring_forward()
+            self._win.makeFirstResponder_(
+                self._correct if edit else self._heard)
+
+        @objc.python_method
+        def _bring_forward(self):
+            ns = NSApplication.sharedApplication()
+            ns.setActivationPolicy_(NSApplicationActivationPolicyRegular)
+            ns.activateIgnoringOtherApps_(True)
+            if not self._win.isVisible():
+                self._win.center()
+            self._win.makeKeyAndOrderFront_(None)
+
+        @objc.python_method
+        def _fit_sentence(self):
+            """Two to six lines tall; a longer dictation scrolls."""
+            def _height(text):
+                return NSAttributedString.alloc().initWithString_attributes_(
+                    text, {NSFontAttributeName: G.font(G.BODY)}
+                ).boundingRectWithSize_options_(
+                    NSMakeSize(INNER - 24, 1e6),
+                    NSStringDrawingUsesLineFragmentOrigin).size.height
+            line = _height("A")
+            lines = round(_height(self._sentence) / line)
+            # whole lines, plus the inset above and below and the border
+            self._scroll_h.setConstant_(min(max(lines, 2), 6) * line + 16.0)
+            self._tv.scrollRangeToVisible_(NSMakeRange(0, 0))
+
+        @objc.python_method
+        def _fill_apps(self, chosen):
+            pop = self._apps
+            pop.removeAllItems()
+            menu = pop.menu()
+
+            def _add(title, name, icon=None):
+                # Menu items directly: addItemWithTitle_ drops same-named ones.
+                item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                    title, None, "")
+                item.setRepresentedObject_(name)
+                if icon is not None:
+                    icon = icon.copy()
+                    icon.setSize_(NSMakeSize(16, 16))
+                    item.setImage_(icon)
+                menu.addItem_(item)
+                return item
+
+            _add("Any App", "")
+            menu.addItem_(NSMenuItem.separatorItem())
+            apps = _running_apps()
+            if chosen and chosen != "früt Flow" \
+                    and chosen not in [n for n, _i in apps]:
+                apps = [(chosen, None)] + apps
+            pick = pop.itemAtIndex_(0)
+            for name, icon in apps:
+                item = _add(name, name, icon)
+                if name == chosen:
+                    pick = item
+            pop.selectItem_(pick)
+
+        # -- live state -----------------------------------------------------
+        @objc.python_method
+        def _values(self):
+            def clean_(field, limit=160):
+                return _clean_text_value(str(field.stringValue()),
+                                         max_chars=limit)
+            return clean_(self._heard), clean_(self._correct)
+
+        @objc.python_method
+        def _find_clash(self, heard, correct):
+            """(heard, correct) of a saved row that saving would replace."""
+            if not heard or (self._edit == heard):
+                return None
+            found = None
+            for k, v in load_corrections().items():
+                if (k != self._edit and k.casefold() == heard.casefold()
+                        and (self._edit is not None or v != correct)):
+                    found = (k, v)
+            return found
+
+        @objc.python_method
+        def _refresh(self):
+            heard, correct = self._values()
+            ready = bool(heard and correct and heard != correct)
+            self._clash = self._find_clash(heard, correct) if ready else None
+            text, color = None, NSColor.systemOrangeColor()
+            if self._failure:
+                text, color = self._failure, NSColor.systemRedColor()
+            elif heard and heard == correct:
+                text = "Both are the same. Change one of them."
+            elif self._clash:
+                text = (f"“{self._clash[0]}” already changes to "
+                        f"“{self._clash[1]}”. Saving replaces that.")
+            self._save.setEnabled_(ready)
+            self._save.setTitle_("Replace" if self._clash else "Save")
+            self._message.setStringValue_(text or "")
+            self._warn.setContentTintColor_(color)
+            self._problem.setHidden_(text is None)
+            self._resize()
+
+        def controlTextDidChange_(self, note):
+            self._failure = None
+            self._refresh()
+
+        def textViewDidChangeSelection_(self, note):
+            self._take_selection(False)
+
+        @objc.python_method
+        def _take_selection(self, move_on):
+            """Put the words selected in the dictation into the first field."""
+            if self._selecting or not self._sentence:
+                return
+            text = str(self._tv.string())
+            r = self._tv.selectedRange()
+            # NSString counts UTF-16 units, Python counts characters.
+            raw = text.encode("utf-16-le")
+            start = len(raw[:2 * r.location].decode("utf-16-le", "ignore"))
+            end = len(raw[:2 * (r.location + r.length)].decode("utf-16-le",
+                                                               "ignore"))
+            a, b = _snap_to_words(text, start, end)
+            if r.length == 0 or a >= b:
+                return
+            self._heard.setStringValue_(" ".join(text[a:b].split()))
+            self._failure = None
+            self._refresh()
+            if move_on:
+                def units(i):
+                    return len(text[:i].encode("utf-16-le")) // 2
+                self._selecting = True
+                self._tv.setSelectedRange_(
+                    NSMakeRange(units(a), units(b) - units(a)))
+                self._selecting = False
+                self._win.makeFirstResponder_(self._correct)
+
+        @objc.python_method
+        def _set_example_open(self, on):
+            self._example.setHidden_(not on)
+            self._more.setImage_(_symbol_image(
+                "chevron.down" if on else "chevron.right", 11.0))
+            self._more.setAccessibilityExpanded_(on)
+
+        def toggleExample_(self, sender):
+            opening = bool(self._example.isHidden())
+            self._set_example_open(opening)
+            self._resize()
+            if opening:
+                self._win.makeFirstResponder_(self._example)
+
+        # -- actions --------------------------------------------------------
+        def save_(self, sender):
+            heard, correct = self._values()
+            if not self._form.isHidden() and heard and correct \
+                    and heard != correct:
+                shown = self._clash
+                # A row saved since the last keystroke (learning from edits)
+                # must be shown before it is replaced.
+                if self._find_clash(heard, correct) != shown:
+                    self._refresh()
+                    return
+                context = (_example_around(self._sentence, heard)
+                           if self._sentence
+                           else str(self._example.stringValue()))
+                app = str(self._apps.selectedItem().representedObject() or "")
+                try:
+                    if self._edit is None:
+                        add_correction(heard, correct, context=context, app=app)
+                    else:
+                        update_correction(self._edit, heard, correct,
+                                          context=context, app=app,
+                                          replace=shown is not None)
+                except CorrectionConflictError:
+                    self._refresh()
+                    return
+                except Exception as e:  # noqa: BLE001  disk full, damaged file
+                    self._fail(f"Couldn't save. {_tilde(e)}")
+                    return
+                self._finish(f"früt Flow will write “{correct}” from now on.")
+
+        def deleteWord_(self, sender):
+            if self._edit is None or self._form.isHidden():
+                return
+            word = self._edit
+            try:
+                delete_correction(word)
+            except Exception as e:  # noqa: BLE001
+                self._fail(f"Couldn't delete. {_tilde(e)}")
+                return
+            self._finish(f"Deleted. früt Flow will leave “{word}” as it is.")
+
+        def cancel_(self, sender):
+            self._win.performClose_(None)
+
+        @objc.python_method
+        def _fail(self, message):
+            self._failure = message
+            self._refresh()
+
+        @objc.python_method
+        def _finish(self, message):
+            done, self._on_done = self._on_done, None
+            self._done_text.setStringValue_(message)
+            self._form.setHidden_(True)
+            self._done.setHidden_(False)
+            _announce(message)
+            if done is not None:
+                try:
+                    done()
+                except Exception as e:  # noqa: BLE001
+                    print(f"[flow] teach: refresh failed: {e}", flush=True)
+            self._timer = (
+                NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
+                    1.2, False, lambda _t: self._win.close()))
+
+        @objc.python_method
+        def _stop_timer(self):
+            if self._timer is not None:
+                self._timer.invalidate()
+                self._timer = None
+
+        def windowWillClose_(self, note):
+            self._stop_timer()
+            self._on_done = None
+            NSOperationQueue.mainQueue().addOperationWithBlock_(
+                lambda: _sync_activation_policy())
+
+    def _announce(message):
+        """Have VoiceOver read the confirmation: it vanishes on its own."""
+        try:
+            from AppKit import (
+                NSAccessibilityPostNotificationWithUserInfo,
+                NSAccessibilityAnnouncementRequestedNotification,
+                NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey)
+            NSAccessibilityPostNotificationWithUserInfo(
+                NSApplication.sharedApplication(),
+                NSAccessibilityAnnouncementRequestedNotification,
+                {NSAccessibilityAnnouncementKey: message,
+                 NSAccessibilityPriorityKey: 90})
+        except Exception:  # noqa: BLE001
+            pass
+
+    _TEACH_CTRL_CLASS = _TeachController
+    return _TEACH_CTRL_CLASS
+
+
 _TRANSCRIBE_CTRL_CLASS = None
 
 
 def _transcribe_controller_class():
-    """Lazily build the controller for the 'Transcribe an audio file' window.
+    """Lazily build the controller for the Transcribe File window.
 
-    A titled, resizable window — a header strip names it beside the traffic
-    lights — with three swapped states:
-      • EMPTY   — a drop zone with a DASHED hairline (the conventional signal for
-                  a drop target), a quiet waveform glyph, the supported formats
-                  and the one primary action, 'Choose File…'. The window's
-                  content view accepts drag-and-drop of an audio file and the
-                  zone turns lime on drag-over.
-      • LOADING — a centered indeterminate NSProgressIndicator (AppKit-managed;
-                  no hand animation) + 'Transcribing "<name>"…' + a subtitle.
-      • DONE    — a file-info row (audio glyph, filename, 'N words · transcribed
-                  on-device') above the editable transcript, then Copy (the
-                  primary action) + Save… + right-aligned 'Transcribe another'
-                  (resets to EMPTY).
+    A standard titled window that follows the theme, with three states:
+      • EMPTY   — a dashed drop zone with 'Choose File…'. The whole window takes
+                  a dropped audio file; a failure is explained right here.
+      • LOADING — a progress bar (a measured one once the file is known to be in
+                  several parts) and Cancel.
+      • DONE    — the file's name, length and word count over the editable
+                  transcript; Copy (the default), Save…, Transcribe Another File…
 
-    The transcribe/copy/save wiring and the FlowApp._transcribe_path contract
-    (bg thread, serialized by FlowApp._transcribe_lock) are preserved exactly.
-    Deferred AppKit import so CLI paths never load Cocoa."""
+    The FlowApp._transcribe_path contract (bg thread, serialized by
+    FlowApp._transcribe_lock) is unchanged. Deferred AppKit import so CLI paths
+    never load Cocoa."""
     global _TRANSCRIBE_CTRL_CLASS
     if _TRANSCRIBE_CTRL_CLASS is not None:
         return _TRANSCRIBE_CTRL_CLASS
@@ -7994,18 +8540,15 @@ def _transcribe_controller_class():
     from Cocoa import (
         NSObject, NSView, NSWindow, NSScrollView, NSTextView,
         NSTextField, NSImageView, NSProgressIndicator, NSBezierPath,
-        NSOpenPanel, NSSavePanel, NSApplication, NSColor, NSAlert, NSTimer,
-        NSApplicationActivationPolicyRegular,
-        NSMakeRect, NSMakeSize, NSMakePoint, NSInsetRect, NSOperationQueue,
+        NSStackView, NSOpenPanel, NSSavePanel, NSApplication, NSColor, NSAlert,
+        NSTimer, NSMenuItem, NSApplicationActivationPolicyRegular,
+        NSMakeRect, NSMakeSize, NSInsetRect, NSOperationQueue,
         NSWindowStyleMaskTitled, NSWindowStyleMaskClosable,
         NSWindowStyleMaskResizable, NSWindowStyleMaskMiniaturizable,
-        NSBackingStoreBuffered, NSViewWidthSizable, NSViewHeightSizable,
-        NSViewMinYMargin, NSViewMaxYMargin, NSViewMinXMargin, NSViewMaxXMargin,
-        NSVisualEffectView, NSTextAlignmentCenter,
+        NSBackingStoreBuffered, NSViewWidthSizable,
         NSDragOperationCopy, NSDragOperationNone,
     )
     G = _glass()
-    D = G.dark           # the content is pinned dark: static colours throughout
     OK = 1               # NSModalResponseOK / NSFileHandlingPanelOKButton
     # Only formats CoreAudio's afconvert can actually decode. Ogg/Vorbis, raw
     # .opus, and WMA are NOT readable by AudioFile — advertising them turns the
@@ -8013,13 +8556,61 @@ def _transcribe_controller_class():
     AUDIO_TYPES = ["wav", "aiff", "aif", "aifc", "caf", "m4a", "m4b", "mp3", "mp4",
                    "aac", "flac", "mov", "amr", "3gp"]
 
-    ERROR_TXT = NSColor.colorWithSRGBRed_green_blue_alpha_(1.0, 0.62, 0.5, 1.0)
-    BEARING = 2.0        # a frame-placed label draws its text 2pt inside its frame
-    SUB_INSET = 40.0     # the drop zone's subtitle wraps this far inside its edges
+    VERTICAL, HORIZONTAL = 1, 0
+    CENTER_X, CENTER_Y = 9, 10          # NSLayoutAttribute
 
-    def _symbol(name, point_size):
-        """The template glyph for an SF Symbol name at a point size, or None."""
-        return _phosphor_sf(name, point=point_size)
+    def _stack(views, orientation=VERTICAL, spacing=8.0, alignment=CENTER_X):
+        st = NSStackView.stackViewWithViews_(views)
+        st.setOrientation_(orientation)
+        st.setSpacing_(spacing)
+        st.setAlignment_(alignment)
+        st.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        return st
+
+    def _label(size, color, weight=None, lines=1):
+        f = (NSTextField.labelWithString_("") if lines == 1
+             else NSTextField.wrappingLabelWithString_(""))
+        f.setFont_(G.font(size, G.REGULAR if weight is None else weight))
+        f.setTextColor_(color)
+        f.setSelectable_(False)
+        f.setContentCompressionResistancePriority_forOrientation_(250, 0)
+        if lines == 1:
+            f.setLineBreakMode_(5)      # NSLineBreakByTruncatingMiddle
+        else:
+            f.setAlignment_(1)          # centre
+            f.setMaximumNumberOfLines_(lines)
+            f.cell().setTruncatesLastVisibleLine_(True)
+        return f
+
+    def _symbol_view(name, point, desc):
+        iv = NSImageView.alloc().init()
+        iv.setImage_(_symbol_image(name, point, desc=desc))
+        iv.setContentTintColor_(G.TEXT_2)
+        return iv
+
+    def _pin(view, parent, top=None, leading=None, trailing=None, bottom=None):
+        view.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        for mine, theirs, value in (
+                (view.topAnchor, parent.topAnchor, top),
+                (view.leadingAnchor, parent.leadingAnchor, leading),
+                (view.trailingAnchor, parent.trailingAnchor, trailing),
+                (view.bottomAnchor, parent.bottomAnchor, bottom)):
+            if value is not None:
+                mine().constraintEqualToAnchor_constant_(
+                    theirs(), value).setActive_(True)
+
+    def _duration(path):
+        """'4:05' for a sound file, or None when its length can't be read."""
+        try:
+            from AVFoundation import AVAudioFile
+            from Cocoa import NSURL
+            f, _err = AVAudioFile.alloc().initForReading_error_(
+                NSURL.fileURLWithPath_(path), None)
+            secs = int(round(f.length() / f.processingFormat().sampleRate()))
+        except Exception:  # noqa: BLE001  a video, or gone: just leave it out
+            return None
+        h, m, sec = secs // 3600, secs // 60 % 60, secs % 60
+        return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
 
     # What a file drag carries: Finder's file URLs, and the file PROMISES that
     # Voice Memos (and Mail, Photos…) drag instead of a file that exists yet.
@@ -8056,6 +8647,16 @@ def _transcribe_controller_class():
     # transcript. Text drags (moving a selection) still work; files and file
     # promises are refused here — a new file goes through "Transcribe another".
     class _TranscriptView(NSTextView):
+        # The window's default button (Copy) is offered Return before the text
+        # is: while the transcript is being edited, Return is a new line.
+        def performKeyEquivalent_(self, event):
+            if (event.keyCode() in (36, 76)
+                    and not event.modifierFlags() & (0xF << 17)   # ⇧⌃⌥⌘
+                    and self.window().firstResponder() is self):
+                self.insertNewline_(None)
+                return True
+            return objc.super(_TranscriptView, self).performKeyEquivalent_(event)
+
         def acceptableDragTypes(self):
             types = objc.super(_TranscriptView, self).acceptableDragTypes() or []
             return [t for t in types if str(t) not in FILE_DRAG_TYPES]
@@ -8100,19 +8701,20 @@ def _transcribe_controller_class():
                     NSInsetRect(self.bounds(), 0.5, 0.5),
                     G.R_CONTAINER, G.R_CONTAINER)
                 if self._hot:
-                    G.ACCENT.colorWithAlphaComponent_(0.05).set()
+                    accent = NSColor.controlAccentColor()
+                    accent.colorWithAlphaComponent_(0.10).set()
                     path.fill()
-                    G.ACCENT.colorWithAlphaComponent_(0.5).set()
+                    accent.set()
                 else:
-                    D.white(0.18).set()
-                path.setLineWidth_(1.0)
-                path.setLineDash_count_phase_([4.0, 3.0], 2, 0.0)
+                    NSColor.tertiaryLabelColor().set()
+                path.setLineWidth_(2.0 if self._hot else 1.0)
+                path.setLineDash_count_phase_([5.0, 4.0], 2, 0.0)
                 path.stroke()
             except Exception:  # noqa: BLE001
                 pass
 
     # ---- a content view that accepts audio-file drops --------------------------
-    class _DropContentView(NSVisualEffectView):
+    class _DropContentView(NSView):
         # NOT an Obj-C initializer; set after alloc by the controller.
         def acceptsFirstResponder(self):
             return True
@@ -8165,328 +8767,150 @@ def _transcribe_controller_class():
             style = (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                      | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable)
             win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-                NSMakeRect(0, 0, 560, 496), style, NSBackingStoreBuffered, False)
-            win.setTitle_("Transcribe Audio File — früt Flow")
+                NSMakeRect(0, 0, 560, 460), style, NSBackingStoreBuffered, False)
+            win.setTitle_("Transcribe File")
             win.setReleasedWhenClosed_(False)
             win.setDelegate_(self)
-            win.setMinSize_(NSMakeSize(440, 360))
-            G.dress_window(win)
-            _pin_dark(win)       # the content is always dark; so is its chrome
+            win.setContentMinSize_(NSMakeSize(440, 360))
+            win.setAutorecalculatesKeyViewLoop_(True)
+            _apply_appearance(win)
 
-            frame = win.contentView().frame()
-            # The DROP content view: it carries the drag-and-drop plumbing. (It is
-            # a blur view, but the flat window background added below covers it.)
-            content = _DropContentView.alloc().initWithFrame_(frame)
-            content.setBlendingMode_(G.BLEND_BEHIND)
-            content.setState_(G.STATE_ACTIVE)
-            try:
-                content.setMaterial_(G.MAT_WINDOW)
-            except Exception:  # noqa: BLE001
-                pass
-            content.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
-            # This window is always dark, whatever the theme, so white text reads.
-            try:
-                from Cocoa import NSAppearance
-                ap = NSAppearance.appearanceNamed_("NSAppearanceNameVibrantDark")
-                if ap is not None:
-                    content.setAppearance_(ap)
-            except Exception:  # noqa: BLE001
-                pass
+            # The content view carries the drag-and-drop plumbing.
+            content = _DropContentView.alloc().initWithFrame_(
+                NSMakeRect(0, 0, 560, 460))
             content._ctrl = self
             content.registerForDraggedTypes_(self._drag_types())
             win.setContentView_(content)
             self._content = content
-            W = frame.size.width
-            H = frame.size.height
+            PAD = 20.0
 
-            # The flat window background, over the blur view that carries the
-            # drag-and-drop plumbing.
-            wash = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, W, H))
-            wash.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
-            G.fill(wash, fill="WINDOW_BG", dark=True)
-            content.addSubview_(wash)
+            def _column(parent, views, spacing=8.0):
+                col = _stack(views, spacing=spacing)
+                parent.addSubview_(col)
+                col.centerXAnchor().constraintEqualToAnchor_(
+                    parent.centerXAnchor()).setActive_(True)
+                col.centerYAnchor().constraintEqualToAnchor_(
+                    parent.centerYAnchor()).setActive_(True)
+                col.widthAnchor().constraintEqualToAnchor_constant_(
+                    parent.widthAnchor(), -64.0).setActive_(True)
+                for v in views:
+                    if v.isKindOfClass_(NSTextField):
+                        v.widthAnchor().constraintEqualToAnchor_(
+                            col.widthAnchor()).setActive_(True)
+                        v.setAlignment_(1)
+                return col
 
-            # ---- header: the window's title is hidden (dress_window), so name
-            # the window on the traffic lights' own line, just past them, with a
-            # hairline under that title bar. The lights are measured rather than
-            # assumed — their inset and the bar's height vary across releases.
-            PAD = 16.0
-            lights_right, lights_cy = 63.0, 14.0     # a standard 28pt title bar
-            try:
-                for which in (2, 1, 0):              # zoom, miniaturize, close
-                    b = win.standardWindowButton_(which)
-                    if b is not None and not b.isHidden():
-                        r = b.convertRect_toView_(b.bounds(), None)
-                        lights_right = r.origin.x + r.size.width
-                        lights_cy = H - (r.origin.y + r.size.height / 2.0)
-                        break
-            except Exception:  # noqa: BLE001
-                pass
-            HEADER_H = round(2.0 * lights_cy)  # the lights sit mid-bar
-            TOP = HEADER_H + PAD               # where the three states begin
-            rule = G.hairline(NSMakeRect(0, H - HEADER_H, W, 1), "DIVIDER",
-                              dark=True)
-            rule.setAutoresizingMask_(NSViewWidthSizable | NSViewMinYMargin)
-            content.addSubview_(rule)
-            heading = NSTextField.labelWithString_("Transcribe Audio File")
-            heading.setFont_(G.font(G.BODY, G.SEMIBOLD))
-            heading.setTextColor_(D.white(0.85))
-            head_x = lights_right + 18.0
-            heading.setFrame_(NSMakeRect(
-                head_x - BEARING, H - lights_cy - G.LINE_H[G.BODY] / 2.0,
-                W - head_x - PAD, G.LINE_H[G.BODY]))
-            heading.setAutoresizingMask_(NSViewWidthSizable | NSViewMinYMargin)
-            content.addSubview_(heading)
-
-            centered_x = NSViewMinXMargin | NSViewMaxXMargin
-            centered_y = NSViewMinYMargin | NSViewMaxYMargin
+            def _page_view(cls):
+                v = cls.alloc().initWithFrame_(NSMakeRect(0, 0, 520, 420))
+                v.setTranslatesAutoresizingMaskIntoConstraints_(False)
+                content.addSubview_(v)
+                _pin(v, content, PAD, PAD, -PAD, -PAD)
+                return v
 
             # ---- EMPTY state --------------------------------------------------
-            empty = _DropZone.alloc().initWithFrame_(
-                NSMakeRect(PAD, PAD, W - PAD * 2, H - PAD - TOP))
-            empty.setAutoresizingMask_(
-                NSViewWidthSizable | NSViewHeightSizable)
+            empty = _page_view(_DropZone)
             self._empty = empty
-            content.addSubview_(empty)
-
-            ew = empty.frame().size.width
-            cx = ew / 2.0
-
-            # A column centred in the zone: glyph · 14 · title · 2 · formats ·
-            # 20 · button. It is ONE view, centred as a whole, so a smaller
-            # window moves the column instead of squeezing its rows together.
-            # The glyph is monochrome — nothing has happened yet.
-            col = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, ew, 128))
-            col.setAutoresizingMask_(NSViewWidthSizable | centered_y)
-            empty.addSubview_(col)
+            glyph = _symbol_view("arrow.down.doc", 40.0, "Audio file")
+            title = _label(G.TITLE, G.TEXT_1, G.SEMIBOLD, lines=2)
+            # Wrapping, so an error's reason can run to three centred lines.
+            sub = _label(G.BODY, G.TEXT_2, lines=3)
+            hint = _label(G.BODY, G.TEXT_2, lines=2)
+            choose = G.button("Choose File…", self, "chooseFile:",
+                              primary=True, large=True)
+            col = _column(empty, [glyph, title, sub, hint, choose], 6.0)
+            col.setCustomSpacing_afterView_(14.0, glyph)
+            col.setCustomSpacing_afterView_(20.0, sub)
+            col.setCustomSpacing_afterView_(20.0, hint)
+            self._empty_glyph, self._choose = glyph, choose
             self._empty_col = col
-
-            wiv = NSImageView.alloc().initWithFrame_(
-                NSMakeRect(cx - 15, 98, 30, 30))
-            wiv.setAutoresizingMask_(centered_x)
-            wf = _symbol("waveform", 30.0)
-            if wf is not None:
-                wiv.setImage_(wf)
-            try:
-                wiv.setContentTintColor_(D.white(0.34))
-            except Exception:  # noqa: BLE001
-                pass
-            wiv.setImageScaling_(1)     # NSImageScaleProportionallyDown
-            col.addSubview_(wiv)
-            self._empty_glyph = wiv
-
-            title = NSTextField.labelWithString_(self._EMPTY_TITLE_DEFAULT)
-            title.setFrame_(NSMakeRect(0, 65, ew, G.LINE_H[G.TITLE]))
-            title.setAlignment_(NSTextAlignmentCenter)
-            title.setFont_(G.font(G.TITLE, G.SEMIBOLD))
-            title.setAutoresizingMask_(NSViewWidthSizable)
-            col.addSubview_(title)
-
-            # Wrapping, so an error's reason can run to three centred lines
-            # (see _fit_empty_sub) instead of being clipped at both ends.
-            sub = NSTextField.wrappingLabelWithString_(self._EMPTY_SUB_DEFAULT)
-            sub.setFrame_(NSMakeRect(SUB_INSET, 48, ew - 2 * SUB_INSET,
-                                     G.LINE_H[G.SECONDARY]))
-            sub.setAlignment_(NSTextAlignmentCenter)
-            sub.setFont_(G.font(G.SECONDARY, G.REGULAR))
-            sub.setSelectable_(False)
-            try:
-                sub.setMaximumNumberOfLines_(3)
-                sub.cell().setTruncatesLastVisibleLine_(True)
-            except Exception:  # noqa: BLE001
-                pass
-            sub.setAutoresizingMask_(NSViewWidthSizable)
-            col.addSubview_(sub)
-
-            choose = G.accent_button("Choose File…", self, "chooseFile:")
-            bw = G.title_width("Choose File…") + 32.0
-            choose.setFrame_(NSMakeRect(cx - bw / 2.0, 0, bw, 28))
-            choose.setAutoresizingMask_(centered_x)
-            col.addSubview_(choose)
-            self._choose = choose
-
             # Kept so a failed transcription can surface its error RIGHT HERE —
             # the drop zone is the only view left on screen after a failure.
-            self._empty_title = title
-            self._empty_sub = sub
+            self._empty_title, self._empty_sub = title, sub
+            self._empty_hint = hint
             self._reset_empty_copy()
 
             # ---- LOADING state ------------------------------------------------
-            loading = NSView.alloc().initWithFrame_(
-                NSMakeRect(PAD, PAD, W - PAD * 2, H - PAD - TOP))
-            loading.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
+            loading = _page_view(NSView)
             loading.setHidden_(True)
             self._loading = loading
-            content.addSubview_(loading)
-
-            lw = loading.frame().size.width
-            lh = loading.frame().size.height
-            lcx = lw / 2.0
-
-            # spinner · 14 · title · 3 · subtitle · 16 · Cancel, one centred
-            # column again. Its title lands about where the empty state's title
-            # was when a file is dropped.
-            lcol = NSView.alloc().initWithFrame_(
-                NSMakeRect(0, lh / 2.0 - 72, lw, 132))
-            lcol.setAutoresizingMask_(NSViewWidthSizable | centered_y)
-            loading.addSubview_(lcol)
-
-            spinner = NSProgressIndicator.alloc().initWithFrame_(
-                NSMakeRect(lcx - 16, 100, 32, 32))
-            spinner.setStyle_(1)          # NSProgressIndicatorStyleSpinning
-            spinner.setIndeterminate_(True)
-            spinner.setDisplayedWhenStopped_(False)
-            spinner.setAutoresizingMask_(centered_x)
-            lcol.addSubview_(spinner)
-            self._spinner = spinner
-
-            ltitle = NSTextField.labelWithString_("Transcribing…")
-            ltitle.setFrame_(NSMakeRect(0, 66, lw, G.LINE_H[G.TITLE]))
-            ltitle.setAlignment_(NSTextAlignmentCenter)
-            ltitle.setFont_(G.font(G.TITLE, G.SEMIBOLD))
-            ltitle.setTextColor_(D.white(0.85))
-            ltitle.setAutoresizingMask_(NSViewWidthSizable)
-            try:
-                ltitle.setLineBreakMode_(5)    # NSLineBreakByTruncatingMiddle
-            except Exception:  # noqa: BLE001
-                pass
-            lcol.addSubview_(ltitle)
-            self._loading_title = ltitle
-
-            lsub = NSTextField.labelWithString_(self._LOADING_SUB_DEFAULT)
-            lsub.setFrame_(NSMakeRect(0, 44, lw, G.LINE_H[G.SECONDARY]))
-            lsub.setAlignment_(NSTextAlignmentCenter)
-            lsub.setFont_(G.font(G.SECONDARY, G.REGULAR))
-            lsub.setTextColor_(D.TEXT_3)
-            lsub.setAutoresizingMask_(NSViewWidthSizable)
-            lcol.addSubview_(lsub)
-            self._loading_sub = lsub
-
+            ltitle = _label(G.TITLE, G.TEXT_1, G.SEMIBOLD)
+            bar = NSProgressIndicator.alloc().init()
+            bar.setStyle_(0)            # NSProgressIndicatorStyleBar
+            bar.setIndeterminate_(True)
+            bar.setAccessibilityLabel_("Transcription progress")
+            bar.widthAnchor().constraintEqualToConstant_(280).setActive_(True)
+            lsub = _label(G.SECONDARY, G.TEXT_2, lines=2)
             # A long file used to hold the GPU for its whole length with no
             # way out. Cancel stops it after the piece in flight.
-            cancel = G.quiet_button("Cancel", self, "cancelTranscribe:",
-                                    dark=True)
-            cw = G.title_width("Cancel", G.font(G.BODY, G.REGULAR)) + 32.0
-            cancel.setFrame_(NSMakeRect(lcx - cw / 2.0, 0, cw, 28))
-            cancel.setAutoresizingMask_(centered_x)
-            lcol.addSubview_(cancel)
+            cancel = G.button("Cancel", self, "cancelTranscribe:", large=True)
+            cancel.setKeyEquivalent_("\x1b")
+            col = _column(loading, [ltitle, bar, lsub, cancel], 10.0)
+            col.setCustomSpacing_afterView_(20.0, lsub)
+            self._spinner = bar
+            self._loading_title, self._loading_sub = ltitle, lsub
             self._cancel_btn = cancel
 
             # ---- DONE state ---------------------------------------------------
-            done = NSView.alloc().initWithFrame_(
-                NSMakeRect(PAD, PAD, W - PAD * 2, H - PAD - TOP))
-            done.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
+            done = _page_view(NSView)
             done.setHidden_(True)
             self._done = done
-            content.addSubview_(done)
 
-            dw = done.frame().size.width
-            dh = done.frame().size.height
+            fiv = _symbol_view("waveform", 22.0, "Transcript of")
+            fiv.setContentHuggingPriority_forOrientation_(751, 0)
+            fname = _label(G.BODY, G.TEXT_1, G.SEMIBOLD)
+            fmeta = _label(G.SECONDARY, G.TEXT_2)
+            names = _stack([fname, fmeta], spacing=2.0, alignment=5)
+            head = _stack([fiv, names], HORIZONTAL, 10.0, CENTER_Y)
+            done.addSubview_(head)
+            self._fname, self._fmeta = fname, fmeta
 
-            # file-info row at the top: 11pt above and below a name + meta line.
-            CARD_H = 54.0
-            card = NSView.alloc().initWithFrame_(
-                NSMakeRect(0, dh - CARD_H, dw, CARD_H))
-            card.setAutoresizingMask_(NSViewWidthSizable | NSViewMinYMargin)
-            G.card(card, dark=True)
-            done.addSubview_(card)
-            self._card = card
-
-            fimg = _symbol("waveform.circle.fill", 20.0)
-            if fimg is None:
-                fimg = _symbol("doc.fill", 20.0)
-            fiv = NSImageView.alloc().initWithFrame_(
-                NSMakeRect(14, (CARD_H - 20) / 2.0, 20, 20))
-            if fimg is not None:
-                fiv.setImage_(fimg)
-            try:
-                fiv.setContentTintColor_(D.ICON)
-            except Exception:  # noqa: BLE001
-                pass
-            fiv.setImageScaling_(1)
-            card.addSubview_(fiv)
-
-            text_x = 14 + 20 + 12 - BEARING
-            fname = NSTextField.labelWithString_("")
-            fname.setFrame_(NSMakeRect(text_x, CARD_H - 11 - 16, dw - text_x - 12,
-                                       G.LINE_H[G.BODY]))
-            fname.setFont_(G.font(G.BODY, G.MEDIUM))
-            fname.setTextColor_(D.TEXT_1)
-            fname.setAutoresizingMask_(NSViewWidthSizable)
-            try:
-                fname.setLineBreakMode_(5)     # NSLineBreakByTruncatingMiddle
-            except Exception:  # noqa: BLE001
-                pass
-            card.addSubview_(fname)
-            self._fname = fname
-
-            fmeta = NSTextField.labelWithString_("")
-            fmeta.setFrame_(NSMakeRect(text_x, 11, dw - text_x - 12,
-                                       G.LINE_H[G.CAPTION]))
-            fmeta.setFont_(G.font(G.CAPTION, G.REGULAR))
-            fmeta.setTextColor_(D.TEXT_3)
-            fmeta.setAutoresizingMask_(NSViewWidthSizable)
-            card.addSubview_(fmeta)
-            self._fmeta = fmeta
-
-            # editable transcript scroll under the card
-            BTN_H, GAP = 28.0, 12.0
-            BTN_ROW = BTN_H + PAD
-            scroll_h = dh - CARD_H - GAP - BTN_ROW
             scroll = NSScrollView.alloc().initWithFrame_(
-                NSMakeRect(0, BTN_ROW, dw, scroll_h))
+                NSMakeRect(0, 0, 520, 300))
+            scroll.setBorderType_(2)            # NSBezelBorder
             scroll.setHasVerticalScroller_(True)
-            scroll.setBorderType_(0)
-            scroll.setDrawsBackground_(True)
-            scroll.setBackgroundColor_(
-                NSColor.colorWithSRGBRed_green_blue_alpha_(0.0, 0.0, 0.0, 0.22))
-            scroll.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
-            G.round_layer(scroll, G.R_CONTAINER)
+            scroll.setAutohidesScrollers_(True)
+            size = scroll.contentSize()
             tv = _TranscriptView.alloc().initWithFrame_(
-                NSMakeRect(0, 0, dw, scroll_h))
+                NSMakeRect(0, 0, size.width, size.height))
             tv.setEditable_(True)
             tv.setRichText_(False)
+            tv.setAllowsUndo_(True)
+            tv.setUsesFindBar_(True)
             tv.setFont_(G.font(G.BODY, G.REGULAR))
-            tv.setDrawsBackground_(False)
-            tv.setTextColor_(D.TEXT_1)
-            try:
-                from Cocoa import NSMutableParagraphStyle
-                para = NSMutableParagraphStyle.alloc().init()
-                para.setLineSpacing_(3.5)      # body line-height ~1.46
-                tv.setDefaultParagraphStyle_(para)
-            except Exception:  # noqa: BLE001
-                pass
-            tv.setTextContainerInset_(NSMakeSize(12, 12))
+            tv.setTextColor_(NSColor.textColor())
+            tv.setTextContainerInset_(NSMakeSize(6, 8))
+            tv.setVerticallyResizable_(True)
             tv.setAutoresizingMask_(NSViewWidthSizable)
+            tv.setAccessibilityLabel_("Transcript")
+            from Cocoa import NSMutableParagraphStyle
+            para = NSMutableParagraphStyle.alloc().init()
+            para.setLineSpacing_(3.0)
+            tv.setDefaultParagraphStyle_(para)
+            tv.setTypingAttributes_({**tv.typingAttributes(),
+                                     "NSParagraphStyle": para})
             scroll.setDocumentView_(tv)
             done.addSubview_(scroll)
-            self._scroll = scroll
-            self._tv = tv
+            self._scroll, self._tv = scroll, tv
 
-            # button row: Copy (the primary action) · Save… · [spacer] ·
-            # Transcribe another
-            x = 0.0
-            self._copy_btn = G.accent_button("Copy", self, "copyText:",
-                                             symbol="doc.on.doc")
-            for btn, extra in (
-                    (self._copy_btn, 17.0),
-                    (G.quiet_button("Save…", self, "saveText:",
-                                    symbol="tray.and.arrow.down", dark=True),
-                     17.0)):
-                w = G.title_width(btn.title()) + 32.0 + extra
-                btn.setFrame_(NSMakeRect(x, 0, w, BTN_H))
-                btn.setAutoresizingMask_(NSViewMaxYMargin)
-                done.addSubview_(btn)
-                x += w + 8.0
+            again = G.button("Transcribe Another File…", self,
+                             "transcribeAnother:", large=True)
+            save = G.button("Save…", self, "saveText:", large=True)
+            copy = G.button("Copy", self, "copyText:", primary=True, large=True)
+            # wide enough for "Copied" too, so the row doesn't shift
+            copy.widthAnchor().constraintEqualToConstant_(96).setActive_(True)
+            gap = NSView.alloc().init()
+            gap.setContentHuggingPriority_forOrientation_(1, 0)
+            row = _stack([again, gap, save, copy], HORIZONTAL, 8.0, CENTER_Y)
+            done.addSubview_(row)
+            self._again, self._copy_btn = again, copy
 
-            again = G.quiet_button("Transcribe another", self, "resetToEmpty:",
-                                   dark=True)
-            aw = G.title_width("Transcribe another",
-                               G.font(G.BODY, G.REGULAR)) + 32.0
-            again.setFrame_(NSMakeRect(dw - aw, 0, aw, BTN_H))
-            again.setAutoresizingMask_(NSViewMinXMargin | NSViewMaxYMargin)
-            done.addSubview_(again)
-            self._again = again
+            _pin(head, done, top=0.0, leading=0.0, trailing=0.0)
+            _pin(scroll, done, leading=0.0, trailing=0.0)
+            _pin(row, done, leading=0.0, trailing=0.0, bottom=0.0)
+            scroll.topAnchor().constraintEqualToAnchor_constant_(
+                head.bottomAnchor(), 12.0).setActive_(True)
+            scroll.bottomAnchor().constraintEqualToAnchor_constant_(
+                row.topAnchor(), -16.0).setActive_(True)
 
             win.center()
             self._win = win
@@ -8679,13 +9103,14 @@ def _transcribe_controller_class():
             else:
                 self._spinner.stopAnimation_(None)
 
-        _LOADING_SUB_DEFAULT = ("Runs on this Mac — and dictation keeps "
-                                "working meanwhile.")
+        _LOADING_SUB_DEFAULT = ("Runs on this Mac. Dictation keeps working "
+                                "meanwhile.")
 
         @objc.python_method
         def _set_loading(self, title, sub=None):
             self._loading_title.setStringValue_(title)
             self._loading_sub.setStringValue_(sub or self._LOADING_SUB_DEFAULT)
+            self._spinner.setIndeterminate_(True)    # until the parts are known
             self._cancel_btn.setEnabled_(True)
 
         @objc.python_method
@@ -8706,11 +9131,16 @@ def _transcribe_controller_class():
 
         @objc.python_method
         def _show_progress(self, part, total, cancel):
-            """'Part 2 of 5' under the title (called from the worker thread)."""
+            """Fill the bar and say 'Part 2 of 5' (called from the worker
+            thread, before each part)."""
             def _main():
                 if self._busy and not cancel.is_set():
+                    self._spinner.stopAnimation_(None)
+                    self._spinner.setIndeterminate_(False)
+                    self._spinner.setMaxValue_(total)
+                    self._spinner.setDoubleValue_(part - 1)
                     self._loading_sub.setStringValue_(
-                        f"Part {part} of {total} — dictation keeps working "
+                        f"Part {part} of {total}. Dictation keeps working "
                         "meanwhile.")
             NSOperationQueue.mainQueue().addOperationWithBlock_(_main)
 
@@ -8723,6 +9153,8 @@ def _transcribe_controller_class():
                     progress=lambda i, n: self._show_progress(i, n, cancel))
             except Exception as e:  # noqa: BLE001
                 text, err = None, f"Transcription failed: {e}"
+
+            length = _duration(path) if text else None   # before the copy goes
 
             def _done():
                 self._busy = False
@@ -8740,11 +9172,16 @@ def _transcribe_controller_class():
                     self._flash_error("No speech detected in that file.")
                 else:
                     words = len(text.split())
+                    meta = [length] if length else []
+                    meta.append(f"{words} word{'s' if words != 1 else ''}")
                     self._fname.setStringValue_(name)
-                    self._fmeta.setStringValue_(
-                        f"{words} word{'s' if words != 1 else ''} · "
-                        "transcribed on-device")
+                    self._fname.setToolTip_(name)
+                    self._fmeta.setStringValue_(" · ".join(meta))
                     self._tv.setString_(text)
+                    undo = self._tv.undoManager()
+                    if undo is not None:
+                        undo.removeAllActions()   # ⌘Z must not bring back the last one
+                    self._win.makeFirstResponder_(None)   # Return copies
                     self._show_state("done")
             NSOperationQueue.mainQueue().addOperationWithBlock_(_done)
 
@@ -8753,78 +9190,45 @@ def _transcribe_controller_class():
 
         @objc.python_method
         def _flash_error(self, msg):
-            """Surface a failure in the empty state's title/subtitle.
+            """Surface a failure in the drop zone itself.
 
-            After a failed transcription the drop zone is the only thing on
-            screen, so the error must live there — a log line alone reads as
-            "the app silently reset" to the user."""
-            try:
-                self._empty_title.setStringValue_("Couldn’t transcribe that file")
-                self._empty_title.setTextColor_(ERROR_TXT)
-                self._empty_sub.setStringValue_(str(msg))
-                self._empty_sub.setTextColor_(D.white(0.62))
-                self._fit_empty_sub()
-            except Exception:  # noqa: BLE001
-                pass
+            After a failed transcription it is the only thing on screen, so the
+            error must live there — a log line alone reads as "the app silently
+            reset" to the user."""
+            self._empty_glyph.setImage_(_symbol_image(
+                "exclamationmark.triangle.fill", 36.0, desc="Error"))
+            self._empty_glyph.setContentTintColor_(NSColor.systemOrangeColor())
+            self._empty_title.setStringValue_("Couldn’t transcribe that file")
+            self._empty_sub.setStringValue_(str(msg))
+            self._empty_hint.setStringValue_(
+                "Choose another file, or drop one here.")
+            self._empty_hint.setHidden_(False)
+            self._empty_col.setCustomSpacing_afterView_(8.0, self._empty_sub)
             print(f"[flow] transcribe: {msg}", flush=True)
 
         @objc.python_method
         def _reset_empty_copy(self):
-            try:
-                self._empty_title.setStringValue_(self._EMPTY_TITLE_DEFAULT)
-                self._empty_title.setTextColor_(D.white(0.85))
-                self._empty_sub.setStringValue_(self._EMPTY_SUB_DEFAULT)
-                self._empty_sub.setTextColor_(D.TEXT_3)
-                self._fit_empty_sub()
-            except Exception:  # noqa: BLE001
-                pass
-
-        @objc.python_method
-        def _fit_empty_sub(self):
-            """Size the drop zone's subtitle to its text — one line normally, up
-            to three for an error's reason — then restack the column bottom-up
-            (button · 20 · subtitle · 2 · title · 14 · glyph) and centre it."""
-            import math
-            sub = self._empty_sub
-            f = sub.frame()
-            h = G.LINE_H[G.SECONDARY]
-            try:
-                from Cocoa import (NSAttributedString, NSFontAttributeName,
-                                   NSStringDrawingUsesLineFragmentOrigin as _LFO)
-                font = G.font(G.SECONDARY, G.REGULAR)
-
-                def _measure(s):
-                    return NSAttributedString.alloc().initWithString_attributes_(
-                        s, {NSFontAttributeName: font}).boundingRectWithSize_options_(
-                        NSMakeSize(f.size.width - 2 * BEARING, 1e5),
-                        _LFO).size.height
-                text_h, one_h = _measure(str(sub.stringValue())), _measure("A")
-                if text_h > one_h * 1.5:
-                    # A wrapping label drops a last line that does not fit
-                    # whole, so give it a little slack.
-                    h = math.ceil(min(text_h, 3 * one_h)) + 3.0
-            except Exception:  # noqa: BLE001
-                pass
-            y = self._choose.frame().size.height + 20.0
-            sub.setFrame_(NSMakeRect(f.origin.x, y, f.size.width, h))
-            y += h + 2.0
-            t = self._empty_title.frame()
-            self._empty_title.setFrameOrigin_(NSMakePoint(t.origin.x, y))
-            y += t.size.height + 14.0
-            g = self._empty_glyph.frame()
-            self._empty_glyph.setFrameOrigin_(NSMakePoint(g.origin.x, y))
-            y += g.size.height
-            col, zone = self._empty_col, self._empty.bounds().size
-            col.setFrame_(NSMakeRect(0, round((zone.height - y) / 2.0),
-                                     zone.width, y))
+            self._empty_glyph.setImage_(_symbol_image(
+                "arrow.down.doc", 40.0, desc="Audio file"))
+            self._empty_glyph.setContentTintColor_(G.TEXT_2)
+            self._empty_title.setStringValue_(self._EMPTY_TITLE_DEFAULT)
+            self._empty_sub.setStringValue_(self._EMPTY_SUB_DEFAULT)
+            self._empty_hint.setHidden_(True)
+            self._empty_col.setCustomSpacing_afterView_(20.0, self._empty_sub)
 
         # -- window lifecycle -----------------------------------------------
         @objc.python_method
         def show(self):
             app = NSApplication.sharedApplication()
+            # ⌘O on this window itself (or "Transcribe File…" again): the
+            # next step is picking the file.
+            again = bool(app.isActive() and self._win.isKeyWindow()
+                         and self._state == "empty" and not self._busy)
             app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
             app.activateIgnoringOtherApps_(True)
             self._win.makeKeyAndOrderFront_(None)
+            if again:
+                self.chooseFile_(None)
 
         def windowWillClose_(self, note):
             # Closing the window is how most people say "stop": nothing is
@@ -8857,6 +9261,19 @@ def _transcribe_controller_class():
                 return
             self._begin(str(panel.URLs()[0].path()))
 
+        def transcribeAnother_(self, sender):
+            """Back to the drop zone, and straight on to picking the file."""
+            self.resetToEmpty_(sender)
+            if self._state == "empty":
+                self.chooseFile_(sender)
+
+        def findInWindow_(self, sender):
+            if self._state == "done":
+                self._win.makeFirstResponder_(self._tv)
+                item = NSMenuItem.alloc().init()
+                item.setTag_(1)                 # NSTextFinderActionShowFindInterface
+                self._tv.performTextFinderAction_(item)
+
         def resetToEmpty_(self, sender):
             if self._busy:
                 return
@@ -8877,20 +9294,18 @@ def _transcribe_controller_class():
             """Copy gave no sign it worked: show 'Copied' with a check on the
             button for a moment, then put it back."""
             btn = self._copy_btn
-            check = _symbol("checkmark", 13.0)
-            if check is not None:
-                btn.setImage_(check)
-            G.set_button_title(btn, "\u2009Copied", G.INK)
+            btn.setTitle_("Copied")
+            btn.setImage_(_symbol_image("checkmark", 12.0))
+            btn.setImagePosition_(2)            # NSImageLeft
+            btn.setImageHugsTitle_(True)
             t = getattr(self, "_copied_timer", None)
             if t is not None:
                 t.invalidate()
 
             def _restore(_t):
                 self._copied_timer = None
-                img = _symbol("doc.on.doc", 13.0)
-                if img is not None:
-                    btn.setImage_(img)
-                G.set_button_title(btn, "\u2009Copy", G.INK)
+                btn.setImage_(None)
+                btn.setTitle_("Copy")
             self._copied_timer = (
                 NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
                     1.2, False, _restore))

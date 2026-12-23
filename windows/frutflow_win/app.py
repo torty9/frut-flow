@@ -512,7 +512,7 @@ class WinFlowApp(flow.FlowApp):
     run = _tap_callback = _lock_tap_callback = _run_menubar = _mac_only
     _after_display_only_wake = _needs_onboarding_permissions = _mac_only
     _apply_saved_appearance = _show_history_window = _show_settings_window = _mac_only
-    _show_transcribe_window = _show_onboarding_window = _mac_only
+    _show_transcribe_window = _show_onboarding_window = _show_teach_window = _mac_only
 
     def _shutdown_runtime(self) -> None:
         """FlowApp._shutdown_runtime minus the macOS wake observers and App Nap
