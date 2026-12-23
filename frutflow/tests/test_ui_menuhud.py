@@ -256,7 +256,7 @@ class MenuTests(_CocoaCase):
         with mock.patch.object(flow, "_hf_cached_snapshot", return_value=None), \
                 redirect_stdout(io.StringIO()):
             self._click(self._style(self._menu(app), "Polish"))
-        app._settings_ctrl.show.assert_called_with(pane="Writing")
+        app._settings_ctrl.show.assert_called_with("Writing")
 
     def test_verbatim_needs_no_model_and_no_settings_window(self):
         app = _app(style="email")

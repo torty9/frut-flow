@@ -206,6 +206,15 @@ def _whisper(language=None):
 
 
 class SettingsTests(_CocoaCase):
+    def setUp(self):
+        super().setUp()
+        # A confirmation still queued when its test ends must never open a real
+        # (blocking) alert; the tests that need an answer patch this themselves.
+        p = mock.patch.object(flow._settings_controller_class(),
+                              "_confirm_modifier_hotkey", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
+
     def _ctrl(self, app=None):
         app = app or _FakeApp()
         with redirect_stdout(io.StringIO()):
@@ -214,8 +223,25 @@ class SettingsTests(_CocoaCase):
         return ctrl, app
 
     @staticmethod
-    def _seg_labels(seg):
-        return [str(seg.labelForSegment_(i)) for i in range(seg.segmentCount())]
+    def _choice(ctrl, title):
+        """(shown value, line under the title) of a named setting's row."""
+        for tag, row in ctrl._choice_rows.items():
+            if str(row.title.stringValue()) == title:
+                ctl = ctrl._doc.viewWithTag_(tag)
+                shown = (ctl.titleOfSelectedItem()
+                         if hasattr(ctl, "titleOfSelectedItem")
+                         else ctl.labelForSegment_(ctl.selectedSegment()))
+                return str(shown), str(row.sub.stringValue())
+        raise AssertionError(f"no row {title!r}")
+
+    @staticmethod
+    def _banner(ctrl):
+        """The restart banner's title, or None while there is no banner."""
+        if ctrl._banner is None:
+            return None
+        return next(str(v.stringValue())
+                    for v in ctrl._banner.contentView().subviews()
+                    if hasattr(v, "stringValue") and str(v.stringValue()))
 
     # -- 1. config.json that can't be read ------------------------------------
     def test_failed_save_warns_once_and_reset_backs_up_and_writes(self):
@@ -282,7 +308,7 @@ class SettingsTests(_CocoaCase):
                 ctrl._save("show_hud", True)
         finally:
             cell.cell_contents = old
-        self.assertEqual(shown, ["config.json can't be read, so changes won't be kept"])
+        self.assertEqual(shown, ["Your settings file can't be read, so changes won't be kept"])
 
     # -- 2. hotkey capture ------------------------------------------------------
     CMD_L_DOWN = (1 << 20) | 0x08
@@ -297,8 +323,9 @@ class SettingsTests(_CocoaCase):
         _spin()
         self.assertEqual(app.hotkeys, [])
         self.assertIsNone(ctrl._hotkey_capture_monitor)
-        self.assertEqual(str(ctrl._hotkey_value_label.stringValue()),
-                         "Shortcut ignored")
+        self.assertEqual(str(ctrl._hotkey_row.sub.stringValue()),
+                         ctrl.KEY_SHORTCUT)
+        self.assertIn("Right Option", str(ctrl._hotkey_value_label.stringValue()))
 
     def test_two_modifiers_together_are_a_shortcut(self):
         ctrl, app = self._ctrl()
@@ -331,7 +358,10 @@ class SettingsTests(_CocoaCase):
                 ctrl._start_hotkey_capture()
                 ctrl._hotkey_capture_step(12, 55, self.CMD_L_DOWN)
                 ctrl._hotkey_capture_step(12, 55, 0)
-                _spin()
+                for _ in range(100):            # it asks on a later loop turn
+                    if ask.called:
+                        break
+                    _spin(0.02)
             ask.assert_called_once_with("cmd_l")
             self.assertEqual(app.hotkeys, expected)
 
@@ -341,12 +371,15 @@ class SettingsTests(_CocoaCase):
             ctrl._start_hotkey_capture()
             ctrl._hotkey_capture_step(10, 0, 0)                 # "A"
             self.assertIsNotNone(ctrl._hotkey_capture_monitor)  # still listening
+            self.assertEqual(str(ctrl._hotkey_row.sub.stringValue()),
+                             ctrl.KEY_TYPING)
             ctrl._hotkey_capture_step(10, 105, 1 << 23)         # F13
         self.assertEqual(app.hotkeys, ["vk:105"])
 
     # -- 3. Grant asks macOS first ----------------------------------------------
     def test_grant_prompts_before_opening_the_pane(self):
         ctrl, _app = self._ctrl()
+        ctrl.show_pane("Privacy")
         order = []
         with mock.patch.object(flow, "_prompt_permission",
                                side_effect=lambda k: order.append(("prompt", k))):
@@ -357,40 +390,37 @@ class SettingsTests(_CocoaCase):
         self.assertEqual([o[0] for o in order], ["prompt", "open", "prompt", "open"])
         self.assertEqual([o[1] for o in order if o[0] == "prompt"], ["ax", "input"])
 
-    # -- 9. Model pane shows what runs --------------------------------------------
-    def test_model_pane_shows_fallback_engine_and_other_language(self):
+    # -- 9. The panes show what runs --------------------------------------------------
+    def test_fallback_engine_and_a_language_from_the_file_are_shown(self):
         app = _FakeApp(transcribe_backend="parakeet", language="de")
         app.transcriber = _whisper("de")
         ctrl, app = self._ctrl(app)
-        engine = [v for v in ctrl._seg_meta.values()
-                  if v[2] == "apply_backend"]
-        seg = next(s for s in ctrl._panes["Model"].subviews()[0].subviews()
-                   if hasattr(s, "segmentCount") and s.segmentCount() == 2
-                   and str(s.labelForSegment_(1)) == "Whisper")
-        self.assertTrue(engine)
-        self.assertEqual(seg.selectedSegment(), 1)              # Whisper runs
-        self.assertEqual(self._seg_labels(ctrl._lang_seg),
-                         ["Auto", "English", "Español", "Deutsch"])
-        self.assertEqual(ctrl._lang_seg.selectedSegment(), 3)
+        self.assertEqual(self._choice(ctrl, "Language")[0], "Deutsch")
+        ctrl.show_pane("Advanced")
+        engine, why = self._choice(ctrl, "Speech engine")
+        self.assertEqual(engine, "Whisper")                     # Whisper runs
+        self.assertIn("Parakeet couldn't start", why)
+        # German needs the multilingual model, whatever the file says.
+        self.assertEqual(self._choice(ctrl, "Speech model")[0], "25 Languages")
         self.assertEqual(app.cfg["language"], "de")             # untouched
-        self.assertEqual(str(ctrl._model_note.stringValue()),
-                         ctrl.MODEL_NOTE_DEFAULT)
+        self.assertEqual(app.cfg["transcribe_backend"], "parakeet")
+        self.assertIsNone(self._banner(ctrl))
 
-    # -- 10. restart note follows the value -----------------------------------------
-    def test_restart_note_clears_when_value_is_back_to_running(self):
+    # -- 10. the restart banner follows the value -----------------------------------
+    def test_restart_banner_goes_when_value_is_back_to_running(self):
         app = _FakeApp(transcribe_backend="parakeet", language="en")
         app.transcriber = _parakeet("en")
         ctrl, app = self._ctrl(app)
-        note = ctrl._model_note
         with redirect_stdout(io.StringIO()):
             ctrl.apply_backend("local")
-            self.assertIn("Restart", str(note.stringValue()))
+            self.assertIn("Restart", self._banner(ctrl))
             ctrl.apply_backend("parakeet")
-            self.assertEqual(str(note.stringValue()), ctrl.MODEL_NOTE_DEFAULT)
+            self.assertIsNone(self._banner(ctrl))
             ctrl.apply_language("auto")                         # needs v3
-            self.assertIn("Restart", str(note.stringValue()))
+            self.assertIn("Restart", self._banner(ctrl))
             ctrl.apply_pkmodel("v2")                            # back to v2 + en
-            self.assertEqual(str(note.stringValue()), ctrl.MODEL_NOTE_DEFAULT)
+            self.assertIsNone(self._banner(ctrl))
+            self.assertEqual(app.cfg["language"], "en")
 
     def test_language_change_on_running_v3_needs_no_restart(self):
         app = _FakeApp(language="en",
@@ -399,18 +429,21 @@ class SettingsTests(_CocoaCase):
         ctrl, app = self._ctrl(app)
         with redirect_stdout(io.StringIO()):
             ctrl.apply_language("es")
-        self.assertEqual(str(ctrl._model_note.stringValue()),
-                         ctrl.MODEL_NOTE_DEFAULT)
+        self.assertIsNone(self._banner(ctrl))
 
     # -- 10. tag tables do not grow on rebuild ----------------------------------------
-    def test_rebuilding_apps_and_corrections_does_not_grow_tables(self):
-        ctrl, _app = self._ctrl()
-        sizes = lambda: (len(ctrl._switch_meta), len(ctrl._seg_meta),  # noqa: E731
-                         len(ctrl._profile_rows), len(ctrl._correction_edit_rows))
+    def test_rebuilding_panes_does_not_grow_tables(self):
+        ctrl, _app = self._ctrl(_FakeApp(app_profiles=[
+            {"app": "Mail", "bundle_id": "com.apple.mail", "style": "email"}]))
+        ctrl.show_pane("Writing")
+        sizes = lambda: (len(ctrl._switch_meta), len(ctrl._choice_meta),  # noqa: E731
+                         len(ctrl._profile_rows), len(ctrl._perm_rows),
+                         len(ctrl._doc.subviews()))
         before = sizes()
         for _ in range(3):
-            ctrl._show_pane("Apps")
-            ctrl._show_pane("Corrections")
+            for name in ctrl.PANES:
+                ctrl.show_pane(name)
+            ctrl.show_pane("Writing")
         self.assertEqual(sizes(), before)
 
     # -- 10. cleanup model status -----------------------------------------------------
@@ -425,7 +458,21 @@ class SettingsTests(_CocoaCase):
 
     def test_cleanup_model_download_failure_is_shown_with_retry(self):
         ctrl, app = self._ctrl()
-        lbl, retry = ctrl._cleanup_views["Model"]
+        ctrl.show_pane("Writing")
+
+        def row():
+            """What the pane says about the writing model, and its button."""
+            text = button = None
+            for card in ctrl._body.subviews():
+                inner = hasattr(card, "contentView") and card.contentView()
+                for v in (inner.subviews() if inner else ()):
+                    s = str(v.stringValue()) if hasattr(v, "stringValue") else ""
+                    if s.startswith(("Downloading", "Getting ready", "Couldn't")):
+                        text = s
+                    if hasattr(v, "title") and str(v.title()) == "Try Again":
+                        button = v
+            return text, button
+        self.assertEqual(row(), (None, None))
         fake_utils = types.SimpleNamespace(
             _download=mock.Mock(side_effect=OSError("network is down")))
         with mock.patch.object(flow, "needs_local_model", return_value=True), \
@@ -434,11 +481,11 @@ class SettingsTests(_CocoaCase):
                 mock.patch.dict(sys.modules, {"mlx_lm.utils": fake_utils}), \
                 redirect_stdout(io.StringIO()):
             ctrl.apply_cleanup("light")
-            self.assertIn("Downloading", str(lbl.stringValue()))
+            self.assertIn("Downloading", row()[0])
             self._wait_prep(ctrl)
-        self.assertIn("Couldn't download the on-device model: network is down",
-                      str(lbl.stringValue()))
-        self.assertFalse(retry.isHidden())
+        text, retry = row()
+        self.assertEqual(text, "Couldn't download the writing model: network is down")
+        self.assertIsNotNone(retry)
         self.assertEqual(app.preloads, 0)
 
         loaded = types.SimpleNamespace(repo_id="x")
@@ -453,8 +500,7 @@ class SettingsTests(_CocoaCase):
             ctrl.retryCleanupModel_(retry)
             self._wait_prep(ctrl)
         get.assert_called_once()
-        self.assertEqual(str(lbl.stringValue()), "")
-        self.assertTrue(retry.isHidden())
+        self.assertEqual(row(), (None, None))
         self.assertEqual(app.preloads, 1)
 
 
