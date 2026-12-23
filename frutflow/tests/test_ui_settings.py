@@ -885,6 +885,22 @@ class PrivacyTests(_SettingsCase):
         c.performSelector_withObject_(btn.action(), btn)
         self.assertIn("LoginItems", self.popen.call_args.args[0][-1])
 
+    def test_open_at_login_is_a_switch_in_the_downloadable_app(self):
+        asked = []
+
+        def login(on=None):
+            if on is not None:
+                asked.append(on)
+            return True
+        with mock.patch.object(flow, "SELF_CONTAINED_APP", Path("/x/frutflow.app")), \
+                mock.patch.object(flow, "_login_item", login):
+            c, _app = self.ctrl()
+            switch = self.control(c, "Open at login")
+            self.assertEqual(int(switch.state()), 1)
+            switch.setState_(0)
+            c.switchToggled_(switch)
+        self.assertEqual(asked, [False])
+
     def test_clear_history_is_confirmed_and_empties_the_row(self):
         flow.record_history("One dictation.", app="Notes")
         c, _app = self.ctrl("Privacy")

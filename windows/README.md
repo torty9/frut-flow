@@ -7,9 +7,9 @@ account, no subscription, and your voice never leaves the computer.
 
 ## Install (for the person using it)
 
-1. Download **`frutflow-setup-….exe`** from the
-   [latest Windows release](https://github.com/torty9/frut-flow/releases) and
-   run it. There's no administrator prompt; it installs just for you.
+1. Download
+   [**frut-Flow-Windows.exe**](https://github.com/torty9/frut-flow/releases/latest/download/frut-Flow-Windows.exe)
+   and run it. There's no administrator prompt; it installs just for you.
    - Windows may show **"Windows protected your PC"**, because the app isn't
      code-signed yet. Click **More info → Run anyway**.
 2. The **Welcome** window downloads the speech model (about 660 MB) and the
@@ -115,8 +115,9 @@ commit SHA (the tag is in the comment next to it); bump them deliberately.
 
 **Releasing:** set `__version__` in `frutflow_win/__init__.py` (it names the
 installer, `frutflow-setup-<version>.exe`), commit, then push the tag
-`windows-v<version>` on that commit. The build fails at once if the tag and
-`__version__` differ; otherwise the installer is published as a GitHub release.
+`v<version>` on that commit. `.github/workflows/release.yml` fails at once if
+the two differ; otherwise it builds and tests the Mac and Windows apps and
+publishes both on one GitHub release.
 
 Hotkey internals worth knowing: the hook ignores only events tagged with
 `winplat.FRUT_INJECT_TAG` (früt Flow's own SendInput), skips the fake Left

@@ -1,15 +1,13 @@
 # früt Flow for Windows: test on a real Windows desktop, build the app and its
-# installer, prove the built app works, and publish a release for windows-v* tags.
-#
-# The macOS app doesn't use any of this; it only runs when the Windows code or
-# the shared dictation core (frutflow/flow.py) changes.
+# installer, and prove the built app works. Runs when the Windows code or the
+# shared dictation core (frutflow/flow.py) changes, and as part of a release
+# (release.yml calls it and publishes what it built).
 
 name: Windows
 
 on:
   push:
     branches: [main, windows-port]
-    tags: ["windows-v*"]
     paths:
       - "windows/**"
       - "frutflow/flow.py"
@@ -22,6 +20,7 @@ on:
       - "frutflow/assets/phosphor/**"
       - ".github/workflows/windows.yml"
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -38,19 +37,6 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Release tag matches the app version
-        if: startsWith(github.ref, 'refs/tags/windows-v')
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          version=$(tr -d '\r' < windows/frutflow_win/__init__.py | sed -n 's/^__version__ = "\(.*\)"$/\1/p')
-          if [ -z "$version" ] || [ "${TAG#windows-v}" != "$version" ]; then
-            echo "::error::Tag $TAG doesn't match __version__ = \"$version\" in windows/frutflow_win/__init__.py, which names the installer. Bump __version__, commit, and tag that commit windows-v<version>."
-            exit 1
-          fi
-          echo "Releasing version $version"
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
@@ -218,40 +204,3 @@ jobs:
             logs/
           if-no-files-found: warn
           retention-days: 30
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/windows-v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          name: frutflow-windows
-      - name: Publish the installer
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          setup="windows/dist/frutflow-setup-${TAG#windows-v}.exe"
-          if [ ! -f "$setup" ]; then
-            echo "::error::$setup wasn't built (found: $(ls windows/dist))"
-            exit 1
-          fi
-          gh release create "$TAG" "$setup" \
-            --repo "${{ github.repository }}" \
-            --title "früt Flow for Windows ${TAG#windows-v}" \
-            --notes-file - <<'EOF'
-          **früt Flow for Windows** — local, private push-to-talk dictation.
-
-          1. Download **frutflow-setup-….exe** below and run it. Windows may say
-             "Windows protected your PC" because the app isn't code-signed yet:
-             click **More info → Run anyway**.
-          2. früt Flow opens a welcome window and downloads its speech model
-             (~660 MB) and cleanup model (~1.1 GB) once. Everything runs on
-             your PC afterwards; your voice never leaves it.
-          3. Hold **Ctrl + Win**, speak, let go — the text appears where your
-             cursor is. The früt Flow icon is in the tray by the clock
-             (click **^** if it's hidden).
-          EOF

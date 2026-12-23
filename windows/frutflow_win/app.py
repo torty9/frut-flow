@@ -511,6 +511,7 @@ class WinFlowApp(flow.FlowApp):
     # importing AppKit (tests/test_core.py checks nothing else reaches macOS).
     run = _tap_callback = _lock_tap_callback = _run_menubar = _mac_only
     _after_display_only_wake = _needs_onboarding_permissions = _mac_only
+    _settle_in_after_install = _mac_only
     _apply_saved_appearance = _show_history_window = _show_settings_window = _mac_only
     _show_transcribe_window = _show_onboarding_window = _show_teach_window = _mac_only
 

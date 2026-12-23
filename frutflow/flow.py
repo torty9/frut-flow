@@ -47,7 +47,28 @@ from pathlib import Path
 # those grants are keyed to stays untouched.
 # ---------------------------------------------------------------------------
 
-APP_BUNDLE_ID = "com.frutflow.dictation"
+
+
+def _self_contained_app() -> tuple:
+    """(path, Info.plist) of the downloadable frutflow.app when this file runs from
+    inside one (…/frutflow.app/Contents/Resources/app/flow.py, built by
+    mac/build-dmg.sh), else (None, {}). That app carries its own Python and
+    packages, and its launcher runs them in the launched process itself, so it
+    needs neither the child process below nor any file outside the bundle."""
+    here = Path(__file__).resolve()
+    if here.parts[-4:-1] != ("Contents", "Resources", "app"):
+        return None, {}
+    import plistlib
+    app = here.parents[3]
+    try:
+        with open(app / "Contents" / "Info.plist", "rb") as f:
+            return app, plistlib.load(f)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None, {}
+
+
+SELF_CONTAINED_APP, _APP_INFO = _self_contained_app()
+APP_BUNDLE_ID = _APP_INFO.get("CFBundleIdentifier", "com.frutflow.dictation")
 _APP_CHILD_ENV = "FRUTFLOW_APP_CHILD"   # set only in the child: its parent-watch fd
 
 
@@ -169,6 +190,7 @@ def _run_app_in_child_if_needed() -> None:
                              daemon=True).start()
         return
     if (sys.platform != "darwin"
+            or SELF_CONTAINED_APP is not None
             or os.environ.get("__CFBundleIdentifier") != APP_BUNDLE_ID
             or "--no-menubar" in sys.argv
             or _macos_major() < 27):
@@ -6737,7 +6759,8 @@ def _trust_probe() -> None:
 # the CLI paths (--correct, --try, …) never pay for them.
 # ---------------------------------------------------------------------------
 
-APP_BUNDLE_PATH = str(Path.home() / "Applications" / "frutflow.app")
+APP_BUNDLE_PATH = str(SELF_CONTAINED_APP
+                      or Path.home() / "Applications" / "frutflow.app")
 AGENT_LABEL = "com.frutflow.dictation"
 
 
@@ -12111,11 +12134,16 @@ def _settings_controller_class():
             self._close(card)
 
             card = self._card()
-            # The login item is the installer's LaunchAgent, which this window only
-            # reflects: plain text, and the way to where macOS switches it.
-            self._row(card, "Open at login", control=self._group(
-                self._value_label("On" if self._login_on else "Off"),
-                self._button("Login Items…", "openLoginItems:")), info="login")
+            if SELF_CONTAINED_APP is not None:
+                self._row(card, "Open at login", control=self._switch(
+                    None, _login_item(), apply_name="apply_login_item"))
+            else:
+                # A script install's login item is the installer's LaunchAgent, which
+                # this window only reflects: plain text, and the way to where macOS
+                # switches it.
+                self._row(card, "Open at login", control=self._group(
+                    self._value_label("On" if self._login_on else "Off"),
+                    self._button("Login Items…", "openLoginItems:")), info="login")
             self._choice(card, "Appearance", THEMES,
                          self._cfg("appearance", "system"),
                          apply_name="apply_appearance", segmented=True)
@@ -12988,6 +13016,10 @@ def _settings_controller_class():
             self._perm_rows[key] = {"on": state, "button": btn,
                                     "url": _PRIVACY_URL + anchor}
             self._perm_tag_to_key[tag] = key
+
+        @objc.python_method
+        def apply_login_item(self, on):
+            _login_item(on)
 
         @objc.python_method
         def _mic_status(self):
@@ -16998,6 +17030,36 @@ class FlowApp:
         except Exception:  # noqa: BLE001
             return False
 
+    def _settle_in_after_install(self) -> None:
+        """Downloadable app, first launch of each build: start at login (the first
+        time only, so switching it off sticks), clear permissions macOS no longer
+        honours, and let the Welcome window ask for whatever is missing."""
+        build = str(_APP_INFO.get("CFBundleVersion", ""))
+        try:
+            seen = APP_BUILD_PATH.read_text(encoding="utf-8").strip()
+        except OSError:
+            seen = None
+        if seen == build:
+            return
+        if seen is None:
+            _login_item(True)
+        missing = [] if _ax_trusted() else ["Accessibility"]
+        if not self._tap_ok:
+            missing.append("ListenEvent")
+        try:
+            import AVFoundation
+            if int(AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
+                    AVFoundation.AVMediaTypeAudio)) in (1, 2):
+                missing.append("Microphone")
+        except Exception:  # noqa: BLE001
+            pass
+        _reset_permissions(missing)
+        self.cfg["onboarding_done"] = False
+        try:
+            _write_private_text(APP_BUILD_PATH, build + "\n")
+        except OSError as e:
+            print(f"[flow] couldn't record the app build: {e}", flush=True)
+
     def _onboarding_step_at_launch(self) -> "int | None":
         """The step to open the Welcome window on by itself, or None: once, on the
         first launch, if a permission is missing. A healthy install only records
@@ -17071,6 +17133,9 @@ class FlowApp:
         app.setActivationPolicy_(NSApplicationActivationPolicyAccessory)
         # Honor the saved Light/Dark/System preference for our own windows.
         self._apply_saved_appearance()
+        if SELF_CONTAINED_APP is not None:
+            _use_own_dock_icon(app)
+            self._settle_in_after_install()
 
         # NOW that we're a real app, request microphone access. Doing this before
         # NSApplication existed (in main) never surfaced the TCC dialog and left
@@ -17109,6 +17174,314 @@ class FlowApp:
 
         # We're on the main thread here, so paint the initial state directly.
         app.run()
+
+
+# ---------------------------------------------------------------------------
+# The downloadable app (SELF_CONTAINED_APP, built by mac/build-dmg.sh)
+#
+# A script install gets its settings, models and login item from the Terminal
+# installer. Someone who dragged frutflow.app into Applications only ever opens
+# the app, so it does those things itself. Nothing here runs in a script install.
+# ---------------------------------------------------------------------------
+
+APP_BUILD_PATH = CONFIG_DIR / "app_build"     # the build that last ran here
+_MODEL_FILES = ("*.json", "*.safetensors", "*.txt", "*.model", "*.jinja")
+
+
+def _missing_models(cfg: dict) -> list[str]:
+    """The Hugging Face repos this config needs that aren't on this Mac yet."""
+    repos = []
+    if cfg.get("transcribe_backend", "parakeet") != "local":
+        repos.append(_resolve_parakeet_model(cfg))
+    if needs_local_model(cfg):
+        repos.append(cfg.get("local_repair_model",
+                             DEFAULT_CONFIG["local_repair_model"]))
+    return [r for r in repos if _hf_cached_snapshot(r) is None]
+
+
+class _ModelDownload:
+    """Downloads `repos` on a thread. The window polls it: `total` bytes (0 until
+    known), fetched(), `finished`, and `error` when it stopped early. Starting a
+    new one resumes where the last stopped."""
+
+    def __init__(self, repos):
+        self.repos = list(repos)
+        self.total = 0
+        self.error = None
+        self.finished = threading.Event()
+
+    def start(self):
+        threading.Thread(target=self._run, name="model-download",
+                         daemon=True).start()
+        return self
+
+    def _run(self):
+        try:
+            from fnmatch import fnmatch
+            from huggingface_hub import HfApi, snapshot_download
+            api = HfApi()
+            self.total = sum(
+                f.size or 0 for repo in self.repos
+                for f in api.model_info(repo, files_metadata=True).siblings
+                if any(fnmatch(f.rfilename, pat) for pat in _MODEL_FILES))
+            for repo in self.repos:
+                print(f"[flow] downloading {repo} ...", flush=True)
+                snapshot_download(repo, allow_patterns=list(_MODEL_FILES))
+        except Exception as e:  # noqa: BLE001  shown in the window, with Try Again
+            self.error = e
+            print(f"[flow] model download stopped: {e}", flush=True)
+        self.finished.set()
+
+    def fetched(self) -> int:
+        """Bytes on disk so far, half-downloaded files included."""
+        from huggingface_hub.constants import HF_HUB_CACHE
+        done = 0
+        for repo in self.repos:
+            blobs = Path(HF_HUB_CACHE) / ("models--" + repo.replace("/", "--")) / "blobs"
+            try:
+                for f in blobs.iterdir():
+                    try:
+                        done += f.stat().st_size
+                    except OSError:      # renamed from .incomplete as we looked
+                        pass
+            except OSError:              # nothing written yet
+                pass
+        return min(done, self.total) if self.total else done
+
+
+def _download_status(done: int, total: int, rate: float) -> str:
+    """'1.2 of 3.3 GB · about 4 minutes left'. `rate` is bytes per second."""
+    if not total:
+        return "Connecting…"
+    text = f"{done / 1e9:.1f} of {total / 1e9:.1f} GB"
+    if rate <= 0 or done >= total:
+        return text
+    minutes = math.ceil((total - done) / rate / 60)
+    if minutes > 90:
+        return f"{text} · about {round(minutes / 60)} hours left"
+    return f"{text} · about {minutes} minute{'' if minutes == 1 else 's'} left"
+
+
+def _download_problem(error) -> str:
+    """One plain sentence for why the models didn't arrive."""
+    text = f"{type(error).__name__} {error}".lower()
+    if "no space left" in text or "not enough free disk" in text:
+        return "Your disk is full. Free up about 4 GB first."
+    return "The download stopped. Check your internet connection."
+
+
+def _use_own_dock_icon(app) -> None:
+    """Draw our artwork in the Dock as it is: macOS 26+ shrinks a bundle icon that
+    doesn't fill the icon tile onto a grey plate."""
+    from Cocoa import NSImage
+    img = NSImage.alloc().initWithContentsOfFile_(
+        str(Path(__file__).resolve().parent / "assets" / "frut-flow.icns"))
+    if img is not None:
+        app.setApplicationIconImage_(img)
+
+
+_SETUP_ACTIONS_CLASS = None
+
+
+def _setup_actions_class():
+    """The download window's button target: it only records what was clicked."""
+    global _SETUP_ACTIONS_CLASS
+    if _SETUP_ACTIONS_CLASS is None:
+        from Cocoa import NSObject
+
+        class _SetupActions(NSObject):
+            clicked = None
+
+            def quit_(self, _sender):
+                self.clicked = "quit"
+
+            def retry_(self, _sender):
+                self.clicked = "retry"
+
+        _SETUP_ACTIONS_CLASS = _SetupActions
+    return _SETUP_ACTIONS_CLASS
+
+
+def _build_setup_window(actions):
+    """The first-launch window: icon, headline, progress bar, status line. It looks
+    like the Welcome window that follows it. Returns (window, bar, status label,
+    Try Again button)."""
+    from Cocoa import (NSBackingStoreBuffered, NSImage, NSImageView, NSMakeRect,
+                       NSProgressIndicator, NSTextAlignmentCenter, NSTextField,
+                       NSWindow, NSWindowStyleMaskFullSizeContentView,
+                       NSWindowStyleMaskMiniaturizable, NSWindowStyleMaskTitled)
+    G = _glass()
+    W, H = 460.0, 340.0
+    win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+        NSMakeRect(0, 0, W, H),
+        NSWindowStyleMaskTitled | NSWindowStyleMaskMiniaturizable
+        | NSWindowStyleMaskFullSizeContentView,
+        NSBackingStoreBuffered, False)
+    win.setTitle_("Setting Up früt Flow")
+    win.setTitleVisibility_(1)                       # hidden: the headline says it
+    win.setTitlebarAppearsTransparent_(True)
+    win.setReleasedWhenClosed_(False)
+    _apply_appearance(win)
+    body = win.contentView()
+
+    icon = NSImageView.alloc().initWithFrame_(NSMakeRect((W - 80) / 2, H - 124, 80, 80))
+    icon.setImage_(NSImage.alloc().initWithContentsOfFile_(
+        str(Path(__file__).resolve().parent / "assets" / "frut-flow.icns")))
+    icon.setImageScaling_(3)             # proportionally up or down
+    body.addSubview_(icon)
+
+    def label(text, y, h, font, color):
+        lbl = NSTextField.wrappingLabelWithString_(text)
+        lbl.setFrame_(NSMakeRect(40, y, W - 80, h))
+        lbl.setSelectable_(False)
+        lbl.setAlignment_(NSTextAlignmentCenter)
+        lbl.setFont_(font)
+        lbl.setTextColor_(color)
+        body.addSubview_(lbl)
+        return lbl
+
+    label("Getting früt Flow Ready", H - 166, 28, G.font(G.DISPLAY, G.SEMIBOLD),
+          G.TEXT_1)
+    label("It’s downloading its speech models to your Mac. This happens once. "
+          "After that, dictation works offline.", H - 212, 36, G.font(G.BODY), G.TEXT_2)
+
+    bar = NSProgressIndicator.alloc().initWithFrame_(NSMakeRect(60, 96, W - 120, 12))
+    bar.setStyle_(0)                     # a bar, not a spinner
+    bar.setMaxValue_(1.0)
+    bar.setIndeterminate_(True)
+    bar.startAnimation_(None)
+    bar.setAccessibilityLabel_("Download progress")
+    body.addSubview_(bar)
+    status = label("Connecting…", 72, 16, G.font(G.SECONDARY), G.TEXT_2)
+
+    retry = G.button("Try Again", actions, "retry:", primary=True, large=True)
+    retry.setFrameOrigin_((W - 20 - retry.frame().size.width, 18))
+    retry.setHidden_(True)
+    body.addSubview_(retry)
+    leave = G.button("Quit", actions, "quit:", large=True)
+    leave.setFrameOrigin_((20, 18))
+    body.addSubview_(leave)
+    win.center()
+    return win, bar, status, retry
+
+
+def _download_models_in_window(repos, appearance: str = "system"):
+    """Download `repos` behind a progress window, and return that window still
+    open (the caller closes it once the models are loaded). Runs before the
+    menu-bar app exists, so it handles the window's events itself. Quit ends
+    the process; the next launch resumes the download."""
+    import objc
+    from Cocoa import (NSApplication, NSApplicationActivationPolicyRegular, NSDate,
+                       NSDefaultRunLoopMode, NSEventMaskAny)
+    app = NSApplication.sharedApplication()
+    app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
+    _use_own_dock_icon(app)
+    app.finishLaunching()
+    _set_appearance_pref(appearance)
+    actions = _setup_actions_class().alloc().init()
+    win, bar, status, retry = _build_setup_window(actions)
+    win.makeKeyAndOrderFront_(None)
+    app.activateIgnoringOtherApps_(True)
+
+    def handle_events(seconds):
+        until = NSDate.dateWithTimeIntervalSinceNow_(seconds)
+        while True:
+            event = app.nextEventMatchingMask_untilDate_inMode_dequeue_(
+                NSEventMaskAny, until, NSDefaultRunLoopMode, True)
+            if event is None:
+                return
+            app.sendEvent_(event)
+
+    def begin():
+        retry.setHidden_(True)
+        return _ModelDownload(repos).start(), time.monotonic(), None
+
+    download, started, had = begin()
+    while True:
+        with objc.autorelease_pool():
+            handle_events(0.25)
+            if actions.clicked == "quit":
+                print("[flow] quit during the model download; the next launch "
+                      "continues it.", flush=True)
+                os._exit(0)
+            if download.finished.is_set():
+                if download.error is None:
+                    break
+                status.setStringValue_(_download_problem(download.error))
+                retry.setHidden_(False)
+                if actions.clicked == "retry":
+                    actions.clicked = None
+                    download, started, had = begin()
+                continue
+            done = download.fetched()
+            if download.total:
+                if had is None:          # what an earlier try left isn't speed
+                    had, started = done, time.monotonic()
+                bar.setIndeterminate_(False)
+                bar.setDoubleValue_(done / download.total)
+            elapsed = time.monotonic() - started
+            rate = (done - (had or 0)) / elapsed if elapsed > 3 else 0.0
+            status.setStringValue_(_download_status(done, download.total, rate))
+    bar.setIndeterminate_(True)
+    bar.startAnimation_(None)
+    status.setStringValue_("Starting früt Flow…")
+    handle_events(0.1)
+    return win
+
+
+def _app_alert(title: str, text: str, button: str = "OK") -> None:
+    """A plain alert, for when the app can't start and would otherwise just vanish."""
+    from Cocoa import (NSAlert, NSApplication,
+                       NSApplicationActivationPolicyRegular)
+    app = NSApplication.sharedApplication()
+    app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
+    _use_own_dock_icon(app)
+    app.activateIgnoringOtherApps_(True)
+    alert = NSAlert.alloc().init()
+    alert.setMessageText_(title)
+    alert.setInformativeText_(text)
+    alert.addButtonWithTitle_(button)
+    alert.runModal()
+
+
+def _opened_from_the_download() -> bool:
+    """True when the app runs off the disk image (or from the read-only copy macOS
+    makes of an app that was never moved): it would be gone after an eject."""
+    try:
+        return bool(os.statvfs(SELF_CONTAINED_APP).f_flag & os.ST_RDONLY)
+    except OSError:
+        return False
+
+
+def _login_item(on: bool | None = None) -> bool:
+    """Whether the downloadable app starts at login; with `on`, change that first.
+    It also shows, and can be switched, in System Settings > Login Items."""
+    try:
+        import objc
+        objc.loadBundle("ServiceManagement", {},
+                        "/System/Library/Frameworks/ServiceManagement.framework")
+        service = objc.lookUpClass("SMAppService").mainAppService()
+        if on is True:
+            service.registerAndReturnError_(None)
+        elif on is False:
+            service.unregisterAndReturnError_(None)
+        return int(service.status()) == 1        # SMAppServiceStatusEnabled
+    except Exception as e:  # noqa: BLE001  the app works without it
+        print(f"[flow] login item unavailable: {e}", flush=True)
+        return False
+
+
+def _reset_permissions(services) -> None:
+    """Drop our own rows for `services` from Privacy & Security. The app has no
+    Apple Developer ID, so macOS ties a permission to one exact build: after an
+    update the switch still looks on but no longer counts, and only a removed row
+    can be granted again."""
+    for service in services:
+        try:
+            subprocess.run(["/usr/bin/tccutil", "reset", service, APP_BUNDLE_ID],
+                           capture_output=True, timeout=10)
+        except Exception as e:  # noqa: BLE001
+            print(f"[flow] couldn't reset the {service} permission: {e}", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -17570,6 +17943,17 @@ def main() -> int:
         print(sd.query_devices())
         return 0
 
+    if SELF_CONTAINED_APP is not None:
+        if _opened_from_the_download():
+            _app_alert("Drag früt Flow into Applications first",
+                       "You opened it straight from the download. Drag it onto the "
+                       "Applications folder, then open it from there.")
+            return 0
+        if not CONFIG_PATH.exists():
+            # What the Terminal installer's --setup --enable-local-repair writes.
+            _write_private_json(CONFIG_PATH, {**DEFAULT_CONFIG, "cleanup": "local"},
+                                indent=2)
+
     cfg = load_config()
     # Only the long-running app reaches this point; every one-shot command above
     # has returned, so timestamps never leak into piped CLI output.
@@ -17596,9 +17980,21 @@ def main() -> int:
         print("[flow] another früt Flow instance is already running — leaving "
               "it in charge and exiting. (Quit it from the menu bar first, or "
               "use restart.sh to swap instances.)", flush=True)
+        if SELF_CONTAINED_APP is not None:
+            _app_alert("früt Flow is already running",
+                       "Another copy is open. Click its microphone in the menu bar, "
+                       "choose Quit, then open this one again. Your settings and "
+                       "history carry over.")
         return 0
     except Exception:  # noqa: BLE001  best-effort guard, never fatal
         pass
+
+    setup_window = None
+    if SELF_CONTAINED_APP is not None:
+        missing = _missing_models(cfg)
+        if missing:
+            setup_window = _download_models_in_window(
+                missing, str(cfg.get("appearance", "system")))
 
     try:
         transcriber = build_transcriber(cfg)
@@ -17613,6 +18009,8 @@ def main() -> int:
               f"       Check your network for the one-time model download, "
               f"then relaunch früt Flow.", flush=True)
         return 1
+    if setup_window is not None:
+        setup_window.orderOut_(None)
 
     app = FlowApp(cfg, transcriber)
     # The mic TCC prompt can only be presented by a bona-fide app. In classic /

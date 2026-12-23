@@ -46,15 +46,23 @@ Four layers stack so you rarely have to fix anything — all **on-device, automa
    mind) by how similar the two words *sound*, and learns it — so it never gets
    that word wrong again. **You never run a "teach" command.**
 
-## Requirements
+## Install
+
+Most people want the ready-made app: the **Download** section of the
+[main README](../README.md#download) has a button and a one-line install, and
+neither needs Homebrew or Python. The rest of this page is for running früt Flow
+from source, and for its settings.
+
+## Requirements (from source)
 
 - macOS 14 (Sonoma)+ on Apple Silicon
 - [Homebrew](https://brew.sh) (used to install the PortAudio audio library)
 - Python 3.10–3.14 (3.12 recommended; the installer uses it)
 
-## Easiest install for friends
+## Terminal installer (the older route)
 
-Build the unsigned installer disk image:
+This one keeps the code in `~/Applications/frut-flow`, where you can edit it.
+Build its unsigned installer disk image:
 
 ```bash
 ./package-dmg.sh

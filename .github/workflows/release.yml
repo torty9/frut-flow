@@ -1,0 +1,112 @@
+# Publish the downloads the README links to. Push a tag v<version> (the same
+# version as windows/frutflow_win/__init__.py) and this builds and tests both
+# apps, then puts them on one release:
+#
+#   frut-Flow-macOS.dmg     mac/build-dmg.sh
+#   frut-Flow-Windows.exe   windows/packaging/build.py
+#   SHA256SUMS              what install.sh checks the download against
+#
+# The names carry no version, so releases/latest/download/<name> always works.
+# Nothing is published unless both apps pass. Started by hand, it builds and
+# tests everything and publishes nothing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - id: read
+        name: The tag names the version in the code
+        run: |
+          version=$(tr -d '\r' < windows/frutflow_win/__init__.py | sed -n 's/^__version__ = "\(.*\)"$/\1/p')
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME doesn't match __version__ = \"$version\" in windows/frutflow_win/__init__.py. Bump it, commit, and tag that commit v<version>."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  mac:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Build the app and the disk image
+        run: mac/build-dmg.sh "${{ needs.version.outputs.version }}"
+      - name: Test the app and the one-line installer
+        run: >
+          build/mac/dmg/frutflow.app/Contents/Resources/python/bin/python3 -B
+          -m unittest discover -s mac/tests -v
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: frutflow-mac
+          path: dist/frut-Flow-macOS.dmg
+          if-no-files-found: error
+          compression-level: 0        # already compressed
+          retention-days: 30
+
+  windows:
+    needs: version
+    uses: ./.github/workflows/windows.yml
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [version, mac, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: frutflow-mac
+          path: mac
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: frutflow-windows
+          path: windows
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir out
+          mv mac/frut-Flow-macOS.dmg out/
+          mv "windows/windows/dist/frutflow-setup-$VERSION.exe" out/frut-Flow-Windows.exe
+          cd out
+          sha256sum frut-Flow-macOS.dmg frut-Flow-Windows.exe | tee SHA256SUMS
+          gh release create "v$VERSION" frut-Flow-macOS.dmg frut-Flow-Windows.exe SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "früt Flow $VERSION" --notes-file - <<'EOF'
+          Private voice dictation that runs on your own computer. Hold a key, speak, let go.
+
+          **Mac** (Apple chip, macOS 14 or newer): download **frut-Flow-macOS.dmg**, open it, drag
+          frutflow onto Applications and open it from there. The first time, macOS says it can't
+          check the app: click Done, then System Settings ▸ Privacy & Security ▸ **Open Anyway**.
+          Or paste this into Terminal, which skips that step:
+
+          ```
+          curl -fsSL https://raw.githubusercontent.com/torty9/frut-flow/main/install.sh | sh
+          ```
+
+          **Windows** (10 or 11): download **frut-Flow-Windows.exe** and run it. If Windows says it
+          protected your PC, click **More info ▸ Run anyway**.
+
+          Both download their speech models once, on first launch (3.3 GB on a Mac, 1.8 GB on
+          Windows). After that, dictation works offline.
+          EOF
