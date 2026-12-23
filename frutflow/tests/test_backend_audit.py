@@ -978,5 +978,24 @@ class VoiceUndoTests(unittest.TestCase):
             self.assertEqual(self._undo(text), ("", 1), text)
 
 
+class InflectedWordsAreNotNamesTests(unittest.TestCase):
+    WORDS = frozenset("fail file payment plan meet deploy the to of new call for".split())
+
+    def _fix(self, text, terms, lang="en"):
+        with mock.patch.object(flow, "_english_words", return_value=self.WORDS):
+            return flow.fuzzy_correct_text(text, terms, lang=lang)
+
+    def test_an_inflected_word_is_left_alone(self):
+        for text, terms in (("the payment fails again", ["Files"]),
+                            ("we call for new meetings", ["Metings"]),
+                            ("Planning the deploys", ["Plannin", "Deploy"])):
+            self.assertEqual(self._fix(text, terms), text)
+
+    def test_misheard_names_are_still_repaired(self):
+        self.assertEqual(self._fix("deploy to versel", ["Vercel"]), "deploy to Vercel")
+        self.assertEqual(self._fix("call Jenkens for the plan", ["Jenkins"]),
+                         "call Jenkins for the plan")
+
+
 if __name__ == "__main__":
     unittest.main()

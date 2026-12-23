@@ -3033,7 +3033,9 @@ def fuzzy_correct_text(text: str, terms: list[str], threshold: float = 0.74, *,
         low = tok.lower()
         if low in proven:
             continue   # already correct — never touch it
-        in_dictionary = low in dictionary
+        # Inflected forms too: the wordlist has "fail" and "file", not "fails" or
+        # "files", and "payment fails" must not become "payment Files".
+        in_dictionary = low in dictionary or (english and _is_ordinary_english(low))
         if in_dictionary and (tok == low or _at_sentence_start(parts, i)):
             continue   # an ordinary word, dictated as such — leave it alone
         best, best_score = _best_fuzzy_term(tok, low, terms)
