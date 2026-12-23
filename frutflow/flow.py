@@ -4351,7 +4351,8 @@ class _LocalRepairer:
         self._cache_key = cache_key
 
     def generate_chat(self, messages: list[dict], *, max_tokens: int,
-                      temp: float, cache_key: str = "repair") -> str:
+                      temp: float, cache_key: str = "repair",
+                      draft: "str | None" = None) -> str:
         """Generate for a chat `messages` list, reusing the KV state of the prompt
         prefix shared with the previous call of the same `cache_key` family.
 
@@ -4362,7 +4363,9 @@ class _LocalRepairer:
         reusable prefix; it is never wrong, just longer). Greedy decoding on the
         identical token sequence gives identical output to a cold prefill. Any
         surprise (template quirk, cache API drift) falls back to the plain
-        uncached path so a dictation is never lost to an optimization."""
+        uncached path so a dictation is never lost to an optimization.
+        `draft` is text the answer will probably repeat (see _generate_from_draft);
+        greedy decoding only."""
         tok = self.tokenizer
         prompt_text = tok.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=False)
@@ -4387,8 +4390,11 @@ class _LocalRepairer:
             extra = cm.cache_length(self._cache) - common
             if extra > 0:
                 cm.trim_prompt_cache(self._cache, extra)
-            out = self.generate(full[common:], max_tokens=max_tokens, temp=temp,
-                                prompt_cache=self._cache)
+            if draft and temp == 0:
+                out = self._generate_from_draft(full[common:], draft, max_tokens)
+            else:
+                out = self.generate(full[common:], max_tokens=max_tokens, temp=temp,
+                                    prompt_cache=self._cache)
             # Materialize on this thread, then drop the user turn + answer so only
             # the reusable prefix stays resident (~20 MB for the default model).
             import mlx.core as mx
@@ -4404,6 +4410,72 @@ class _LocalRepairer:
             self._cache = None
             self._cache_tokens = []
             return self.generate(prompt_text, max_tokens=max_tokens, temp=temp)
+
+    takes_draft = True      # generate_chat(draft=...); see local_repair
+    _DRAFT_TOKENS = 96      # drafted per pass at most; fewer for a while after a miss
+
+    def _generate_from_draft(self, prompt: list[int], draft: str,
+                             max_tokens: int) -> str:
+        """Greedy decoding with the dictation itself as the draft. A repair repeats
+        almost every word, so instead of one pass per token the model is shown the
+        next stretch of the input and says after each token what IT would write
+        next. Its own choices are kept up to and including the first that differs,
+        then the draft resumes behind that edit. Every token kept is the model's
+        choice given the ones before it, as in plain decoding.
+
+        Not bit for bit, though: a pass over many tokens rounds differently from a
+        pass over one, which decides a near-tie the other way in about 1 text in
+        200 (an extra comma, say). Every guard behind this sees the result either way."""
+        import mlx.core as mx
+        tok, cache, cm = self.tokenizer, self._cache, self._cache_mod
+        ends = set(tok.eos_token_ids)
+        source = [*tok.encode(draft, add_special_tokens=False), tok.eos_token_id]
+        out: list[int] = []
+        at, width = 0, self._DRAFT_TOKENS      # where in `source` the draft goes on
+        if len(prompt) > 1:                    # as mlx-lm does; its logits are never computed
+            self.model(mx.array(prompt[:-1])[None], cache=cache)
+        last = prompt[-1]
+        while len(out) < max_tokens:
+            guess = source[at:at + width][:max_tokens - len(out) - 1]
+            logits = self.model(mx.array([last, *guess])[None], cache=cache)[0]
+            said = mx.argmax(logits, axis=-1).tolist()
+            hits = 0
+            while hits < len(guess) and said[hits] == guess[hits]:
+                hits += 1
+            if hits < len(guess):              # drop what followed the wrong guess
+                cm.trim_prompt_cache(cache, len(guess) - hits)
+            new = said[:hits + 1]
+            stop = next((i for i, t in enumerate(new) if t in ends), None)
+            out += new if stop is None else new[:stop]
+            if stop is not None:
+                break
+            last, at = out[-1], at + hits
+            width = (min(self._DRAFT_TOKENS, max(8, width * 2)) if hits == len(guess)
+                     else max(4, min(32, 2 * hits + 4)))
+            at = self._resume_draft(source, at, out)
+        text = tok.detokenizer
+        text.reset()
+        for t in out:
+            text.add_token(t)
+        text.finalize()
+        return text.text
+
+    @staticmethod
+    def _resume_draft(source: list[int], at: int, out: list[int]) -> int:
+        """Where `source` continues after `out`, whose newest token is the model's
+        own: behind the same last three (or two) tokens near `at`, else behind that
+        token within the next few, else one further on."""
+        n = len(source)
+        for size in (3, 2):
+            tail = out[-size:]
+            if len(tail) == size:
+                for j in range(max(0, at - size), min(n - size, at + 24) + 1):
+                    if source[j:j + size] == tail:
+                        return j + size
+        for j in range(at, min(n, at + 4)):
+            if source[j] == out[-1]:
+                return j + 1
+        return min(at + 1, n)
 
     def warm_up(self) -> float:
         t0 = time.monotonic()
@@ -4863,7 +4935,9 @@ def local_repair(text: str, cfg: dict, context: dict | None = None,
         messages = ([{"role": "system", "content": system}]
                     + _LOCAL_REPAIR_SHOTS
                     + [{"role": "user", "content": text}])
-        return rep.generate_chat(messages, max_tokens=max_tokens, temp=temp)
+        # (The Windows engine, llama-server, has no draft.)
+        extra = {"draft": text} if getattr(rep, "takes_draft", False) else {}
+        return rep.generate_chat(messages, max_tokens=max_tokens, temp=temp, **extra)
 
     if gpu_lock is not None:
         with gpu_lock:

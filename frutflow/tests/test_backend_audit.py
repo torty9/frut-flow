@@ -1083,5 +1083,96 @@ class SplitDecimalTests(unittest.TestCase):
             self.assertTrue(flow._repair_output_ok(src, out), out)
 
 
+@unittest.skipIf(_mx is None, "needs mlx")
+class DraftedCleanupTests(unittest.TestCase):
+    """_generate_from_draft must write what plain greedy decoding writes. The
+    fake model answers right only for a context that is exactly prompt + answer so
+    far, so a cache left one token too long or too short shows at once."""
+
+    END, LOST, VOCAB = 0, 1, 64
+    PROMPT = [60, 61, 62]
+
+    def _repairer(self, answer):
+        test = self
+
+        class Model:
+            passes = 0
+
+            def __call__(self, tokens, cache=None):
+                type(self).passes += 1
+                rows = []
+                for t in tokens[0].tolist():
+                    cache.append(t)
+                    done = cache[len(test.PROMPT):]
+                    right = cache[:len(test.PROMPT)] == test.PROMPT and done == answer[:len(done)]
+                    nxt = (answer + [test.END])[len(done)] if right and len(done) <= len(answer) \
+                        else test.LOST
+                    rows.append([float(i == nxt) for i in range(test.VOCAB)])
+                return _mx.array([rows])
+
+        class Detokenizer:
+            def reset(self):
+                self.text = ""
+
+            def add_token(self, t):
+                self.text += f"{t} "
+
+            def finalize(self):
+                self.text = self.text.strip()
+
+        rep = flow._LocalRepairer.__new__(flow._LocalRepairer)
+        rep.model, rep._cache = Model(), []
+        rep._cache_mod = types.SimpleNamespace(
+            trim_prompt_cache=lambda c, n: c.__delitem__(slice(len(c) - n, None)))
+        rep.tokenizer = types.SimpleNamespace(
+            eos_token_ids={self.END}, eos_token_id=self.END, detokenizer=Detokenizer(),
+            encode=lambda text, add_special_tokens: [int(t) for t in text.split()])
+        return rep
+
+    def _write(self, answer, draft, max_tokens=500):
+        rep = self._repairer(answer)
+        got = rep._generate_from_draft(self.PROMPT, " ".join(map(str, draft)), max_tokens)
+        return [int(t) for t in got.split()], type(rep.model).passes
+
+    def test_the_same_words_as_plain_decoding(self):
+        rng = np.random.default_rng(3)
+        for _ in range(150):
+            draft = rng.integers(2, 50, rng.integers(1, 180)).tolist()
+            answer = list(draft)
+            for _ in range(rng.integers(0, 6)):          # swap, drop, insert, repeat
+                i = int(rng.integers(0, len(answer) + 1))
+                answer[i:i + int(rng.integers(0, 3))] = \
+                    rng.integers(2, 50, rng.integers(0, 4)).tolist()
+            self.assertEqual(self._write(answer, draft)[0], answer)
+
+    def test_an_answer_unlike_the_draft_or_empty(self):
+        for answer in ([], [5], list(range(2, 40))):
+            self.assertEqual(self._write(answer, [50, 51, 52])[0], answer)
+
+    def test_the_length_limit_holds(self):
+        text = list(range(2, 50))
+        for limit in (1, 7, 48):
+            self.assertEqual(self._write(text, text, max_tokens=limit)[0], text[:limit])
+
+    def test_an_unchanged_text_takes_a_handful_of_passes(self):
+        text = np.random.default_rng(1).integers(2, 50, 180).tolist()
+        got, passes = self._write(text, text)
+        self.assertEqual(got, text)
+        self.assertLessEqual(passes, 4)
+
+    def test_only_an_engine_that_takes_a_draft_gets_one(self):
+        class Engine:
+            def generate_chat(self, messages, *, max_tokens, temp, **extra):
+                self.extra = extra
+                return messages[-1]["content"]
+        cfg = {**flow.DEFAULT_CONFIG, "local_repair_strength": "light"}
+        for takes in (True, False):
+            engine = Engine()
+            engine.takes_draft = takes
+            with mock.patch.object(flow, "_get_local_repairer", return_value=engine):
+                flow.local_repair("we went home", cfg, {})
+            self.assertEqual(engine.extra, {"draft": "we went home"} if takes else {})
+
+
 if __name__ == "__main__":
     unittest.main()
