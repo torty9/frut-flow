@@ -1834,6 +1834,7 @@ class ParakeetTranscriber:
                    if onset.size else 0)
             if cut <= 0:
                 return text
+            _clear_mlx_cache()      # the first pass's buffers don't fit this length
             again = (self._decode(self._level(recorded[cut:])).text or "").strip()
             gained = len(again.split()) - len(text.split())
             kept = gained >= self._LOSS_MIN_WORDS
