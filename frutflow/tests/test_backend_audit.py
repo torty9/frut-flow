@@ -1466,5 +1466,20 @@ class SoftenedUndoTests(VoiceUndoTests):
         self.assertEqual(self._undo("Okay, scratch that."), ("", 1))
 
 
+class StuckKeyTests(unittest.TestCase):
+    def test_a_held_key_that_repeats_does_not_restart_after_the_cap(self):
+        app = _app()
+        app._press_during_stop = app._key_down = app._ran_to_cap = True
+        app._start_the_press_that_waited()
+        self.assertFalse(app._capture_requested)
+
+    def test_the_next_recording_clears_it(self):
+        app = _app()
+        app._ran_to_cap = True
+        with mock.patch.object(flow.FlowApp, "_request_idle_warmup"), _quiet():
+            app._begin()
+        self.assertFalse(app._ran_to_cap)
+
+
 if __name__ == "__main__":
     unittest.main()

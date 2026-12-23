@@ -13453,6 +13453,7 @@ class FlowApp:
     _mic_stopping = False        # _end is inside recorder.stop() (guarded by _state_lock)
     _capture_target = None       # the app in front when the last capture ended
     _press_during_stop = False   # hold mode: the key went down again meanwhile
+    _ran_to_cap = False          # the watchdog ended the last recording
     _wedge_restart_started = False
     # Hold-mode release backstop: [capture generation, key seen down, misses].
     _release_watch = None
@@ -13741,7 +13742,7 @@ class FlowApp:
             return
         with self._state_lock:
             self._record_started = time.monotonic()
-            self._warned_capture = False
+            self._warned_capture = self._ran_to_cap = False
         play("Tink", self.cfg)
         open_ms = getattr(self.recorder, "last_open_ms", None)
         start_ms = getattr(self.recorder, "last_start_ms", None)
@@ -13838,7 +13839,8 @@ class FlowApp:
         is still held: record now. A stop that turned out slow or stuck keeps
         ignoring such a press (_mic_unavailable)."""
         with self._state_lock:
-            waited = self._press_during_stop and self._key_down
+            waited = (self._press_during_stop and self._key_down
+                      and not self._ran_to_cap)      # else a stuck key repeats forever
             self._press_during_stop = False
         if waited and self._mic_unavailable() is None:
             self._request_capture(True)
@@ -14746,6 +14748,7 @@ class FlowApp:
                       f"{self._MAX_RECORD_SECONDS:.0f}s — auto-stopping.",
                       flush=True)
                 with self._state_lock:
+                    self._ran_to_cap = True
                     self._key_down = False
                     self._locked = False   # a runaway LOCKED capture is still capped (belt-and-suspenders; _end clears it too)
                 # force: close the mic even if the desired state already says
