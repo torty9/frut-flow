@@ -44,12 +44,18 @@ class _TimestampedLog(io.TextIOBase):
                     parts.append(time.strftime("%H:%M:%S "))
                 parts.append(chunk)
                 self._bol = chunk.endswith("\n")
-            self._fh.write("".join(parts))
-            self._fh.flush()
+            try:
+                self._fh.write("".join(parts))
+                self._fh.flush()
+            except (OSError, ValueError):   # disk full or closed: lose the line, not
+                pass                        # the capture thread that printed it
         return len(s)
 
     def flush(self):
-        self._fh.flush()
+        try:
+            self._fh.flush()
+        except (OSError, ValueError):
+            pass
 
     def fileno(self):
         return self._fh.fileno()

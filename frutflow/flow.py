@@ -80,11 +80,17 @@ class _TimestampedStream:
                     out.append(self._stamp())
                 out.append(piece)
                 self._at_line_start = piece.endswith("\n")
-            self._raw.write("".join(out))
+            try:
+                self._raw.write("".join(out))
+            except (OSError, ValueError):   # disk full or closed: lose the line, not
+                pass                        # the capture thread that printed it
         return len(s)
 
     def flush(self):
-        return self._raw.flush()
+        try:
+            return self._raw.flush()
+        except (OSError, ValueError):
+            return None
 
     def __getattr__(self, name):
         return getattr(self._raw, name)

@@ -208,5 +208,44 @@ class RelaunchTests(unittest.TestCase):
                 p.wait()
 
 
+
+class FullDiskLogTests(unittest.TestCase):
+    """flow.log that can't be written (disk full) must not stop dictation."""
+
+    class Raw(io.StringIO):
+        full = False
+
+        def write(self, text):
+            if self.full:
+                raise OSError(28, "No space left on device")
+            return super().write(text)
+
+        def flush(self):
+            if self.full:
+                raise OSError(28, "No space left on device")
+
+    def test_a_line_that_cannot_be_written_is_dropped(self):
+        raw = self.Raw()
+        log = flow._TimestampedStream(raw)
+        raw.full = True
+        print("lost", file=log, flush=True)
+        raw.full = False
+        print("kept", file=log, flush=True)
+        self.assertRegex(raw.getvalue(), r"^[\d:.]+ kept\n$")
+
+    def test_dictation_goes_on_while_the_disk_is_full(self):
+        app, raw, done = _app(), self.Raw(), []
+        app._process = lambda audio, **_kw: (print("[flow] transcribing..."), done.append(1))
+        raw.full = True
+        with redirect_stdout(flow._TimestampedStream(raw)):
+            _start_workers(self, app)
+            for n in (1, 2):
+                app._request_capture(True)
+                self.assertTrue(_wait(lambda: app.recorder.recording))
+                app._request_capture(False)
+                self.assertTrue(_wait(lambda n=n: len(done) == n), f"dictation {n}")
+        self.assertTrue(app._capture_thread.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main()
