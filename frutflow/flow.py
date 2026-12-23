@@ -13411,6 +13411,7 @@ class FlowApp:
     # Class-level defaults (tests build FlowApp without __init__).
     _mic_stopping = False        # _end is inside recorder.stop() (guarded by _state_lock)
     _capture_target = None       # the app in front when the last capture ended
+    _press_during_stop = False   # hold mode: the key went down again meanwhile
     _wedge_restart_started = False
     # Hold-mode release backstop: [capture generation, key seen down, misses].
     _release_watch = None
@@ -13764,6 +13765,7 @@ class FlowApp:
         self._capture_target = _focused_app_info()
         with self._state_lock:
             self._mic_stopping = True
+            self._press_during_stop = False
         self._set_status("⏳", "● Transcribing…")
         # stream.stop/close and the final NumPy concatenate can both be slow; keep
         # them off the state lock for the same event-tap responsiveness reason.
@@ -13788,6 +13790,20 @@ class FlowApp:
             return
         self._finish_capture(audio)          # first: a hanging audio reset must not hold it
         self._refresh_audio_if_pending()
+        self._start_the_press_that_waited()
+
+    def _start_the_press_that_waited(self) -> None:
+        """The key was pressed again within the ~0.1 s the mic takes to close and
+        is still held: record now. A stop that turned out slow or stuck keeps
+        ignoring such a press (_mic_unavailable)."""
+        with self._state_lock:
+            waited = self._press_during_stop and self._key_down
+            self._press_during_stop = False
+        if waited and self._mic_unavailable() is None:
+            self._request_capture(True)
+            if not self._key_down:
+                # Released in between, when nothing was recording to be stopped.
+                self._request_capture(False)
 
     def _finish_capture(self, audio) -> None:
         play("Pop", self.cfg)
@@ -14519,6 +14535,15 @@ class FlowApp:
         if begin:
             # Quietly, with no Basso: the pill already says "Transcribing", and
             # a capture queued behind a stuck stop was only ever rejected.
+            with self._state_lock:
+                waits = self._mic_stopping and self.cfg["mode"] == "hold"
+                if waits:
+                    self._press_during_stop = True
+            if waits:
+                print("[flow] hotkey ignored: the microphone is still stopping "
+                      "(recording starts when it has, if the key is still down).",
+                      flush=True)
+                return
             why = self._mic_unavailable()
             if why:
                 print(f"[flow] hotkey ignored: {why}.", flush=True)

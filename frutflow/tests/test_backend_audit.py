@@ -1205,5 +1205,86 @@ class TargetAppTests(ProcessCase):
         flow.insert_text.assert_called_once()
 
 
+class PressWhileTheMicClosesTests(unittest.TestCase):
+    """Release, then press again within ~0.1 s: the second press must count."""
+
+    def _app(self, stop_seconds=0.1, **cfg):
+        app = _app(FakeRecorder(stop_seconds=stop_seconds), **cfg)
+        self.clips = []
+        app._process = lambda audio, **_kw: self.clips.append(len(audio))
+        _start_workers(self, app)
+        return app
+
+    def _down(self, app):
+        app._key_down = True
+        app._on_key_down()
+
+    def _up(self, app):
+        app._key_down = False
+        app._on_key_up()
+
+    def _first_dictation_then_press(self, app):
+        self._down(app)
+        self.assertTrue(_wait(lambda: app.recorder.recording))
+        self._up(app)
+        self.assertTrue(_wait(lambda: app._mic_stopping))
+        self._down(app)                                   # while the mic is closing
+
+    def setUp(self):
+        for name in ("_focused_app_info", "play"):
+            patch = mock.patch.object(flow, name, return_value=(None, None, None))
+            patch.start()
+            self.addCleanup(patch.stop)
+        # no idle warm-up in the queue
+        patch = mock.patch.object(flow.FlowApp, "_request_idle_warmup")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_key_still_held_is_recorded(self):
+        with _quiet():
+            app = self._app()
+            self._first_dictation_then_press(app)
+            self.assertTrue(_wait(lambda: app.recorder.recording and not app._mic_stopping))
+            self._up(app)
+            self.assertTrue(_wait(lambda: len(self.clips) == 2))
+        self.assertFalse(app.recorder.recording)
+
+    def test_a_double_tap_leaves_the_mic_closed(self):
+        with _quiet():
+            app = self._app()
+            self._first_dictation_then_press(app)
+            self._up(app)
+            self.assertTrue(_wait(lambda: len(self.clips) == 1))
+            time.sleep(0.05)
+        self.assertFalse(app.recorder.recording or app._capture_requested)
+
+    def test_a_release_during_the_restart_does_not_leave_the_mic_open(self):
+        app = _app()
+        app._press_during_stop = app._key_down = True
+        request = app._request_capture
+
+        def release_first(begin):
+            if begin:
+                self._up(app)              # a no-op: nothing is recording yet
+            request(begin)
+        app._request_capture = release_first
+        app._start_the_press_that_waited()
+        self.assertFalse(app._capture_requested)
+
+    def test_a_stuck_mic_still_ignores_the_press(self):
+        app = _app()
+        app._press_during_stop = app._key_down = True
+        app.recorder.closing = True
+        app._start_the_press_that_waited()
+        self.assertFalse(app._capture_requested)
+
+    def test_toggle_mode_ignores_it_as_before(self):
+        app = _app(mode="toggle")
+        app._mic_stopping = True
+        with _quiet():
+            self._down(app)
+        self.assertFalse(app._capture_requested or app._press_during_stop)
+
+
 if __name__ == "__main__":
     unittest.main()
