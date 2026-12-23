@@ -345,6 +345,26 @@ class NoSpeechTests(ProcessCase):
         self.assertEqual(self.sounds, ["Basso"])
 
 
+class EngineLanguageTests(ProcessCase):
+    """Settings says Español at once; the English-only model keeps running until its
+    own model is downloaded and früt Flow restarts."""
+
+    def _typed(self, model_name, said="um how are you question mark"):
+        self.app.cfg["language"] = "es"
+        self.app.transcriber.model_name = model_name
+        self.app.transcriber.transcribe.return_value = said
+        self.process()
+        return flow.insert_text.call_args[0][0].strip()
+
+    def test_english_dictated_meanwhile_gets_english_cleanup(self):
+        self.assertEqual(self._typed("mlx-community/parakeet-tdt-0.6b-v2"),
+                         "How are you?")
+
+    def test_the_multilingual_model_follows_settings(self):
+        self.assertIn("question mark",
+                      self._typed("mlx-community/parakeet-tdt-0.6b-v3"))
+
+
 class QueueBeforeAudioResetTests(unittest.TestCase):
     def test_a_hanging_audio_reset_does_not_hold_the_clip_back(self):
         app = _app()

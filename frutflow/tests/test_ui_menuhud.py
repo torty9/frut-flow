@@ -678,7 +678,8 @@ class PillTests(_CocoaCase):
         for during, after, shown in (
                 (["copied"], [], "copied"), (["error"], [], "error"),
                 (["copied", "error"], [], "error"),         # the newer of two
-                (["copied"], ["nothing"], "nothing"),       # the next clip's own
+                (["copied"], ["nothing"], "copied"),        # it matters more
+                (["copied"], ["undone"], "undone"),         # the next clip's own
                 (["nothing"], [], None), (["undone"], [], None)):
             hud = self._pill()
             self.assertEqual(self._second_clip(hud, during, after),

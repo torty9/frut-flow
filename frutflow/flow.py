@@ -10742,7 +10742,9 @@ def _hud_controller_class():
                     if kind in ("copied", "error"):
                         self._held = kind
                     return
-                self._held = None                    # the newer one counts
+                if self._held and kind == "nothing":
+                    kind = self._held      # where your last words went matters more
+                self._held = None                    # else the newer one counts
                 self._build()
                 if self._state != "notice":
                     self._under = self._state
@@ -15433,6 +15435,17 @@ class FlowApp:
             print(f"[flow] post-wake model warm-up failed ({e}); "
                   "the next dictation will retry normally.", flush=True)
 
+    def _in_engine_language(self, cfg: dict) -> dict:
+        """`cfg` with the language the RUNNING speech model writes. They differ
+        between a language change in Settings and the restart that loads its model:
+        English dictated meanwhile must not get Spanish clean-up."""
+        tr = self.transcriber
+        if str(getattr(tr, "model_name", "")).endswith("parakeet-tdt-0.6b-v2"):
+            return {**cfg, "language": "en"}                 # it knows only English
+        if isinstance(tr, LocalTranscriber):
+            return {**cfg, "language": tr.language or "auto"}     # fixed when it loads
+        return cfg
+
     def _process(self, audio: np.ndarray, *, queue_wait: float = 0.0,
                  target: "tuple | None" = None) -> None:
         """Transcribe, clean and deliver one clip. `target` is the (name, bundle
@@ -15460,6 +15473,7 @@ class FlowApp:
             app_name, bundle_id, app_pid = (
                 target if target and target[2] else _focused_app_info())
             cfg, profile = effective_config(self.cfg, app_name, bundle_id)
+            cfg = self._in_engine_language(cfg)
             if profile is not None:
                 changed = ", ".join(f"{k}={profile[k]}"
                                     for k in _PROFILE_OVERRIDE_KEYS if k in profile)
@@ -16924,7 +16938,8 @@ class FlowApp:
             raw = " ".join(parts)
             # A transcript of a recording is a RECORD of what was said: writing
             # styles are for text you are composing, so never apply one here.
-            return str(clean(raw, {**self.cfg, "style": "verbatim"},
+            return str(clean(raw, {**self._in_engine_language(self.cfg),
+                                   "style": "verbatim"},
                              gpu_lock=self._transcribe_lock) or ""), None
         finally:
             # File transcription uses the same MLX allocator as live dictation.
