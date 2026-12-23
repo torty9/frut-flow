@@ -13319,8 +13319,8 @@ class FlowApp:
             finally:
                 self._restart_after_audio_wedge()
             return
+        self._finish_capture(audio)          # first: a hanging audio reset must not hold it
         self._refresh_audio_if_pending()
-        self._finish_capture(audio)
 
     def _finish_capture(self, audio) -> None:
         play("Pop", self.cfg)

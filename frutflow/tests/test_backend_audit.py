@@ -343,5 +343,16 @@ class NoSpeechTests(ProcessCase):
         self.assertEqual(self.sounds, ["Basso"])
 
 
+class QueueBeforeAudioResetTests(unittest.TestCase):
+    def test_a_hanging_audio_reset_does_not_hold_the_clip_back(self):
+        app = _app()
+        queued = []
+        app._refresh_audio_if_pending.side_effect = lambda: queued.append(app._work_q.qsize())
+        app.recorder.start()
+        with _quiet():
+            app._end()
+        self.assertEqual(queued, [1])      # already handed over when the reset starts
+
+
 if __name__ == "__main__":
     unittest.main()
