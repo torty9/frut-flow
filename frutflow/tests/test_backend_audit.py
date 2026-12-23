@@ -1446,5 +1446,12 @@ class NumberListsTests(unittest.TestCase):
             self.assertFalse(flow._repair_output_ok(src, out), out)
 
 
+class SwappedPrefixTests(LearnOnlyMishearingsTests):
+    def test_a_swapped_prefix_is_a_change_of_mind(self):
+        for pair in ("pre-production post-production", "pre-sales post-sales",
+                     "intra-company inter-company", "pre-launch post-launch"):
+            self.assertEqual(self._learned(*pair.split()), [], pair)
+
+
 if __name__ == "__main__":
     unittest.main()

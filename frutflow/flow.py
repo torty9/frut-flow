@@ -3252,6 +3252,10 @@ def _ax_read_value(el) -> str | None:
     return None
 
 
+_WORD_PREFIXES = frozenset("""pre post intra inter extra sub super hyper over under
+    anti pro non co re un de multi mono bi tri semi micro mini macro mega""".split())
+
+
 def _is_mishearing_fix(heard: str, fixed: str) -> bool:
     """Does replacing `heard` by `fixed` put right what the engine misheard, or
     did you change what you say? A learned pair rewrites every later dictation,
@@ -3270,9 +3274,10 @@ def _is_mishearing_fix(heard: str, fixed: str) -> bool:
             return False                   # Google -> Googled
     a, b = h.split("-"), f.split("-")
     if len(a) == len(b) > 1 and all(
-            x == y or all(w in _COMMON_WORDS or _is_ordinary_english(w) for w in (x, y))
+            x == y or all(w in _COMMON_WORDS or w in _WORD_PREFIXES
+                          or _is_ordinary_english(w) for w in (x, y))
             for x, y in zip(a, b)):
-        return False                       # part-time -> full-time
+        return False                       # part-time -> full-time, pre- -> post-sales
     if (len(f) >= len(h) + 2 and f.startswith(h)
             and not any(c.isupper() for c in fixed[1:])):
         return False                       # Swift -> Swiftly, but Hugging -> HuggingFace
