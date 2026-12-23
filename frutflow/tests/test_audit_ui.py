@@ -467,21 +467,29 @@ class OnboardingTests(_CocoaCase):
 
     def test_done_copy_by_mode_and_accessibility(self):
         ctrl, _app = self._ctrl()
-        head, para = ctrl._done_copy("hold", "⌥ Right Option", True)
-        self.assertEqual(head, "You're all set")
+        ready, para = ctrl._done_copy("hold", "⌥ Right Option", True)
         self.assertTrue(para.startswith("Hold ⌥ Right Option"))
+        self.assertNotIn("⌘V", para)
         head, para = ctrl._done_copy("toggle", "⌥ Right Option", True)
+        self.assertEqual(head, ready)
         self.assertIn("press it again", para)
-        head, para = ctrl._done_copy("hold", "⌥ Right Option", False)
-        self.assertNotEqual(head, "You're all set")
-        self.assertIn("⌘V", para)
+        # Without Accessibility the text only reaches the clipboard: the step
+        # must say so, and not under the headline that means "ready".
+        for mode in ("hold", "toggle"):
+            head, para = ctrl._done_copy(mode, "⌥ Right Option", False)
+            self.assertNotEqual(head, ready)
+            self.assertIn("Accessibility", para)
+            self.assertIn("⌘V", para)
 
     def test_last_step_is_reworded_when_shown(self):
         ctrl, app = self._ctrl(mode="hold")
         app.cfg["mode"] = "toggle"
         app.hotkey_name = "f13"
-        ctrl._step = 2
-        ctrl._apply_step()
+        with mock.patch("AVFoundation.AVCaptureDevice") as mic:
+            mic.authorizationStatusForMediaType_.return_value = 3
+            ctrl._step = 2
+            ctrl._apply_step()
+        self.addCleanup(ctrl._run_timer, None)
         para = str(ctrl._done_para.stringValue())
         self.assertTrue(para.startswith("Press "), para)
         self.assertIn(flow._hotkey_display_name("f13"), para)

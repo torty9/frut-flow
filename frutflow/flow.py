@@ -6758,6 +6758,8 @@ def _menu_actions_class():
                     if app._hud is None:
                         app._hud = _hud_controller_class().alloc().initWithApp_(app)
                     app._hud.showNotice_(str(kind))
+                if app._onboarding_ctrl is not None:      # the try-it step says it too
+                    app._onboarding_ctrl.note_outcome(str(kind))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -12422,61 +12424,64 @@ def _settings_controller_class():
 _ONBOARDING_CTRL_CLASS = None
 
 
+def _hotkey_place(name: str) -> str:
+    """Where a modifier key sits, for someone who has never had to look for it.
+    Empty for every other key: its name is printed on it."""
+    base, _, side = str(name or "").strip().lower().partition("_")
+    if base not in ("alt", "cmd", "ctrl", "shift"):
+        return ""
+    if base == "shift":
+        return {"l": "On the left side of the keyboard",
+                "r": "On the right side of the keyboard"}.get(side, "Either side works")
+    return {"l": "Left of the space bar",
+            "r": "Right of the space bar"}.get(side, "Either side works")
+
+
 def _onboarding_controller_class():
-    """Lazily build & cache the Onboarding window controller: a titled NSWindow
-    with a 3-step flow (Welcome → Permissions → All set) and a bottom bar (Back
-    / progress dots / the one primary button). The accent stays on that button
-    — and on a permission still to be granted; everything else is grey on
-    hairlines. Deferred AppKit import so CLI paths never touch Cocoa. Mirrors
-    _history_controller_class's patterns."""
+    """Lazily build & cache the Welcome window controller: Welcome, then the three
+    permissions one after another, then a real field to dictate into. A bottom bar
+    holds Back, the page dots and the one primary button. Deferred AppKit import so
+    CLI paths never touch Cocoa."""
     global _ONBOARDING_CTRL_CLASS
     if _ONBOARDING_CTRL_CLASS is not None:
         return _ONBOARDING_CTRL_CLASS
 
     import objc
-    from pathlib import Path as _Path
     from Cocoa import (
-        NSObject, NSView, NSWindow, NSTextField, NSImage,
-        NSImageView, NSApplication,
-        NSMakeRect, NSOperationQueue, NSTimer,
-        NSApplicationActivationPolicyRegular,
+        NSObject, NSView, NSWindow, NSTextField, NSTextView, NSScrollView, NSBox,
+        NSImage, NSImageView, NSStackView, NSLayoutGuide, NSProgressIndicator,
+        NSApplication, NSWorkspace, NSColor, NSBezierPath,
+        NSAnimationContext, NSAttributedString, NSFontAttributeName,
+        NSForegroundColorAttributeName, NSMakeRect, NSMakeSize, NSMakePoint,
+        NSOperationQueue, NSTimer, NSApplicationActivationPolicyRegular,
         NSWindowStyleMaskTitled, NSWindowStyleMaskClosable,
-        NSWindowStyleMaskMiniaturizable,
-        NSBackingStoreBuffered, NSViewWidthSizable, NSViewHeightSizable,
-        NSViewMinXMargin, NSViewMaxYMargin, NSViewMaxXMargin,
-        NSTextAlignmentCenter, NSTextAlignmentLeft, NSTextAlignmentRight,
-        NSLineBreakByWordWrapping,
+        NSWindowStyleMaskFullSizeContentView, NSWindowTitleHidden,
+        NSBackingStoreBuffered, NSViewWidthSizable,
+        NSTextAlignmentCenter, NSTextAlignmentLeft,
     )
-    try:
-        from Cocoa import NSImageScaleProportionallyUpOrDown as _SCALE_FILL
-    except ImportError:  # pragma: no cover
-        _SCALE_FILL = 3
 
     G = _glass()
 
-    # Progress is not an action: the dots are neutral, all one size.
-    DOT_ON = _dyn((1, 1, 1, 0.85), (0, 0, 0, 0.75))
-    DOT_OFF = _dyn((1, 1, 1, 0.22), (0, 0, 0, 0.20))
-    FIELD_BG = _dyn((0, 0, 0, 0.26), (0, 0, 0, 0.06))
-    FIELD_RIM = _dyn((1, 1, 1, 0.08), (0, 0, 0, 0.12))
+    WIN_W, WIN_H = 540.0, 600.0
+    SIDE = 40.0                       # left and right of every step's content
+    PAGE_W = WIN_W - 2 * SIDE
+    BAR_PAD = 20.0                    # around the bottom bar's buttons
+    TITLEBAR_H = 32.0
+    HEADLINE = 26.0
+    LEADING, CENTER_X, CENTER_Y = 5, 9, 10              # NSLayoutAttribute
+    LIVE_DT, WAIT_DT = 0.05, 1.0      # timer: a live voice / something to turn on
+    GREEN, ORANGE = NSColor.systemGreenColor(), NSColor.systemOrangeColor()
+    ACCENT = NSColor.controlAccentColor()
 
-    WIN_W, WIN_H = 500.0, 560.0
-    PAD_X = 34.0
-    BAR_H = 64.0                                # bottom bar height
-    BODY_TOP = 28.0          # the title-bar strip; each step centres below it
-    HEAD_H = 76.0            # a step's headline + paragraph (see _heading)
-    PARA_GAP = 4.5                              # paragraph line-height 1.55
-    BEARING = 2.0       # a frame-placed label draws its text 2pt inside its frame
-
-    # --- live permission readers (all cheap boolean checks) -----------------
-    def _mic_granted():
+    # --- live permission readers (all cheap checks) -------------------------
+    def _mic_status():
+        """0 not asked yet, 1 restricted, 2 denied, 3 on; None if unknown."""
         try:
             import AVFoundation
-            AV = AVFoundation.AVCaptureDevice
-            media = AVFoundation.AVMediaTypeAudio
-            return AV.authorizationStatusForMediaType_(media) == 3
+            return int(AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
+                AVFoundation.AVMediaTypeAudio))
         except Exception:  # noqa: BLE001
-            return False
+            return None
 
     def _ax_granted():
         try:
@@ -12492,6 +12497,269 @@ def _onboarding_controller_class():
         except Exception:  # noqa: BLE001
             return False
 
+    def _permissions():
+        return {"mic": _mic_status() == 3, "ax": _ax_granted(),
+                "input": _input_granted()}
+
+    def _reduce_motion():
+        try:
+            return bool(NSWorkspace.sharedWorkspace()
+                        .accessibilityDisplayShouldReduceMotion())
+        except Exception:  # noqa: BLE001
+            return False
+
+    # In the order they are asked for. Input Monitoring comes last because macOS
+    # may offer to quit and reopen the app right after it.
+    PERMS = (
+        ("mic", "mic.fill", "Microphone",
+         "So it can hear you while you dictate."),
+        ("ax", "accessibility", "Accessibility",
+         "So it can put your words where you're typing."),
+        ("input", "keyboard.fill", "Input Monitoring",
+         "So it notices when you press your dictation key."),
+    )
+    PERM_NAMES = {key: title for key, _s, title, _w in PERMS}
+    PANES = {"mic": "Privacy_Microphone", "ax": "Privacy_Accessibility",
+             "input": "Privacy_ListenEvent"}
+
+    # What the line under the try-it field says about a dictation that did not put
+    # text there: kind (FlowApp.show_notice, plus our "short") -> (symbol, tint, words)
+    OUTCOMES = {
+        "copied": ("doc.on.clipboard", None, "Copied. Press ⌘V to paste it here."),
+        "nothing": ("ear", None, "Didn't catch that. Try once more, a little louder."),
+        "silent": ("mic.slash.fill", ORANGE, "No sound from the microphone. Check "
+                   "System Settings ▸ Sound."),
+        "nomic": ("mic.slash.fill", ORANGE, "The microphone isn't available. Check "
+                  "that it's connected, then try again."),
+        "error": ("exclamationmark.triangle.fill", ORANGE,
+                  "Something went wrong, but your words are copied. Press ⌘V."),
+        "failed": ("exclamationmark.triangle.fill", ORANGE,
+                   "Something went wrong. Try once more."),
+        "undone": ("arrow.uturn.backward", None, "Deleted."),
+        "notundone": ("arrow.uturn.backward", None, "There was nothing to take back."),
+    }
+
+    # --- small drawn views ---------------------------------------------------
+    class _OnboardingDots(NSView):
+        """Which of the three steps this is. An indicator, not a control."""
+        step = 0
+
+        def intrinsicContentSize(self):
+            return NSMakeSize(3 * 6.0 + 2 * 8.0, 6.0)
+
+        def drawRect_(self, _rect):
+            for i in range(3):
+                (G.TEXT_2 if i == self.step else NSColor.quaternaryLabelColor()).set()
+                NSBezierPath.bezierPathWithOvalInRect_(
+                    NSMakeRect(i * 14.0, 0, 6.0, 6.0)).fill()
+
+        @objc.python_method
+        def show(self, step):
+            self.step = step
+            self.setAccessibilityLabel_(f"Step {step + 1} of 3")
+            self.setNeedsDisplay_(True)
+
+    KEY_FACE = _dyn((0.27, 0.27, 0.285, 1.0), (1.0, 1.0, 1.0, 1.0))
+    KEY_EDGE = _dyn((0.07, 0.07, 0.075, 1.0), (0.74, 0.74, 0.76, 1.0))
+    KEY_RIM = _dyn((1, 1, 1, 0.14), (0, 0, 0, 0.16))
+    KEY_WORDS = {"alt": "option", "cmd": "command", "ctrl": "control",
+                 "shift": "shift"}
+
+    class _OnboardingKey(NSView):
+        """The dictation key, drawn like the one on the keyboard. It goes down
+        while früt Flow is listening."""
+        glyph, word, pressed = "", "", False
+
+        def isFlipped(self):
+            return True
+
+        def intrinsicContentSize(self):
+            wide = 0.0
+            for string, size in self._lines():
+                wide = max(wide, self._text(string, size).size().width)
+            return NSMakeSize(max(76.0, float(round(wide)) + 28.0), 66.0)
+
+        @objc.python_method
+        def _lines(self):
+            return ([(self.glyph, 22.0), (self.word, 12.0)] if self.glyph
+                    else [(self.word, 18.0)])
+
+        @objc.python_method
+        def _text(self, string, size):
+            return NSAttributedString.alloc().initWithString_attributes_(
+                string, {NSFontAttributeName: G.font(size, G.MEDIUM),
+                         NSForegroundColorAttributeName: G.TEXT_1})
+
+        def drawRect_(self, _rect):
+            b = self.bounds()
+            w, h, deep = b.size.width, b.size.height, 4.0
+            down = deep - 1.0 if self.pressed else 0.0
+
+            def shape(y, height):
+                return NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                    NSMakeRect(0.5, y + 0.5, w - 1.0, height - 1.0), 11.0, 11.0)
+            KEY_EDGE.set()
+            shape(deep, h - deep).fill()
+            face = shape(down, h - deep)
+            KEY_FACE.set()
+            face.fill()
+            KEY_RIM.set()
+            face.stroke()
+            lines = [self._text(s, size) for s, size in self._lines()]
+            total = sum(t.size().height for t in lines)
+            y = down + (h - deep - total) / 2.0
+            for t in lines:
+                t.drawAtPoint_(NSMakePoint((w - t.size().width) / 2.0, y))
+                y += t.size().height
+
+        @objc.python_method
+        def show(self, name):
+            base = str(name or "").strip().lower().partition("_")[0]
+            self.word = KEY_WORDS.get(base) or _hotkey_display_name(name)
+            self.glyph = _hotkey_glyph(name) if base in KEY_WORDS else ""
+            self.setAccessibilityLabel_(f"{_hotkey_display_name(name)} key")
+            self.invalidateIntrinsicContentSize()
+            self.setNeedsDisplay_(True)
+
+        @objc.python_method
+        def press(self, down):
+            if down != self.pressed:
+                self.pressed = down
+                self.setNeedsDisplay_(True)
+
+    BARS, BAR_PITCH = 15, 5.0
+
+    class _OnboardingMeter(NSView):
+        """Your voice, live: the recording pill's lime bars on its dark capsule."""
+        levels = (0.0,) * BARS
+        _env = 0.0
+
+        def intrinsicContentSize(self):
+            return NSMakeSize(BARS * BAR_PITCH + 20.0, 24.0)
+
+        def drawRect_(self, _rect):
+            b = self.bounds()
+            h = b.size.height
+            NSColor.colorWithSRGBRed_green_blue_alpha_(0.11, 0.11, 0.118, 1.0).set()
+            NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                b, h / 2.0, h / 2.0).fill()
+            G.ACCENT.set()
+            x = (b.size.width - ((BARS - 1) * BAR_PITCH + 2.0)) / 2.0
+            for v in self.levels:
+                tall = 3.0 + 11.0 * v
+                NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                    NSMakeRect(x, (h - tall) / 2.0, 2.0, tall), 1.0, 1.0).fill()
+                x += BAR_PITCH
+
+        @objc.python_method
+        def push(self, raw):
+            """Add the newest loudness (RMS), on the recording pill's scale."""
+            db = 20.0 * math.log10(max(float(raw), 1e-6))
+            x = min(1.0, max(0.0, (db + 52.0) / 36.0))
+            self._env = x if x > self._env else self._env * 0.6 + x * 0.4
+            self.levels = (*self.levels[1:], self._env)
+            self.setNeedsDisplay_(True)
+
+        @objc.python_method
+        def reset(self):
+            # With Reduce Motion the bars stand still, at a shape that reads as sound.
+            self._env = 0.0
+            self.levels = (tuple(0.2 + 0.6 * abs(math.sin(i * 1.3))
+                                 for i in range(BARS))
+                           if _reduce_motion() else (0.0,) * BARS)
+            self.setNeedsDisplay_(True)
+
+    class _OnboardingField(NSTextView):
+        """The try-it field. It tells its box when it has the focus."""
+        box = None
+
+        def becomeFirstResponder(self):
+            ok = objc.super(_OnboardingField, self).becomeFirstResponder()
+            if ok:
+                self._ring(True)
+            return ok
+
+        def resignFirstResponder(self):
+            ok = objc.super(_OnboardingField, self).resignFirstResponder()
+            if ok:
+                self._ring(False)
+            return ok
+
+        @objc.python_method
+        def _ring(self, on):
+            if self.box is not None:
+                self.box.setBorderWidth_(2.0 if on else 1.0)
+                self.box.setBorderColor_(ACCENT if on else G.SEPARATOR)
+
+    # --- layout helpers ------------------------------------------------------
+    def _activate(*constraints):
+        for c in constraints:
+            c.setActive_(True)
+
+    def _label(text, size, weight=G.REGULAR, color=None, width=None,
+               align=NSTextAlignmentCenter):
+        """A label that wraps at `width` and grows downwards, never clips."""
+        lbl = NSTextField.wrappingLabelWithString_(text)
+        lbl.setSelectable_(False)
+        lbl.setFont_(G.font(size, weight))
+        lbl.setTextColor_(color or G.TEXT_1)
+        lbl.setAlignment_(align)
+        if width is not None:
+            lbl.setPreferredMaxLayoutWidth_(width)
+            _activate(lbl.widthAnchor().constraintEqualToConstant_(width))
+        return lbl
+
+    def _decorative(view):
+        """Nothing for VoiceOver to stop at. (An image view's cell is an element
+        of its own, and names a bare symbol after its file.)"""
+        view.setAccessibilityElement_(False)
+        if view.respondsToSelector_("cell") and view.cell() is not None:
+            view.cell().setAccessibilityElement_(False)
+
+    def _symbol(name, point, tint, desc=None, weight=None):
+        iv = NSImageView.imageViewWithImage_(
+            _symbol_image(name, point, weight, desc) or NSImage.alloc().init())
+        iv.setContentTintColor_(tint)
+        if desc is None:
+            _decorative(iv)                          # the words beside it say it
+        return iv
+
+    def _stack(views, spacing, vertical=True, align=None):
+        s = NSStackView.stackViewWithViews_(views)
+        s.setOrientation_(1 if vertical else 0)
+        s.setSpacing_(spacing)
+        s.setAlignment_(align if align is not None
+                        else (CENTER_X if vertical else CENTER_Y))
+        return s
+
+    def _box(fill, line, width, radius):
+        """A rounded fill and border in system colours. An NSBox, because it keeps
+        up with the theme, the accent colour and Increase Contrast by itself."""
+        b = NSBox.alloc().init()
+        b.setBoxType_(4)                             # NSBoxCustom
+        b.setTitlePosition_(0)                       # NSNoTitle
+        b.setCornerRadius_(radius)
+        b.setFillColor_(fill)
+        b.setBorderColor_(line)
+        b.setBorderWidth_(width)
+        b.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        _decorative(b)
+        return b
+
+    def _pin(view, to, inset=0.0):
+        view.setTranslatesAutoresizingMaskIntoConstraints_(False)
+        _activate(
+            view.leadingAnchor().constraintEqualToAnchor_constant_(to.leadingAnchor(), inset),
+            view.trailingAnchor().constraintEqualToAnchor_constant_(to.trailingAnchor(), -inset),
+            view.topAnchor().constraintEqualToAnchor_constant_(to.topAnchor(), inset),
+            view.bottomAnchor().constraintEqualToAnchor_constant_(to.bottomAnchor(), -inset))
+
+    def _listed(names):
+        """'A', 'A and B', 'A, B, and C'."""
+        if len(names) < 3:
+            return " and ".join(names)
+        return ", ".join(names[:-1]) + ", and " + names[-1]
+
     class _OnboardingController(NSObject):
         def initWithApp_(self, app):
             self = objc.super(_OnboardingController, self).init()
@@ -12499,293 +12767,305 @@ def _onboarding_controller_class():
                 return None
             self._app = app
             self._step = 0
-            self._perm_timer = None
-            self._perm_rows = {}     # 'mic'/'ax'/'input' -> {'granted','button','status'}
-            self._step_views = []    # container views, one per step
-            self._built = False
+            self._timer, self._timer_dt = None, None
+            self._perm_rows = {}         # 'mic'/'ax'/'input' -> its card's views
+            self._on = {}                # what the permissions read last time
+            self._sent, self._back_from = set(), set()   # System Settings trips
+            self._unfinished = False     # reopen after a relaunch (see _mark_unfinished)
+            self._try_mode = "try"       # "try" | "restart" | "later"
+            self._forget_try()
             self._build()
             return self
+
+        @objc.python_method
+        def _forget_try(self):
+            self._live = "idle"          # "idle" | "listening" | "busy"
+            self._spoke = False          # a dictation began on this step
+            self._ended = None           # when the last one went quiet
+            self._outcome = None         # a key of OUTCOMES, or "short"
+            self._arrived = False        # the latest one's text is in the field
+            self._worked = False         # any one's text was: they have seen it work
 
         # ---- construction --------------------------------------------------
         @objc.python_method
         def _build(self):
-            style = (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
-                     | NSWindowStyleMaskMiniaturizable)
             win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
-                NSMakeRect(0, 0, WIN_W, WIN_H), style, NSBackingStoreBuffered, False)
-            win.setTitle_("Welcome — früt Flow")
+                NSMakeRect(0, 0, WIN_W, WIN_H),
+                NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                | NSWindowStyleMaskFullSizeContentView,
+                NSBackingStoreBuffered, False)
+            win.setTitle_("Welcome to früt Flow")
+            win.setTitleVisibility_(NSWindowTitleHidden)   # the headline says it
+            win.setTitlebarAppearsTransparent_(True)
+            win.setMovableByWindowBackground_(True)
             win.setReleasedWhenClosed_(False)
+            win.setAutorecalculatesKeyViewLoop_(True)
             win.setDelegate_(self)
-            G.dress_window(win)
-
-            frame = win.contentView().frame()
-            content = G.backing(frame)
-            win.setContentView_(content)
-            self._content = content
-
-            # Build all three step containers, stacked in the SAME rect (the area
-            # above the bottom bar, below the traffic-light strip). Only one is
-            # unhidden at a time. Each container is scroll-free & fixed-height.
-            body_y = BAR_H
-            body_h = WIN_H - BAR_H
-            self._step_views = []
-            for builder in (self._build_step0, self._build_step1, self._build_step2):
-                v = NSView.alloc().initWithFrame_(
-                    NSMakeRect(0, body_y, WIN_W, body_h))
-                v.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
-                builder(v, WIN_W, body_h)
-                v.setHidden_(True)
-                content.addSubview_(v)
-                self._step_views.append(v)
-
-            self._build_bottom_bar(content)
-
-            win.center()
+            _apply_appearance(win)
             self._win = win
-            self._built = True
+            root = win.contentView()
+
+            # -- bottom bar
+            self._back = G.button("Back", self, "backClicked:", large=True)
+            self._back.setKeyEquivalent_("[")              # ⌘[, as in Safari
+            self._back.setKeyEquivalentModifierMask_(1 << 20)
+            self._later = G.button("Set Up Later", self, "laterClicked:", large=True)
+            self._later.setKeyEquivalent_("\x1b")
+            self._later.setBezelStyle_(13)                 # plain text until pointed at
+            self._later.setShowsBorderOnlyWhileMouseInside_(True)
+            self._primary = G.button("Continue", self, "primaryClicked:",
+                                     primary=True, large=True)
+            self._dots = _OnboardingDots.alloc().init()
+            self._dots.setAccessibilityElement_(True)
+            self._dots.setAccessibilityRole_("AXImage")
+            for v in (self._back, self._later, self._primary, self._dots):
+                v.setTranslatesAutoresizingMaskIntoConstraints_(False)
+                root.addSubview_(v)
+            mid = self._primary.centerYAnchor()
+            _activate(
+                self._primary.trailingAnchor().constraintEqualToAnchor_constant_(
+                    root.trailingAnchor(), -BAR_PAD),
+                self._primary.bottomAnchor().constraintEqualToAnchor_constant_(
+                    root.bottomAnchor(), -BAR_PAD),
+                self._primary.widthAnchor().constraintGreaterThanOrEqualToConstant_(96.0),
+                self._later.trailingAnchor().constraintEqualToAnchor_constant_(
+                    self._primary.leadingAnchor(), -10.0),
+                self._later.centerYAnchor().constraintEqualToAnchor_(mid),
+                self._back.leadingAnchor().constraintEqualToAnchor_constant_(
+                    root.leadingAnchor(), BAR_PAD),
+                self._back.centerYAnchor().constraintEqualToAnchor_(mid),
+                self._dots.centerXAnchor().constraintEqualToAnchor_(root.centerXAnchor()),
+                self._dots.centerYAnchor().constraintEqualToAnchor_(mid))
+
+            # -- the steps, each centred between the title bar and the bottom bar.
+            # The window grows if a translation or a long key name needs the room.
+            area = NSLayoutGuide.alloc().init()
+            root.addLayoutGuide_(area)
+            _activate(
+                area.topAnchor().constraintEqualToAnchor_constant_(
+                    root.topAnchor(), TITLEBAR_H),
+                area.bottomAnchor().constraintEqualToAnchor_constant_(
+                    self._primary.topAnchor(), -16.0))
+            self._pages = []
+            for page in (self._build_welcome(), self._build_permissions(),
+                         self._build_try()):
+                page.setTranslatesAutoresizingMaskIntoConstraints_(False)
+                page.setHidden_(True)
+                # Before the bar, so VoiceOver reads the step first, then its buttons.
+                root.addSubview_positioned_relativeTo_(page, -1, self._back)
+                _activate(
+                    page.centerXAnchor().constraintEqualToAnchor_(root.centerXAnchor()),
+                    page.widthAnchor().constraintEqualToConstant_(PAGE_W),
+                    page.centerYAnchor().constraintEqualToAnchor_(area.centerYAnchor()),
+                    page.heightAnchor().constraintLessThanOrEqualToAnchor_(
+                        area.heightAnchor()))
+                self._pages.append(page)
+            win.setContentSize_(NSMakeSize(WIN_W, WIN_H))
+            win.center()
             self._apply_step()
 
-        # ---- reusable pieces ----------------------------------------------
+        # ---- step 1: Welcome -----------------------------------------------
         @objc.python_method
-        def _label(self, parent, text, x, y, w, h, size, weight, color, align,
-                   tracking=0.0, line_spacing=0.0):
-            lbl = NSTextField.labelWithString_(text)
-            lbl.setFrame_(NSMakeRect(x, y, w, h))
-            lbl.setAlignment_(align)
-            lbl.setLineBreakMode_(NSLineBreakByWordWrapping)
-            lbl.setSelectable_(False)
-            if tracking or line_spacing:
-                G.text(lbl, text, G.font(size, weight), color, tracking=tracking,
-                       line_spacing=line_spacing, align=align)
-            else:
-                lbl.setFont_(G.font(size, weight))
-                lbl.setTextColor_(color)
-            parent.addSubview_(lbl)
-            return lbl
-
-        @objc.python_method
-        def _glyph(self, name, size, color):
-            """An NSImageView with the template glyph tinted `color`. Returns None
-            if it is unavailable (very old macOS) so callers can skip it."""
-            img = _phosphor_sf(name, point=size)
-            if img is None:
-                return None
-            iv = NSImageView.alloc().init()
-            iv.setImage_(img)
-            iv.setContentTintColor_(color)
-            iv.setImageScaling_(_SCALE_FILL)
-            return iv
+        def _build_welcome(self):
+            # The icon artwork carries its own shape and margin: drawn bare.
+            icon = NSImageView.imageViewWithImage_(
+                NSImage.alloc().initWithContentsOfFile_(str(
+                    Path(__file__).resolve().parent / "assets" / "frut-flow.icns"))
+                or NSImage.alloc().init())
+            icon.setImageScaling_(3)                 # proportionally up or down
+            _decorative(icon)
+            _activate(icon.widthAnchor().constraintEqualToConstant_(112.0),
+                      icon.heightAnchor().constraintEqualToConstant_(112.0))
+            head = _label("Welcome to früt Flow", HEADLINE, G.SEMIBOLD, width=PAGE_W)
+            self._welcome_line = _label("", G.TITLE, color=G.TEXT_2, width=340.0)
+            rows = [self._feature(*f) for f in (
+                ("lock.fill", "Private on this Mac",
+                 "No account, no cloud. Nothing you say leaves it."),
+                ("character.book.closed.fill", "Learns your words",
+                 "Fix a name once and it's right from then on."),
+                ("arrow.uturn.backward", "Say “never mind” to undo",
+                 "It takes back the last thing you dictated."))]
+            feats = _stack(rows, 18.0, align=LEADING)
+            page = _stack([icon, head, self._welcome_line, feats], 8.0)
+            page.setCustomSpacing_afterView_(12.0, icon)
+            page.setCustomSpacing_afterView_(36.0, self._welcome_line)
+            return page
 
         @objc.python_method
-        def _heading(self, v, H, top, headline, paragraph):
-            """A step's display-size headline at `top` (from the window's top
-            edge) with its paragraph 8pt below. Returns the paragraph's bottom."""
-            W = WIN_W
-            head = self._label(v, headline, 0, H - top - G.LINE_H[G.DISPLAY], W,
-                               G.LINE_H[G.DISPLAY], G.DISPLAY, G.SEMIBOLD,
-                               G.white(0.95), NSTextAlignmentCenter,
-                               tracking=-0.01)
-            # Two lines of body text on a 1.55 line-height, at most 320 wide.
-            para_top = top + 26.0 + 8.0 + 2.0
-            para_h = 44.0
-            pw = 320.0 + 2 * BEARING
-            para = self._label(v, paragraph, (W - pw) / 2.0,
-                               H - para_top - para_h, pw, para_h, G.BODY,
-                               G.REGULAR, G.TEXT_2, NSTextAlignmentCenter,
-                               line_spacing=PARA_GAP)
-            self._last_heading = (head, para)   # for steps that retitle later
-            return para_top + 40.0         # = top + HEAD_H
+        def _feature(self, symbol, title, sub):
+            icon = _symbol(symbol, 20.0, ACCENT, weight=G.MEDIUM)
+            _activate(icon.widthAnchor().constraintEqualToConstant_(32.0))
+            text = _stack([_label(title, G.BODY, G.SEMIBOLD, width=320.0,
+                                  align=NSTextAlignmentLeft),
+                           _label(sub, G.BODY, color=G.TEXT_2, width=320.0,
+                                  align=NSTextAlignmentLeft)], 2.0, align=LEADING)
+            return _stack([icon, text], 14.0, vertical=False)
+
+        # ---- step 2: permissions -------------------------------------------
+        @objc.python_method
+        def _build_permissions(self):
+            hero = _symbol("hand.raised.fill", 38.0, ACCENT)
+            self._perm_head = _label("", HEADLINE, G.SEMIBOLD, width=PAGE_W)
+            self._perm_line = _label("", G.BODY, color=G.TEXT_2, width=380.0)
+            cards = _stack([self._perm_card(*p) for p in PERMS], 8.0)
+            page = _stack([hero, self._perm_head, self._perm_line, cards], 8.0)
+            page.setCustomSpacing_afterView_(16.0, hero)
+            page.setCustomSpacing_afterView_(24.0, self._perm_line)
+            return page
 
         @objc.python_method
-        def _block_top(self, H, block_h):
-            """Where a step's content starts (from the window's top edge): the
-            block centred between the title-bar strip and the bottom bar. The
-            steps differ in height, so a shared top edge left the shorter two
-            hanging from the top over a band of empty window."""
-            return round(BODY_TOP + (H - BODY_TOP - block_h) / 2.0)
-
-        # ---- STEP 0: Welcome ----------------------------------------------
-        @objc.python_method
-        def _build_step0(self, v, W, H):
-            # icon · 20 · headline + paragraph · 36 · three feature rows
-            INSET, ROW = 56.0, 59.0
-            ic = 80.0
-            top = self._block_top(H, ic + 20.0 + HEAD_H + 36.0 + 3 * ROW + 2.0)
-
-            # The app icon, bare: the icns artwork carries its own shape, and a
-            # corner radius of ours would clip it.
-            path = _Path(__file__).resolve().parent / "assets" / "frut-flow.icns"
-            img = NSImage.alloc().initWithContentsOfFile_(str(path))
-            iv = NSImageView.alloc().initWithFrame_(
-                NSMakeRect((W - ic) / 2.0, H - top - ic, ic, ic))
-            if img is not None:
-                iv.setImage_(img)
-            iv.setImageScaling_(_SCALE_FILL)
-            v.addSubview_(iv)
-
-            top = self._heading(
-                v, H, top + ic + 20.0, "Welcome to früt Flow",
-                "Private, on-device dictation. Hold a key, speak, and your "
-                "words appear in whatever app you're using.")
-
-            # Three feature rows on hairlines — grey glyphs, no tiles: the screen
-            # should not read like an App Store page.
-            top += 36.0
-            feats = [
-                ("checkmark.shield.fill", "On-device and private",
-                 "No account. Nothing leaves your Mac."),
-                ("brain.head.profile", "Learns your words",
-                 "Fixes names automatically from your edits."),
-                ("arrow.counterclockwise", "Say “never mind” to undo",
-                 "Deletes the last dictation you inserted."),
-            ]
-            for i, (sym, title, sub) in enumerate(feats):
-                if i:
-                    v.addSubview_(G.hairline(
-                        NSMakeRect(INSET, H - top, W - 2 * INSET, 1)))
-                    top += 1.0
-                self._feature_row(v, H, top, sym, title, sub, INSET,
-                                  W - 2 * INSET)
-                top += ROW
-
-        @objc.python_method
-        def _feature_row(self, v, H, top, symbol, title, subtitle, x, w):
-            """A feature: a 16pt grey glyph, 12pt gutter, title + one line under
-            it. `top` is measured from the window's top edge."""
-            iv = self._glyph(symbol, 16, G.white(0.60))
-            if iv is not None:
-                iv.setFrame_(NSMakeRect(x, H - (top + 14) - 16, 16, 16))
-                v.addSubview_(iv)
-            tx = x + 16 + 12 - BEARING
-            self._label(v, title, tx, H - (top + 11) - G.LINE_H[G.BODY],
-                        w - 28, G.LINE_H[G.BODY], G.BODY, G.MEDIUM,
-                        G.white(0.90), NSTextAlignmentLeft)
-            self._label(v, subtitle, tx, H - (top + 30) - G.LINE_H[G.SECONDARY],
-                        w - 28, G.LINE_H[G.SECONDARY], G.SECONDARY, G.REGULAR,
-                        G.white(0.50), NSTextAlignmentLeft)
-
-        # ---- STEP 1: Permissions ------------------------------------------
-        @objc.python_method
-        def _build_step1(self, v, W, H):
-            # headline + paragraph · 24 · three 60pt rows, 10pt apart
-            bottom = self._heading(
-                v, H, self._block_top(H, HEAD_H + 24.0 + 3 * 60.0 + 2 * 10.0),
-                "A few quick permissions",
-                "früt Flow needs these to hear you and type for you. They "
-                "stay on this Mac.")
-
-            rows = [
-                ("mic", "mic.fill", "Microphone", "Hear what you dictate"),
-                ("ax", "cursorarrow.click", "Accessibility",
-                 "Paste text into other apps"),
-                ("input", "keyboard", "Input Monitoring",
-                 "Detect the global hotkey"),
-            ]
-            rw = W - PAD_X * 2
-            top = bottom + 24.0
-            self._perm_rows = {}
-            for tag, (key, sym, title, sub) in enumerate(rows, start=1):
-                self._perm_row(v, key, sym, title, sub, PAD_X, H - top - 60, rw, tag)
-                top += 60 + 10
-
-        @objc.python_method
-        def _perm_row(self, parent, key, sym, title, sub, x, y, w, tag):
-            row = NSView.alloc().initWithFrame_(NSMakeRect(x, y, w, 60))
-            G.card(row)
-
-            iv = self._glyph(sym, 16, G.white(0.60))
-            if iv is not None:
-                iv.setFrame_(NSMakeRect(16, 22, 16, 16))
-                row.addSubview_(iv)
-
-            tx = 16 + 16 + 12 - BEARING
-            self._label(row, title, tx, 31, w - tx - 110, G.LINE_H[G.BODY],
-                        G.BODY, G.MEDIUM, G.white(0.90), NSTextAlignmentLeft)
-            self._label(row, sub, tx, 13, w - tx - 110, G.LINE_H[G.SECONDARY],
-                        G.SECONDARY, G.REGULAR, G.white(0.50), NSTextAlignmentLeft)
-
-            # right side, in the same spot: plain "Granted" text once it is —
-            # a granted permission needs no ornament — or the "Grant" button
-            # while it is not; visibility toggled by _refresh_perms.
-            status = self._label(row, "Granted", w - 16 - 90 + BEARING,
-                                 (60 - G.LINE_H[G.SECONDARY]) / 2.0, 90,
-                                 G.LINE_H[G.SECONDARY], G.SECONDARY, G.REGULAR,
-                                 G.TEXT_2, NSTextAlignmentRight)
-
-            grant = G.accent_button("Grant", self, "grantClicked:")
-            gw = G.title_width("Grant") + 28.0
-            grant.setFrame_(NSMakeRect(w - 16 - gw, (60 - 26) / 2.0, gw, 26))
-            grant.setTag_(tag)
-            row.addSubview_(grant)
-
-            parent.addSubview_(row)
+        def _perm_card(self, key, symbol, title, why):
+            card = NSView.alloc().init()
+            bg = _box(G.CARD_FILL, G.SEPARATOR, 1.0, 12.0)
+            card.addSubview_(bg)
+            _pin(bg, card)
+            icon = _symbol(symbol, 17.0, G.TEXT_2)
+            wide = PAGE_W - 16.0 - 28.0 - 12.0 - 60.0 - 16.0
+            name = _label(title, G.BODY, G.SEMIBOLD, width=wide,
+                          align=NSTextAlignmentLeft)
+            reason = _label(why, G.BODY, color=G.TEXT_2, width=wide,
+                            align=NSTextAlignmentLeft)
+            how = _label("", G.BODY, width=wide, align=NSTextAlignmentLeft)
+            act = G.button("Open System Settings", self, "permClicked:")
+            act.setIdentifier_(key)
+            again = G.button("Restart früt Flow", self, "restartClicked:")
+            buttons = _stack([act, again], 8.0, vertical=False)
+            text = _stack([name, reason, how, buttons], 2.0, align=LEADING)
+            text.setCustomSpacing_afterView_(10.0, reason)
+            text.setCustomSpacing_afterView_(10.0, how)
+            done = _stack([_symbol("checkmark.circle.fill", 15.0, GREEN),
+                           _label("On", G.BODY, color=G.TEXT_2)], 5.0, vertical=False)
+            for v in (icon, text, done):
+                v.setTranslatesAutoresizingMaskIntoConstraints_(False)
+                card.addSubview_(v)
+            _activate(
+                card.widthAnchor().constraintEqualToConstant_(PAGE_W),
+                icon.centerXAnchor().constraintEqualToAnchor_constant_(
+                    card.leadingAnchor(), 16.0 + 14.0),
+                icon.centerYAnchor().constraintEqualToAnchor_constant_(
+                    card.topAnchor(), 12.0 + 17.0),
+                text.leadingAnchor().constraintEqualToAnchor_constant_(
+                    card.leadingAnchor(), 16.0 + 28.0 + 12.0),
+                text.topAnchor().constraintEqualToAnchor_constant_(card.topAnchor(), 12.0),
+                text.bottomAnchor().constraintEqualToAnchor_constant_(
+                    card.bottomAnchor(), -12.0),
+                done.trailingAnchor().constraintEqualToAnchor_constant_(
+                    card.trailingAnchor(), -16.0),
+                done.centerYAnchor().constraintEqualToAnchor_(icon.centerYAnchor()))
+            card.setAccessibilityElement_(True)
+            card.setAccessibilityRole_("AXGroup")
             self._perm_rows[key] = {
-                "tag": tag, "status": status, "button": grant, "granted": False}
+                "card": card, "box": bg, "icon": icon, "name": name, "how": how,
+                "button": act, "restart": again, "buttons": buttons, "done": done,
+                "state": None}
+            return card
 
-        # ---- STEP 2: All set ----------------------------------------------
+        # ---- step 3: try it -------------------------------------------------
         @objc.python_method
-        def _build_step2(self, v, W, H):
-            # glyph · 20 · headline + paragraph · 26 · field · 16 · footnote
-            top = self._block_top(H, 30.0 + 20.0 + HEAD_H + 26.0 + 48.0 + 16.0
-                                  + G.LINE_H[G.CAPTION])
-            iv = self._glyph("mic.fill", 30, G.white(0.60))
-            if iv is not None:
-                iv.setFrame_(NSMakeRect((W - 30) / 2.0, H - top - 30, 30, 30))
-                v.addSubview_(iv)
+        def _build_try(self):
+            self._key = _OnboardingKey.alloc().init()
+            self._key.setAccessibilityElement_(True)
+            self._key.setAccessibilityRole_("AXImage")
+            self._key_place = _label("", G.SECONDARY, color=G.TEXT_2, width=PAGE_W)
+            self._try_hero = _symbol("arrow.clockwise.circle.fill", 44.0, ACCENT)
+            self._done_head = _label("", HEADLINE, G.SEMIBOLD, width=PAGE_W)
+            self._done_para = _label("", G.BODY, color=G.TEXT_2, width=440.0)
 
-            # Worded when shown (_retitle_done_step): the hotkey, Hold/Toggle
-            # and the Accessibility grant can all change after this is built.
-            bottom = self._heading(v, H, top + 30 + 20.0, "You're all set", "")
-            self._done_head, self._done_para = self._last_heading
+            # A real, multi-line text field: dictating here is dictating anywhere.
+            box = _box(NSColor.textBackgroundColor(), G.SEPARATOR, 1.0, 10.0)
+            scroll = NSScrollView.alloc().initWithFrame_(NSMakeRect(0, 0, 420, 92))
+            scroll.setDrawsBackground_(False)
+            scroll.setHasVerticalScroller_(True)
+            scroll.setAutohidesScrollers_(True)
+            tv = _OnboardingField.alloc().initWithFrame_(NSMakeRect(0, 0, 420, 92))
+            tv.box = box
+            tv.setDelegate_(self)
+            tv.setRichText_(False)
+            tv.setAllowsUndo_(True)
+            tv.setDrawsBackground_(False)
+            tv.setFont_(G.font(G.TITLE))
+            tv.setTextColor_(G.TEXT_1)
+            tv.setTextContainerInset_(NSMakeSize(8.0, 10.0))
+            tv.setVerticallyResizable_(True)
+            tv.setAutoresizingMask_(NSViewWidthSizable)
+            tv.setMaxSize_(NSMakeSize(1e7, 1e7))
+            tv.textContainer().setWidthTracksTextView_(True)
+            tv.setAccessibilityLabel_("Try dictating here")
+            scroll.setDocumentView_(tv)
+            # Inside the text view, so a click on it lands in the field.
+            hint = NSTextField.labelWithString_("Try “Let's have lunch on Friday.”")
+            hint.setFont_(G.font(G.TITLE))
+            hint.setTextColor_(NSColor.placeholderTextColor())
+            hint.sizeToFit()
+            hint.setFrameOrigin_(NSMakePoint(12.0, 10.0))
+            tv.addSubview_(hint)
+            tv.setAccessibilityPlaceholderValue_(hint.stringValue())
+            field = NSView.alloc().init()
+            field.addSubview_(box)
+            field.addSubview_(scroll)
+            _pin(box, field)
+            _pin(scroll, field, 3.0)
+            _activate(field.widthAnchor().constraintEqualToConstant_(PAGE_W),
+                      field.heightAnchor().constraintEqualToConstant_(98.0))
+            self._field, self._tv, self._hint = field, tv, hint
 
-            # faux "Try typing with your voice" field — the one place a fake
-            # control earns its place.
-            fw = 330.0
-            top = bottom + 26.0
-            field = NSView.alloc().initWithFrame_(
-                NSMakeRect((W - fw) / 2.0, H - top - 48, fw, 48))
-            fl = G.round_layer(field, G.R_CONTAINER)
-            if fl is not None:
-                _paint(fl, "setBackgroundColor_", FIELD_BG)
-                fl.setBorderWidth_(1.0)
-                _paint(fl, "setBorderColor_", FIELD_RIM)
-            self._label(field, "Try typing with your voice", 16 - BEARING, 16,
-                        fw - 30, G.LINE_H[G.BODY], G.BODY, G.REGULAR,
-                        G.white(0.50), NSTextAlignmentLeft)
-            v.addSubview_(field)
+            # One line of live state under it; its height is kept when empty.
+            self._meter = _OnboardingMeter.alloc().init()
+            _decorative(self._meter)
+            spin = NSProgressIndicator.alloc().init()
+            spin.setStyle_(1)                        # a spinner
+            spin.setControlSize_(1)                  # small
+            spin.setDisplayedWhenStopped_(False)
+            self._spin = spin
+            self._state_icon = _symbol("checkmark.circle.fill", 15.0, GREEN)
+            self._state_text = _label("", G.BODY)
+            self._state_text.setPreferredMaxLayoutWidth_(PAGE_W - 40.0)
+            state = _stack([self._meter, spin, self._state_icon, self._state_text],
+                           8.0, vertical=False)
+            _activate(state.heightAnchor().constraintGreaterThanOrEqualToConstant_(34.0))
+            self._state_row = state
 
-            top += 48 + 16.0
-            self._label(
-                v, "You can change the hotkey anytime in Settings.",
-                0, H - top - G.LINE_H[G.CAPTION], W, G.LINE_H[G.CAPTION],
-                G.CAPTION, G.REGULAR, G.TEXT_3, NSTextAlignmentCenter)
+            self._home = _stack(
+                [_symbol("waveform", 14.0, G.TEXT_2, weight=G.MEDIUM,
+                         desc="A waveform"),
+                 _label("Find früt Flow under this icon in the menu bar.",
+                        G.SECONDARY, color=G.TEXT_2)], 7.0, vertical=False)
+            page = _stack([self._key, self._key_place, self._try_hero,
+                           self._done_head, self._done_para, field, state,
+                           self._home], 8.0)
+            page.setCustomSpacing_afterView_(18.0, self._key_place)
+            page.setCustomSpacing_afterView_(16.0, self._try_hero)
+            page.setCustomSpacing_afterView_(24.0, self._done_para)
+            page.setCustomSpacing_afterView_(10.0, field)
+            page.setCustomSpacing_afterView_(14.0, state)
+            return page
 
         @objc.python_method
-        def _done_copy(self, mode, hint, ax_ok):
-            """The last step's (headline, paragraph). Pure, for the tests."""
+        def _done_copy(self, mode, hint, ax_ok, copies_only=False):
+            """The try-it step's (headline, paragraph). Pure, for the tests."""
+            if mode == "toggle":
+                do = f"Press {hint}, say something, then press it again."
+            else:
+                do = f"Hold {hint}, say something, then let go."
+            if copies_only:                  # chosen in Settings
+                return ("Now try it", f"{do}\nYour words are copied. "
+                                      "Press ⌘V to paste.")
             if ax_ok:
-                if mode == "toggle":
-                    return ("You're all set",
-                            f"Press {hint}, say something, and press it again "
-                            "to insert it wherever your cursor is.")
-                return ("You're all set",
-                        f"Hold {hint}, say something, and release to insert "
-                        "it wherever your cursor is.")
-            # Without Accessibility nothing can be pasted: every dictation
-            # lands on the clipboard. Don't call that "all set".
-            verb = "Press" if mode == "toggle" else "Hold"
-            return ("Almost set",
-                    f"{verb} {hint} to dictate. Until Accessibility is on, the "
-                    "text is copied — paste it with ⌘V.")
+                return ("Now try it", do)
+            # Without Accessibility nothing can be pasted: every dictation lands
+            # on the clipboard. Don't pretend that is finished.
+            return ("Almost there",
+                    f"{do}\nUntil Accessibility is on, your words are copied. "
+                    "Press ⌘V to paste.")
 
         @objc.python_method
-        def _retitle_done_step(self):
-            mode = str((getattr(self._app, "cfg", None) or {}).get("mode", "hold"))
-            head, para = self._done_copy(mode, self._hotkey_hint(), _ax_granted())
-            G.text(self._done_head, head, G.font(G.DISPLAY, G.SEMIBOLD),
-                   G.white(0.95), tracking=-0.01, align=NSTextAlignmentCenter)
-            G.text(self._done_para, para, G.font(G.BODY, G.REGULAR), G.TEXT_2,
-                   line_spacing=PARA_GAP, align=NSTextAlignmentCenter)
+        def _try_mode_for(self, on, key_works):
+            """What the last step can offer. Pure, for the tests. The key working
+            counts, not its permission: macOS may hold a new permission back until
+            the app starts again."""
+            if on["mic"] and key_works:
+                return "try"
+            return "restart" if all(on.values()) else "later"
 
         @objc.python_method
         def _hotkey_hint(self):
@@ -12794,201 +13074,439 @@ def _onboarding_controller_class():
             label = _hotkey_display_name(name)
             return label if glyph == label else f"{glyph} {label}"
 
-        # ---- bottom bar ---------------------------------------------------
         @objc.python_method
-        def _build_bottom_bar(self, content):
-            bar = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, WIN_W, BAR_H))
-            bar.setAutoresizingMask_(NSViewWidthSizable | NSViewMaxYMargin)
-            content.addSubview_(bar)
-            self._bar = bar
-            rule = G.hairline(NSMakeRect(0, BAR_H - 1, WIN_W, 1), "DIVIDER")
-            rule.setAutoresizingMask_(NSViewWidthSizable)
-            bar.addSubview_(rule)
+        def _cfg(self, key, default):
+            return str((getattr(self._app, "cfg", None) or {}).get(key, default))
 
-            BTN_H, SIDE = 28.0, 20.0
-            btn_y = (BAR_H - BTN_H) / 2.0
+        @objc.python_method
+        def _refresh_try(self):
+            """Word and lay out the last step. Not at build time: the key, Hold or
+            Tap, and the permissions can all change after that."""
+            on = _permissions()
+            was, self._try_mode = self._try_mode, self._try_mode_for(
+                on, bool(getattr(self._app, "_tap_ok", True)))
+            mode, hint = self._cfg("mode", "hold"), self._hotkey_hint()
+            self._ax_ok = on["ax"]
+            self._copies_only = self._cfg("insert_method", "paste") == "clipboard"
+            if self._try_mode == "try":
+                head, para = self._done_copy(mode, hint, on["ax"], self._copies_only)
+                self._key.show(self._app.hotkey_name)
+                self._key_place.setStringValue_(_hotkey_place(self._app.hotkey_name))
+            elif self._try_mode == "restart":
+                verb = "tap" if mode == "toggle" else "hold"
+                head = "früt Flow needs to restart once"
+                para = ("macOS turns these permissions on the next time früt Flow "
+                        f"opens. After that, {verb} {hint} in any app and speak.")
+            else:
+                off = [PERM_NAMES[k] for k in PERM_NAMES if not on[k]]
+                head = "You can finish this later"
+                para = (f"früt Flow can't dictate until {_listed(off)} "
+                        f"{'is' if len(off) == 1 else 'are'} on. Its menu "
+                        "shows you what's missing.")
+            self._done_head.setStringValue_(head)
+            self._done_para.setStringValue_(para)
+            trying = self._try_mode == "try"
+            for v in (self._key, self._field, self._state_row):
+                v.setHidden_(not trying)
+            placed = trying and bool(self._key_place.stringValue())
+            self._key_place.setHidden_(not placed)
+            self._pages[2].setCustomSpacing_afterView_(8.0 if placed else 18.0, self._key)
+            self._try_hero.setHidden_(trying)
+            self._try_hero.setImage_(_symbol_image(
+                "arrow.clockwise.circle.fill" if self._try_mode == "restart"
+                else "clock.fill", 44.0))
+            self._primary.setTitle_("Restart früt Flow"
+                                    if self._try_mode == "restart" else "Done")
+            self._show_state()
+            if trying and (was != "try" or self._win.firstResponder() is self._win):
+                self._win.makeFirstResponder_(self._tv)
+            self._run_timer(LIVE_DT if trying else WAIT_DT)
 
-            # Back button (left; hidden on step 0).
-            back = G.quiet_button("Back", self, "backClicked:")
-            back.setFrame_(NSMakeRect(
-                SIDE, btn_y,
-                G.title_width("Back", G.font(G.BODY, G.REGULAR)) + 32.0, BTN_H))
-            back.setAutoresizingMask_(NSViewMaxXMargin | NSViewMaxYMargin)
-            bar.addSubview_(back)
-            self._back = back
+        @objc.python_method
+        def _retry_key(self):
+            """The permissions read On but the key was refused when früt Flow
+            started: ask macOS again now, which often saves the restart."""
+            if getattr(self._app, "_tap_ok", True):
+                return
+            retry = getattr(self._app, "_perform_wake_recovery", None)
+            if callable(retry) and _ax_granted() and _input_granted():
+                retry("permissions turned on", runtime=False)
 
-            # Progress dots (center): three, all 6pt. Only their colour changes.
-            self._dots = []
-            DOT, DOT_GAP = 6.0, 6.0
-            dx = (WIN_W - (3 * DOT + 2 * DOT_GAP)) / 2.0
-            for i in range(3):
-                dot = NSView.alloc().initWithFrame_(
-                    NSMakeRect(dx + i * (DOT + DOT_GAP), (BAR_H - DOT) / 2.0,
-                               DOT, DOT))
-                G.round_layer(dot, DOT / 2.0, mask=True)
-                dot.setAutoresizingMask_(NSViewMinXMargin | NSViewMaxXMargin
-                                         | NSViewMaxYMargin)
-                bar.addSubview_(dot)
-                self._dots.append(dot)
+        # -- the live line under the field
+        @objc.python_method
+        def _follow_dictation(self):
+            """Compare the app's state with what is shown (20 times a second)."""
+            app = self._app
+            rec = getattr(app, "recorder", None)
+            glyph = getattr(app, "_last_glyph", None)
+            if glyph == "⏳":
+                live = "busy"
+            elif glyph == "🔴" or bool(getattr(rec, "recording", False)):
+                live = "listening"
+            else:
+                live = "idle"
+            now = time.monotonic()
+            if live != self._live:
+                self._live = live
+                if live == "listening":
+                    self._spoke, self._arrived, self._outcome = True, False, None
+                    self._meter.reset()
+                self._ended = now if live == "idle" else None
+                self._show_state()
+            elif (self._ended is not None and now - self._ended > 0.8):
+                # Quiet again, no text and nothing said about why: too short a
+                # press, which is what tapping a key you should hold looks like.
+                self._ended = None
+                if self._spoke and not self._arrived and self._outcome is None:
+                    self._spoke, self._outcome = False, "short"
+                    self._show_state(announce=True)
+            if live == "listening" and not _reduce_motion():
+                level = getattr(rec, "current_level", None)
+                self._meter.push(level() if callable(level) else 0.0)
 
-            # The primary button (right) — the screen's one accent. It is sized
-            # to its label, which changes per step (see _apply_step).
-            btn = G.accent_button("Get Started", self, "primaryClicked:")
-            btn.setFrame_(NSMakeRect(WIN_W - SIDE - 100, btn_y, 100, BTN_H))
-            btn.setAutoresizingMask_(NSViewMinXMargin | NSViewMaxYMargin)
-            bar.addSubview_(btn)
-            self._primary = btn
+        @objc.python_method
+        def note_outcome(self, kind):
+            """FlowApp.show_notice, for a dictation tried here: how it ended when
+            its text did not simply appear."""
+            if (self._step == 2 and self._try_mode == "try" and kind in OUTCOMES
+                    and self._win.isVisible()):
+                self._outcome = kind
+                # Only copied words can still arrive, with ⌘V. After any other
+                # ending, text in the field was typed by hand.
+                self._spoke = kind in ("copied", "error")
+                self._show_state(announce=True)
 
-        # ---- step navigation ----------------------------------------------
+        def textDidChange_(self, _note):
+            text = str(self._tv.string())
+            self._hint.setHidden_(bool(text))
+            if self._spoke and not self._arrived and text.strip():
+                # The app still says "transcribing" for a moment; the text is here.
+                news, self._worked = not self._worked, True
+                self._arrived, self._outcome = True, None
+                self._show_state(announce=news)
+
+        @objc.python_method
+        def _state_line(self):
+            """(what leads the line, tint, words) for the state under the field."""
+            if self._live == "listening":
+                return "meter", None, "Listening…"
+            if self._live == "busy" and not self._arrived:
+                return "spinner", None, "Transcribing…"
+            if self._outcome == "short":
+                return ("hand.tap.fill", None,
+                        "That was short. Press the key, speak, then press it again."
+                        if self._cfg("mode", "hold") == "toggle" else
+                        "Keep the key down the whole time you speak.")
+            if self._outcome is not None:
+                return OUTCOMES[self._outcome]
+            if self._worked:
+                if self._copies_only:
+                    words = "That's it. Press ⌘V in any app."
+                elif not self._ax_ok:
+                    words = ("That's it. Once Accessibility is on, your words "
+                             "appear by themselves.")
+                else:
+                    words = "That's it. It works in any app."
+                return "checkmark.circle.fill", GREEN, words
+            return None, None, ""
+
+        @objc.python_method
+        def _show_state(self, announce=False):
+            lead, tint, words = self._state_line()
+            self._key.press(self._live == "listening")
+            self._meter.setHidden_(lead != "meter")
+            busy = lead == "spinner"
+            self._spin.setHidden_(not busy)
+            (self._spin.startAnimation_ if busy else self._spin.stopAnimation_)(None)
+            symbol = None if lead in (None, "meter", "spinner") else lead
+            self._state_icon.setHidden_(symbol is None)
+            if symbol is not None:
+                self._state_icon.setImage_(_symbol_image(symbol, 15.0))
+                self._state_icon.setContentTintColor_(tint or G.TEXT_2)
+            self._state_text.setStringValue_(words)
+            self._state_text.setHidden_(not words)
+            if announce and words:
+                self._announce(words)
+
+        # Tab leaves the field and Return presses the blue button, as in any other
+        # text field. ⌥Return still makes a new line.
+        def textView_doCommandBySelector_(self, tv, sel):
+            sel = str(sel)
+            if sel == "insertNewline:":
+                self._primary.performClick_(None)
+            elif sel == "insertTab:":
+                self._win.selectNextKeyView_(None)
+            elif sel == "insertBacktab:":
+                self._win.selectPreviousKeyView_(None)
+            elif sel not in ("cancelOperation:", "complete:"):
+                return False
+            return True
+
+        # ---- moving between the steps ---------------------------------------
         @objc.python_method
         def _apply_step(self):
-            for i, v in enumerate(self._step_views):
-                v.setHidden_(i != self._step)
-            self._back.setHidden_(self._step == 0)
-            for i, dot in enumerate(self._dots):
-                # Re-runs on step change; _paint re-registers (idempotent,
-                # last-set wins), so the dots keep tracking the theme.
-                _paint(dot.layer(), "setBackgroundColor_",
-                       DOT_ON if i == self._step else DOT_OFF)
-            # primary button label per step; the button hugs it, pinned right.
-            label = ["Get Started", "Continue", "Start dictating"][self._step]
-            G.set_button_title(self._primary, label, G.INK)
-            f = self._primary.frame()
-            w = G.title_width(label) + 36.0
-            self._primary.setFrame_(NSMakeRect(
-                f.origin.x + f.size.width - w, f.origin.y, w, f.size.height))
-
-            if self._step == 2:
-                self._retitle_done_step()
-            # permission timer only runs on step 1.
-            if self._step == 1:
+            step = self._step
+            for i, page in enumerate(self._pages):
+                page.setHidden_(i != step)
+            self._dots.show(step)
+            self._back.setHidden_(step == 0)
+            self._later.setHidden_(True)
+            self._primary.setTitle_("Continue")
+            self._primary.setEnabled_(True)
+            self._primary.setKeyEquivalent_("\r")
+            self._run_timer(None)
+            if step != 2:
+                self._win.makeFirstResponder_(None)
+            if step == 0:
+                self._welcome_line.setStringValue_(
+                    f"{'Tap' if self._cfg('mode', 'hold') == 'toggle' else 'Hold'} "
+                    "a key and speak. Your words appear wherever you're typing.")
+            elif step == 1:
+                self._on = {}                # the first look is not news
                 self._refresh_perms()
-                self._start_perm_timer()
             else:
-                self._stop_perm_timer()
+                self._retry_key()
+                self._refresh_try()
+            if self._win.isVisible() and not _reduce_motion():
+                self._pages[step].setAlphaValue_(0.0)
+                self._pages[step].animator().setAlphaValue_(1.0)
+            else:
+                self._pages[step].setAlphaValue_(1.0)
 
-        # ---- permission status --------------------------------------------
+        # ---- permission status ----------------------------------------------
         @objc.python_method
         def _refresh_perms(self):
-            states = {"mic": _mic_granted(), "ax": _ax_granted(),
-                      "input": _input_granted()}
-            for key, granted in states.items():
-                row = self._perm_rows.get(key)
-                if row is None:
-                    continue
-                row["granted"] = granted
-                row["status"].setHidden_(not granted)
-                row["button"].setHidden_(granted)
+            on, before = _permissions(), self._on
+            self._on = on
+            current = next((k for k in PERM_NAMES if not on[k]), None)
+            news = [k for k in PERM_NAMES if on[k] and before.get(k) is False]
+
+            def show():
+                for key in PERM_NAMES:
+                    self._show_perm(key, "on" if on[key] else
+                                    "current" if key == current else "waiting")
+                if current is None:
+                    head = "Permissions are on"
+                    line = "All three are turned on. früt Flow is ready to listen."
+                else:
+                    head = "Turn on three permissions"
+                    line = ("Your Mac asks before an app can listen or type. früt Flow "
+                            "uses these only for your dictation.")
+                self._perm_head.setStringValue_(head)
+                self._perm_line.setStringValue_(line)
+            if news:
+                self._animate(show)
+                self._announce(
+                    f"{_listed([PERM_NAMES[k] for k in news])} "
+                    f"{'is' if len(news) == 1 else 'are'} on. "
+                    + (f"Next: {PERM_NAMES[current]}." if current else
+                       "All three permissions are on."))
+            else:
+                show()
+            # Return always does the next thing: the current permission's button,
+            # and once all three are on, Continue.
+            self._primary.setEnabled_(current is None)
+            self._primary.setKeyEquivalent_("\r" if current is None else "")
+            self._later.setHidden_(current is None)
+            self._run_timer(None if current is None else WAIT_DT)
 
         @objc.python_method
-        def _start_perm_timer(self):
-            self._stop_perm_timer()
-            self._perm_timer = (
-                NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-                    1.5, self, "permTick:", None, True))
+        def _show_perm(self, key, state):
+            row = self._perm_rows[key]
+            here = state == "current"
+            asks = key == "mic" and here and _mic_status() in (0, None)
+            tried = here and key in self._back_from and not asks
+            look = (state, asks, tried)
+            if row["state"] == look:
+                return
+            row["state"] = look
+            row["done"].setHidden_(state != "on")
+            row["how"].setHidden_(not here)
+            row["buttons"].setHidden_(not here)
+            row["restart"].setHidden_(not tried)
+            row["button"].setKeyEquivalent_("\r" if here else "")
+            if here:
+                # The microphone is asked for by macOS itself; the button leads
+                # there and must not sound like the answer ("Allow").
+                row["button"].setTitle_("Next" if asks else "Open System Settings")
+                row["how"].setStringValue_(
+                    "macOS will ask you to confirm." if asks else
+                    "It's still off. Turn on früt Flow in the list. If it already "
+                    "is, früt Flow needs to restart once." if tried else
+                    "Turn on früt Flow in the list, then come back.")
+            row["name"].setTextColor_(G.TEXT_2 if state == "waiting" else G.TEXT_1)
+            row["icon"].setContentTintColor_(ACCENT if here else G.TEXT_2)
+            row["box"].setBorderColor_(ACCENT if here else G.SEPARATOR)
+            row["box"].setBorderWidth_(1.5 if here else 1.0)
+            row["box"].setFillColor_(NSColor.clearColor() if state == "waiting"
+                                     else G.CARD_FILL)
+            row["card"].setAccessibilityLabel_(
+                f"{PERM_NAMES[key]}, " + {"on": "on", "current": "turn this on now",
+                                          "waiting": "comes later"}[state])
 
         @objc.python_method
-        def _stop_perm_timer(self):
-            if self._perm_timer is not None:
-                self._perm_timer.invalidate()
-                self._perm_timer = None
+        def _animate(self, change):
+            """Let one card close and the next one open, unless motion is reduced."""
+            if _reduce_motion() or not self._win.isVisible():
+                change()
+                return
+            NSAnimationContext.beginGrouping()
+            try:
+                ctx = NSAnimationContext.currentContext()
+                ctx.setDuration_(0.25)
+                ctx.setAllowsImplicitAnimation_(True)
+                change()
+                self._win.contentView().layoutSubtreeIfNeeded()
+            finally:
+                NSAnimationContext.endGrouping()
 
-        def permTick_(self, timer):
-            # low-frequency: only reads booleans + flips pill/button visibility.
+        @objc.python_method
+        def _announce(self, words):
+            """Have VoiceOver say what just changed on screen."""
+            try:
+                from Cocoa import (
+                    NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey,
+                    NSAccessibilityAnnouncementRequestedNotification,
+                    NSAccessibilityPostNotificationWithUserInfo)
+                NSAccessibilityPostNotificationWithUserInfo(
+                    NSApplication.sharedApplication(),
+                    NSAccessibilityAnnouncementRequestedNotification,
+                    {NSAccessibilityAnnouncementKey: words,
+                     NSAccessibilityPriorityKey: 90})
+            except Exception:  # noqa: BLE001
+                pass
+
+        # ---- the one timer ---------------------------------------------------
+        @objc.python_method
+        def _run_timer(self, seconds):
+            """Tick every `seconds`, or not at all with None: only while something
+            is still off, or while the try-it field is up."""
+            if seconds == self._timer_dt:
+                return
+            if self._timer is not None:
+                self._timer.invalidate()
+            self._timer, self._timer_dt = None, seconds
+            if seconds is not None:
+                self._timer = (
+                    NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                        seconds, self, "tick:", None, True))
+                _timer_in_common_modes(self._timer)
+
+        def tick_(self, _timer):
             if self._step == 1:
                 self._refresh_perms()
+            elif self._step == 2 and self._try_mode == "try":
+                self._follow_dictation()
+            elif self._step == 2:
+                self._refresh_try()          # the key may start working after all
             else:
-                self._stop_perm_timer()
+                self._run_timer(None)
 
-        # ---- actions -------------------------------------------------------
+        # ---- actions ---------------------------------------------------------
         def primaryClicked_(self, sender):
-            if self._step >= 2:
+            if self._step == 2 and self._try_mode == "restart":
+                self.restartClicked_(sender)
+            elif self._step == 2:
                 self._win.performClose_(None)
-                return
-            self._step += 1
-            self._apply_step()
+            else:
+                self._go(1)
+
+        def laterClicked_(self, sender):
+            self._go(1)
 
         def backClicked_(self, sender):
-            if self._step > 0:
-                self._step -= 1
-                self._apply_step()
-
-        def grantClicked_(self, sender):
-            tag = sender.tag()
-            key = None
-            for k, r in self._perm_rows.items():
-                if r["tag"] == tag:
-                    key = k
-                    break
-            if key == "mic":
-                self._grant_mic()
-            elif key == "ax":
-                _prompt_permission("ax")     # lists früt Flow in the pane
-                self._open_pane("Privacy_Accessibility")
-            elif key == "input":
-                _prompt_permission("input")
-                self._open_pane("Privacy_ListenEvent")
+            self._go(-1)
 
         @objc.python_method
-        def _grant_mic(self):
-            # The TCC prompt can only be shown while the status is
-            # notDetermined. Once the user has clicked "Don't Allow" (or the
-            # app launch already consumed the prompt), requesting again is a
-            # silent no-op — the ONLY remaining path is System Settings, so
-            # deep-link there exactly like the Accessibility/Input rows do.
-            try:
-                import AVFoundation
-                status = AVFoundation.AVCaptureDevice.\
-                    authorizationStatusForMediaType_(AVFoundation.AVMediaTypeAudio)
-            except Exception:  # noqa: BLE001
-                status = None
-            if status is not None and status != 0:
-                self._open_pane("Privacy_Microphone")
+        def _go(self, by):
+            self._step = min(2, max(0, self._step + by))
+            self._apply_step()
+
+        def permClicked_(self, sender):
+            key = str(sender.identifier())
+            if key == "mic" and _mic_status() in (0, None):
+                self._ask_for_mic()
                 return
-            # Trigger the AVFoundation prompt off the main thread (the module-level
-            # helper blocks/polls up to 120s — must never run on the UI thread).
+            if key != "mic":
+                _prompt_permission(key)      # lists früt Flow in the pane
+            self._sent.add(key)
+            self._mark_unfinished(True)
+            self._open_pane(PANES[key])
+
+        def restartClicked_(self, sender):
+            self._mark_unfinished(True)
+            target = getattr(self._app, "_menu_target", None)
+            if target is not None:
+                target.restart_(None)
+
+        @objc.python_method
+        def _mark_unfinished(self, unfinished):
+            """macOS offers to quit and reopen früt Flow from System Settings, and
+            our own restart does the same. If a permission is still missing then,
+            the next launch opens this window again; closing it ends that."""
+            if unfinished != self._unfinished:
+                self._unfinished = unfinished
+                _settings_config_save("onboarding_done", not unfinished)
+
+        @objc.python_method
+        def _ask_for_mic(self):
+            # Only possible while macOS has never asked. After a "Don't Allow" the
+            # request is a silent no-op, which is why permClicked_ then opens
+            # System Settings instead. The helper blocks for up to 120 s: never on
+            # the main thread.
             def _work():
                 try:
                     ensure_microphone_access()
                 except Exception:  # noqa: BLE001
                     pass
-                # marshal a refresh back to the main thread.
                 self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                    "permRefreshMain:", None, False)
+                    "micAnswered:", None, False)
             threading.Thread(target=_work, daemon=True).start()
 
-        def permRefreshMain_(self, obj):
-            if self._step == 1:
+        def micAnswered_(self, _obj):
+            if self._step == 1 and self._win.isVisible():
                 self._refresh_perms()
 
         @objc.python_method
         def _open_pane(self, anchor):
             try:
                 subprocess.Popen([
-                    "open",
-                    "x-apple.systempreferences:com.apple.preference.security"
-                    "?%s" % anchor])
+                    OPEN, "x-apple.systempreferences:com.apple.preference.security"
+                    f"?{anchor}"])
             except Exception:  # noqa: BLE001
                 pass
 
-        # ---- show / window delegate ---------------------------------------
+        # ---- show / window delegate ------------------------------------------
         @objc.python_method
         def show(self):
             app = NSApplication.sharedApplication()
             app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
             app.activateIgnoringOtherApps_(True)
-            self._step = 0
-            self._apply_step()
+            if not self._win.isVisible():        # already open: keep their place
+                self._start_over()
             self._win.makeKeyAndOrderFront_(None)
 
+        @objc.python_method
+        def _start_over(self):
+            self._step = 0
+            self._sent, self._back_from = set(), set()
+            self._forget_try()
+            self._tv.setString_("")
+            self._hint.setHidden_(False)
+            self._apply_step()
+
         def windowDidBecomeKey_(self, note):
+            # Back from System Settings, most likely: look again right away.
+            self._back_from |= self._sent
             if self._step == 1:
                 self._refresh_perms()
             elif self._step == 2:
-                self._retitle_done_step()   # back from granting Accessibility
+                self._retry_key()
+                self._refresh_try()
 
         def windowWillClose_(self, note):
-            self._stop_perm_timer()
+            self._run_timer(None)
+            self._mark_unfinished(False)
             NSOperationQueue.mainQueue().addOperationWithBlock_(
                 lambda: _sync_activation_policy())
 
@@ -16089,7 +16607,9 @@ class FlowApp:
         # NSApplication existed (in main) never surfaced the TCC dialog and left
         # frutflow off the Microphone list. Off the main thread so the menu bar
         # still paints immediately; the system presents the prompt independently.
-        threading.Thread(target=ensure_microphone_access, daemon=True).start()
+        # On a first launch the Welcome window (below) asks, once it has said why.
+        if self.cfg.get("onboarding_done", False):
+            threading.Thread(target=ensure_microphone_access, daemon=True).start()
 
         target = _menu_actions_class().alloc().initWithApp_(self)
         self._menu_target = target
