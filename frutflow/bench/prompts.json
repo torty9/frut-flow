@@ -1,0 +1,675 @@
+{
+ "prompts": [
+  {
+   "id": "s01",
+   "bucket": "short",
+   "text": "I can't make it on Thursday.",
+   "tags": [
+    "start_I",
+    "negation",
+    "date"
+   ],
+   "names": []
+  },
+  {
+   "id": "s02",
+   "bucket": "short",
+   "text": "Ask Claude to fix the test.",
+   "tags": [
+    "name",
+    "short_end"
+   ],
+   "names": [
+    "Claude"
+   ]
+  },
+  {
+   "id": "s03",
+   "bucket": "short",
+   "text": "It's due at 3:45 PM.",
+   "tags": [
+    "start_It",
+    "time",
+    "homophone",
+    "short_end"
+   ],
+   "names": []
+  },
+  {
+   "id": "s04",
+   "bucket": "short",
+   "text": "So their car is over there.",
+   "tags": [
+    "start_So",
+    "homophone"
+   ],
+   "names": []
+  },
+  {
+   "id": "s05",
+   "bucket": "short",
+   "text": "A table for two, not ten.",
+   "tags": [
+    "start_A",
+    "number",
+    "negation",
+    "short_end"
+   ],
+   "names": []
+  },
+  {
+   "id": "s06",
+   "bucket": "short",
+   "text": "Did Priya push it to GitHub?",
+   "tags": [
+    "question",
+    "name"
+   ],
+   "names": [
+    "Priya",
+    "GitHub"
+   ]
+  },
+  {
+   "id": "s07",
+   "bucket": "short",
+   "text": "Write me a poem about the ocean.",
+   "tags": [
+    "command"
+   ],
+   "names": []
+  },
+  {
+   "id": "s08",
+   "bucket": "short",
+   "text": "I paid $42.50 for it.",
+   "tags": [
+    "start_I",
+    "money",
+    "short_end"
+   ],
+   "names": []
+  },
+  {
+   "id": "s09",
+   "bucket": "short",
+   "text": "Send Marcus the new link too.",
+   "tags": [
+    "name",
+    "homophone",
+    "short_end"
+   ],
+   "names": [
+    "Marcus"
+   ]
+  },
+  {
+   "id": "s10",
+   "bucket": "short",
+   "text": "It lost its charge.",
+   "tags": [
+    "start_It",
+    "homophone"
+   ],
+   "names": []
+  },
+  {
+   "id": "s11",
+   "bucket": "short",
+   "text": "A light rain is fine by me.",
+   "tags": [
+    "start_A",
+    "short_end"
+   ],
+   "names": []
+  },
+  {
+   "id": "m01",
+   "bucket": "medium",
+   "text": "Hi Nadia, thanks for the update. I'd like to move our call to Tuesday, March 14th, at half past nine. Does that still work for you?",
+   "tags": [
+    "email",
+    "date",
+    "time",
+    "question",
+    "name"
+   ],
+   "names": [
+    "Nadia"
+   ]
+  },
+  {
+   "id": "m02",
+   "bucket": "medium",
+   "text": "Add to my list: renew the domain, book the flight to Denver, and return the two monitors before Friday. Don't forget the receipt.",
+   "tags": [
+    "todo",
+    "number",
+    "negation",
+    "date"
+   ],
+   "names": [
+    "Denver"
+   ]
+  },
+  {
+   "id": "m03",
+   "bucket": "medium",
+   "text": "Claude, look at the Parakeet transcriber and tell me why long clips are slow. Do not change any files yet, just explain what you find.",
+   "tags": [
+    "coding",
+    "command",
+    "negation",
+    "name"
+   ],
+   "names": [
+    "Claude",
+    "Parakeet"
+   ]
+  },
+  {
+   "id": "m04",
+   "bucket": "medium",
+   "text": "We moved the Postgres database to the new Kubernetes cluster last night. It's running fine, but there are still 17 alerts that nobody has looked at.",
+   "tags": [
+    "chat",
+    "number",
+    "homophone",
+    "name"
+   ],
+   "names": [
+    "Postgres",
+    "Kubernetes"
+   ]
+  },
+  {
+   "id": "m05",
+   "bucket": "medium",
+   "text": "So, um, I was thinking we could ship früt Flow on Monday, you know, if the tests pass and nobody finds anything too scary.",
+   "tags": [
+    "filler",
+    "homophone",
+    "name",
+    "start_So"
+   ],
+   "names": [
+    "früt Flow"
+   ],
+   "ideal": "So I was thinking we could ship früt Flow on Monday if the tests pass and nobody finds anything too scary."
+  },
+  {
+   "id": "m06",
+   "bucket": "medium",
+   "text": "The invoice from Harborview Studio comes to $1,280, which is $150 more than we agreed. Can you ask them to send a corrected one?",
+   "tags": [
+    "email",
+    "money",
+    "question",
+    "name"
+   ],
+   "names": [
+    "Harborview Studio"
+   ]
+  },
+  {
+   "id": "m07",
+   "bucket": "medium",
+   "text": "Note to self. The meeting with Siobhan went well. They're happy with the design, but they want the export button on the left, not the right.",
+   "tags": [
+    "note",
+    "homophone",
+    "negation",
+    "name"
+   ],
+   "names": [
+    "Siobhan"
+   ]
+  },
+  {
+   "id": "m08",
+   "bucket": "medium",
+   "text": "Um, can you check whether the login page still breaks on small screens? I fixed it once, you know, but it might be back.",
+   "tags": [
+    "filler",
+    "question",
+    "coding",
+    "start_I"
+   ],
+   "names": [],
+   "ideal": "Can you check whether the login page still breaks on small screens? I fixed it once, but it might be back."
+  },
+  {
+   "id": "m09",
+   "bucket": "medium",
+   "text": "It's too early to say whether the new cache helps. I ran it five times, and the median went from 900 milliseconds to 640, but one run was slower than before.",
+   "tags": [
+    "start_It",
+    "number",
+    "homophone",
+    "coding"
+   ],
+   "names": []
+  },
+  {
+   "id": "l01",
+   "bucket": "long",
+   "text": "Hi Marcus, here's where we are with the release. The new installer works on my machine and on the two older laptops we borrowed. I haven't tested it on a fresh account yet, so please don't send it to anyone outside the team. There are three open issues. The menu bar icon sometimes disappears after sleep, the history window opens too slowly, and the sound plays twice. I think we can fix the first two by Wednesday. The third one can wait until next month. Let me know if that works for you.",
+   "tags": [
+    "email",
+    "number",
+    "negation",
+    "date",
+    "name",
+    "start_I"
+   ],
+   "names": [
+    "Marcus"
+   ]
+  },
+  {
+   "id": "l02",
+   "bucket": "long",
+   "text": "Claude, I want you to review the changes in my branch before I open a pull request on GitHub. Start with the database code, because we switched from SQLite to Postgres and I'm not sure every query still returns the same order. Then look at the retry logic. It should try at most 4 times, wait 2 seconds between attempts, and never retry a payment. If you find a bug, write a failing test first. Don't refactor anything that isn't related, and tell me what you couldn't check.",
+   "tags": [
+    "coding",
+    "command",
+    "number",
+    "negation",
+    "name"
+   ],
+   "names": [
+    "Claude",
+    "GitHub",
+    "SQLite",
+    "Postgres"
+   ]
+  },
+  {
+   "id": "l03",
+   "bucket": "long",
+   "text": "Notes from the planning meeting on April 2nd. Priya will own the onboarding flow, and Nadia takes over billing. Our budget for the quarter is $25,000, and we've already spent about 8,000 of it. It's tight, but it's not a crisis. We agreed to drop the dark mode redesign for now, to keep the Friday demos short, and to stop adding features two days before a release. The next review is on April 16th at 10 AM. Bring your own numbers, not last month's slides.",
+   "tags": [
+    "note",
+    "date",
+    "money",
+    "number",
+    "time",
+    "homophone",
+    "name"
+   ],
+   "names": [
+    "Priya",
+    "Nadia"
+   ]
+  },
+  {
+   "id": "l04",
+   "bucket": "long",
+   "text": "So, um, here's the thing about the trip. We could drive up on Saturday morning and stay two nights, you know, or we could take the 7:15 train and skip the parking mess. The train is $68 each way, which isn't cheap, but I'd rather read than sit in traffic. Their website says bikes are allowed after 9, though I'm not sure that includes weekends. I'll call them tomorrow. It's probably fine either way. I just don't want to decide at the last minute again.",
+   "tags": [
+    "filler",
+    "time",
+    "money",
+    "homophone",
+    "negation",
+    "start_So"
+   ],
+   "names": [],
+   "ideal": "So here's the thing about the trip. We could drive up on Saturday morning and stay two nights, or we could take the 7:15 train and skip the parking mess. The train is $68 each way, which isn't cheap, but I'd rather read than sit in traffic. Their website says bikes are allowed after 9, though I'm not sure that includes weekends. I'll call them tomorrow. It's probably fine either way. I just don't want to decide at the last minute again."
+  },
+  {
+   "id": "w01",
+   "bucket": "short",
+   "text": "It's late, so keep it down.",
+   "tags": [
+    "whisper",
+    "start_It",
+    "short_end",
+    "homophone"
+   ],
+   "names": []
+  },
+  {
+   "id": "w02",
+   "bucket": "medium",
+   "text": "I'm whispering this one on purpose. Remind me to water the plants and lock the back door before I go to bed.",
+   "tags": [
+    "whisper",
+    "start_I",
+    "todo"
+   ],
+   "names": []
+  }
+ ],
+ "synth_extra": [
+  {
+   "id": "x01",
+   "bucket": "short",
+   "text": "A new build is up.",
+   "tags": [
+    "start_A",
+    "short_end"
+   ],
+   "names": []
+  },
+  {
+   "id": "x02",
+   "bucket": "short",
+   "text": "I owe you one.",
+   "tags": [
+    "start_I",
+    "short_end"
+   ],
+   "names": []
+  },
+  {
+   "id": "x03",
+   "bucket": "short",
+   "text": "Is it too late to cancel?",
+   "tags": [
+    "question",
+    "homophone"
+   ],
+   "names": []
+  },
+  {
+   "id": "x04",
+   "bucket": "short",
+   "text": "No, don't merge it yet.",
+   "tags": [
+    "negation",
+    "short_end"
+   ],
+   "names": []
+  },
+  {
+   "id": "x05",
+   "bucket": "short",
+   "text": "Lunch is at noon.",
+   "tags": [
+    "time",
+    "short_end"
+   ],
+   "names": []
+  },
+  {
+   "id": "x06",
+   "bucket": "short",
+   "text": "Tell Siobhan I said hi.",
+   "tags": [
+    "name",
+    "command",
+    "short_end"
+   ],
+   "names": [
+    "Siobhan"
+   ]
+  },
+  {
+   "id": "x07",
+   "bucket": "short",
+   "text": "So it goes.",
+   "tags": [
+    "start_So",
+    "short_end"
+   ],
+   "names": []
+  },
+  {
+   "id": "x08",
+   "bucket": "short",
+   "text": "The affect of the change was small.",
+   "tags": [
+    "homophone"
+   ],
+   "names": []
+  },
+  {
+   "id": "x09",
+   "bucket": "short",
+   "text": "Your invoice is attached.",
+   "tags": [
+    "email",
+    "homophone"
+   ],
+   "names": []
+  },
+  {
+   "id": "x10",
+   "bucket": "short",
+   "text": "Restart the Kubernetes pod.",
+   "tags": [
+    "coding",
+    "command",
+    "name"
+   ],
+   "names": [
+    "Kubernetes"
+   ]
+  },
+  {
+   "id": "x11",
+   "bucket": "medium",
+   "text": "Thanks for sending the draft. I read it twice, and I think the second section is stronger than the first. Could we cut the last paragraph?",
+   "tags": [
+    "email",
+    "question",
+    "start_I"
+   ],
+   "names": []
+  },
+  {
+   "id": "x12",
+   "bucket": "medium",
+   "text": "Please move the dentist appointment to June 3rd at 4:30, and tell them I won't need the early slot after all.",
+   "tags": [
+    "todo",
+    "date",
+    "time",
+    "negation"
+   ],
+   "names": []
+  },
+  {
+   "id": "x13",
+   "bucket": "medium",
+   "text": "The function returns null when the list is empty, so check for that before you call map on the result.",
+   "tags": [
+    "coding",
+    "jargon"
+   ],
+   "names": []
+  },
+  {
+   "id": "x14",
+   "bucket": "medium",
+   "text": "We sold 214 tickets on the first day, which is 30 more than last year, and the venue only holds 400.",
+   "tags": [
+    "number"
+   ],
+   "names": []
+  },
+  {
+   "id": "x15",
+   "bucket": "medium",
+   "text": "Summarize the last three emails from Priya and list anything that needs an answer from me this week.",
+   "tags": [
+    "command",
+    "name",
+    "number"
+   ],
+   "names": [
+    "Priya"
+   ]
+  },
+  {
+   "id": "x16",
+   "bucket": "medium",
+   "text": "It's a good plan, but there's no way we can finish it in one sprint without dropping something else.",
+   "tags": [
+    "start_It",
+    "homophone",
+    "negation"
+   ],
+   "names": []
+  },
+  {
+   "id": "x17",
+   "bucket": "medium",
+   "text": "What time does the library close on Sundays, and do they still charge 25 cents a page for printing?",
+   "tags": [
+    "question",
+    "money",
+    "number"
+   ],
+   "names": []
+  },
+  {
+   "id": "x18",
+   "bucket": "medium",
+   "text": "Set the timeout to 30 seconds, turn off verbose logging, and never write the token to the log file.",
+   "tags": [
+    "coding",
+    "command",
+    "number",
+    "negation"
+   ],
+   "names": []
+  },
+  {
+   "id": "x19",
+   "bucket": "medium",
+   "text": "Um, I think the blue one is better, you know, but I could live with either.",
+   "tags": [
+    "filler",
+    "start_I"
+   ],
+   "names": [],
+   "ideal": "I think the blue one is better, but I could live with either."
+  },
+  {
+   "id": "x20",
+   "bucket": "medium",
+   "text": "Dear Nadia, we're delighted to confirm your visit on October 21st. Lunch is on us.",
+   "tags": [
+    "email",
+    "date",
+    "name",
+    "homophone"
+   ],
+   "names": [
+    "Nadia"
+   ]
+  },
+  {
+   "id": "x21",
+   "bucket": "medium",
+   "text": "The dog ate its dinner too fast and then went to lie down over there by the heater.",
+   "tags": [
+    "homophone"
+   ],
+   "names": []
+  },
+  {
+   "id": "x22",
+   "bucket": "medium",
+   "text": "Marcus and Delgado are not the same person, so please don't combine their accounts.",
+   "tags": [
+    "name",
+    "negation",
+    "homophone"
+   ],
+   "names": [
+    "Marcus",
+    "Delgado"
+   ]
+  },
+  {
+   "id": "x23",
+   "bucket": "medium",
+   "text": "Open a ticket for the crash on startup and mark it as high priority. Assign it to me.",
+   "tags": [
+    "coding",
+    "command"
+   ],
+   "names": []
+  },
+  {
+   "id": "x24",
+   "bucket": "medium",
+   "text": "Our rent goes up from $1,850 to $1,975 in January, and I'm not thrilled about it.",
+   "tags": [
+    "money",
+    "date",
+    "negation"
+   ],
+   "names": []
+  },
+  {
+   "id": "x25",
+   "bucket": "medium",
+   "text": "If the weather holds, we'll paint the fence on Saturday and have everyone over around 6.",
+   "tags": [
+    "time",
+    "date"
+   ],
+   "names": []
+  },
+  {
+   "id": "x26",
+   "bucket": "medium",
+   "text": "Parakeet handles the speech part, and a small Qwen model does the cleanup afterwards.",
+   "tags": [
+    "name",
+    "jargon"
+   ],
+   "names": [
+    "Parakeet",
+    "Qwen"
+   ]
+  },
+  {
+   "id": "x27",
+   "bucket": "medium",
+   "text": "I didn't say she took the money. I said the money was missing when we counted it.",
+   "tags": [
+    "negation",
+    "start_I",
+    "money"
+   ],
+   "names": []
+  },
+  {
+   "id": "x28",
+   "bucket": "medium",
+   "text": "Turn left after the second bridge, go about half a mile, and it's the house with the green door.",
+   "tags": [
+    "number",
+    "homophone"
+   ],
+   "names": []
+  },
+  {
+   "id": "x29",
+   "bucket": "medium",
+   "text": "Write an email to the whole team saying the office is closed on Monday.",
+   "tags": [
+    "command",
+    "date"
+   ],
+   "names": []
+  },
+  {
+   "id": "x30",
+   "bucket": "medium",
+   "text": "Can you believe it's already December? I still have to buy gifts for my parents and my two nieces.",
+   "tags": [
+    "question",
+    "date",
+    "number",
+    "homophone"
+   ],
+   "names": []
+  }
+ ]
+}
