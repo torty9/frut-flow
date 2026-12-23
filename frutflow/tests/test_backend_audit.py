@@ -1546,5 +1546,66 @@ class SmallReviewPointsTests(_EngineCase, ProcessCase):
         self.assertEqual(len(self.decoded), 1)
 
 
+@unittest.skipIf(_mx is None, "needs parakeet-mlx")
+class EightBitSpeechModelTests(unittest.TestCase):
+    """The v2 checkpoint is kept in 8 bits; its file and every other model aren't touched."""
+
+    V2 = "mlx-community/parakeet-tdt-0.6b-v2"
+    V3 = "mlx-community/parakeet-tdt-0.6b-v3"
+
+    def _load(self, name=V2, **options):
+        """The real __init__ around a small network; returns (engine, loads)."""
+        loads = []
+
+        def from_pretrained(path):
+            _mx.random.seed(0)
+            net = _nn.Sequential(_nn.Linear(64, 64), _nn.Conv1d(64, 64, 1), _nn.LayerNorm(64))
+            net.set_dtype(_mx.bfloat16)
+            loads.append(path)
+            return net
+        with (mock.patch("parakeet_mlx.from_pretrained", from_pretrained),
+              mock.patch.object(flow, "_hf_cached_snapshot", return_value=Path("/cached")),
+              mock.patch.object(flow.ParakeetTranscriber, "warm_up", return_value=0.0),
+              mock.patch("sys.stderr", new_callable=io.StringIO)):
+            return flow.ParakeetTranscriber(name, "en", **options), loads
+
+    @staticmethod
+    def _answer(engine):
+        x = _mx.random.normal((1, 5, 64), key=_mx.random.key(1)).astype(_mx.bfloat16)
+        return np.array(engine.model(x).astype(_mx.float32))
+
+    def test_v2_is_stored_in_8_bits_and_still_answers_the_same(self):
+        engine, loads = self._load()
+        linear, conv, norm = engine.model.layers
+        self.assertIsInstance(linear, _nn.QuantizedLinear)
+        self.assertEqual((linear.bits, linear.group_size), (8, 64))
+        self.assertIs(type(conv), _nn.Conv1d)
+        self.assertIs(type(norm), _nn.LayerNorm)
+        self.assertEqual(len(loads), 1)
+        published, _ = self._load(eight_bit=False)
+        np.testing.assert_allclose(self._answer(engine), self._answer(published), atol=0.06)
+
+    def test_v3_and_unknown_checkpoints_stay_as_published(self):
+        for name in (self.V3, "someone/else"):
+            self.assertIs(type(self._load(name)[0].model.layers[0]), _nn.Linear, name)
+
+    def test_the_setting_turns_it_off(self):
+        self.assertIs(type(self._load(eight_bit=False)[0].model.layers[0]), _nn.Linear)
+        for value in (True, False):
+            with (mock.patch.object(flow, "ParakeetTranscriber") as made,
+                  mock.patch.object(flow, "_ACTIVE_ASR_BACKEND", None), _quiet()):
+                flow.build_transcriber({**flow.DEFAULT_CONFIG, "parakeet_8bit": value})
+            self.assertIs(made.call_args.kwargs["eight_bit"], value)
+
+    def test_a_failed_conversion_loads_the_published_weights_again(self):
+        def halfway(model, **_k):
+            model.layers[0] = None
+            raise RuntimeError("no memory")
+        with mock.patch("mlx.nn.quantize", halfway):
+            engine, loads = self._load()
+        self.assertEqual(len(loads), 2)
+        self.assertIs(type(engine.model.layers[0]), _nn.Linear)
+
+
 if __name__ == "__main__":
     unittest.main()

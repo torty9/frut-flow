@@ -5,6 +5,7 @@
   "debug": false,
   "transcribe_backend": "parakeet",
   "parakeet_model": "mlx-community/parakeet-tdt-0.6b-v2",
+  "parakeet_8bit": true,
   "warmup_on_start": true,
   "model": "distil-large-v3",
   "compute_type": "int8",

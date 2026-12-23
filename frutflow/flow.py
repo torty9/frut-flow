@@ -278,6 +278,9 @@ DEFAULT_CONFIG = {
                                  # English WER (6.05% on the Open ASR leaderboard).
                                  # Use "mlx-community/parakeet-tdt-0.6b-v3" for 25
                                  # languages (slightly worse English).
+    "parakeet_8bit": True,       # keep the v2 checkpoint in memory in 8 bits
+                                 # instead of 16: faster and ~0.5 GB smaller, as
+                                 # accurate. False = the weights as published.
     "warmup_on_start": True,     # run one throwaway inference at startup so the
                                  # FIRST real dictation isn't slowed by ~2.8s of
                                  # Metal-kernel compilation (Parakeet only).
@@ -1679,9 +1682,14 @@ class ParakeetTranscriber:
     _SILENCE_WORDS = frozenset(("yeah", "okay", "ok", "uh", "mm-hmm", "right"))
     _SILENCE_DBFS = -50.0
 
+    #: Checkpoints that measured as accurate in 8 bits as in 16. v3 did not quite:
+    #: 12 of 400 Spanish clips got worse and 5 better, so it stays as published.
+    _EIGHT_BIT_MODELS = frozenset(("mlx-community/parakeet-tdt-0.6b-v2",))
+
     def __init__(self, model_name: str, language: str, *, normalize: bool = True,
                  normalize_peak: float = 0.95, normalize_method: str = "rms",
-                 normalize_rms_dbfs: float = -20.0, warmup: bool = True):
+                 normalize_rms_dbfs: float = -20.0, warmup: bool = True,
+                 eight_bit: bool = True):
         import logging
         # (HF_HUB_DISABLE_XET is set at module top, before HF is imported.)
         logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
@@ -1716,7 +1724,11 @@ class ParakeetTranscriber:
                   "(~2.3 GB, one time)...", file=sys.stderr, flush=True)
         print(f"[flow] loading Parakeet model '{model_name}' (MLX/GPU) ...",
               file=sys.stderr, flush=True)
-        self.model = from_pretrained(str(cached) if cached is not None else model_name)
+        def load():
+            return from_pretrained(str(cached) if cached is not None else model_name)
+        self.model = load()
+        if eight_bit and model_name in self._EIGHT_BIT_MODELS:
+            self._store_in_eight_bits(load)
         # Force-materialize EVERY weight now, on this thread. from_pretrained
         # loads lazily, and the warm-up below cannot be relied on to touch the
         # decoder/joint weights: on a near-silent clip the decode loop can run
@@ -1745,6 +1757,19 @@ class ParakeetTranscriber:
         except Exception as e:  # noqa: BLE001
             print(f"[flow] model ready. (warm-up issue: {e})",
                   file=sys.stderr, flush=True)
+
+    def _store_in_eight_bits(self, load) -> None:
+        """Convert the big weight matrices in memory; the file on disk stays as it
+        was. If anything goes wrong the model is loaded again as published."""
+        try:
+            import mlx.nn as nn
+            nn.quantize(self.model, group_size=64, bits=8,
+                        class_predicate=lambda _path, m: isinstance(m, nn.Linear))
+            self._mx.eval(self.model.parameters())
+        except Exception as e:  # noqa: BLE001
+            print(f"[flow] couldn't store the speech model in 8 bits ({e}); using it "
+                  "as published.", file=sys.stderr, flush=True)
+            self.model = load()
 
     def _use_fast_decoder(self) -> None:
         """Put _tdt_greedy_decode in the loaded model's place for the library's
@@ -1972,7 +1997,7 @@ def build_transcriber(cfg: dict):
             tr = ParakeetTranscriber(
                 _resolve_parakeet_model(cfg),
                 lang, warmup=cfg.get("warmup_on_start", True),
-                **norm_kwargs)
+                eight_bit=cfg.get("parakeet_8bit", True), **norm_kwargs)
             _ACTIVE_ASR_BACKEND = "parakeet"
             return tr
         except Exception as e:  # noqa: BLE001  never leave the user with no engine
@@ -16103,7 +16128,8 @@ def compare_engines(cfg: dict, seconds: float = 6.0) -> int:
     try:
         engines.append((
             f"parakeet ({pk_model.split('/')[-1]})",
-            ParakeetTranscriber(pk_model, cfg["language"], warmup=True, **norm)))
+            ParakeetTranscriber(pk_model, cfg["language"], warmup=True,
+                                eight_bit=cfg.get("parakeet_8bit", True), **norm)))
     except Exception as e:  # noqa: BLE001
         print(f"[flow] parakeet unavailable: {e}")
     try:
