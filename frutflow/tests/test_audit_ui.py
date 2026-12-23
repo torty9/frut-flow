@@ -513,19 +513,19 @@ class OnboardingTests(_CocoaCase):
 
     def test_done_copy_by_mode_and_accessibility(self):
         ctrl, _app = self._ctrl()
-        ready, para = ctrl._done_copy("hold", "⌥ Right Option", True)
-        self.assertTrue(para.startswith("Hold ⌥ Right Option"))
-        self.assertNotIn("⌘V", para)
-        head, para = ctrl._done_copy("toggle", "⌥ Right Option", True)
+        ready, do, note = ctrl._done_copy("hold", "⌥ Right Option", True)
+        self.assertTrue(do.startswith("Hold ⌥ Right Option"))
+        self.assertEqual(note, "")
+        head, do, note = ctrl._done_copy("toggle", "⌥ Right Option", True)
         self.assertEqual(head, ready)
-        self.assertIn("press it again", para)
+        self.assertIn("tap it again", do)
         # Without Accessibility the text only reaches the clipboard: the step
         # must say so, and not under the headline that means "ready".
         for mode in ("hold", "toggle"):
-            head, para = ctrl._done_copy(mode, "⌥ Right Option", False)
+            head, _do, note = ctrl._done_copy(mode, "⌥ Right Option", False)
             self.assertNotEqual(head, ready)
-            self.assertIn("Accessibility", para)
-            self.assertIn("⌘V", para)
+            self.assertIn("Accessibility", note)
+            self.assertIn("⌘V", note)
 
     def test_last_step_is_reworded_when_shown(self):
         ctrl, app = self._ctrl(mode="hold")
@@ -537,7 +537,7 @@ class OnboardingTests(_CocoaCase):
             ctrl._apply_step()
         self.addCleanup(ctrl._run_timer, None)
         para = str(ctrl._done_para.stringValue())
-        self.assertTrue(para.startswith("Press "), para)
+        self.assertTrue(para.startswith("Tap "), para)
         self.assertIn(flow._hotkey_display_name("f13"), para)
 
 

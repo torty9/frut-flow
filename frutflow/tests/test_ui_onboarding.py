@@ -7,9 +7,9 @@ patched out. Skipped where Cocoa is unavailable.
 
 from __future__ import annotations
 
-import json
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -142,7 +142,7 @@ class PermissionStepTests(_OnboardingCase):
         self.on.update(mic=0, ax=False, input=False)
         ctrl, _app = self._ctrl(step=1)
         button = ctrl._perm_rows["mic"]["button"]
-        self.assertNotIn("Allow", str(button.title()))     # Apple's priming rule
+        self.assertEqual(str(button.title()), "Turn On…")  # never "Allow" (Apple)
         ctrl.permClicked_(button)
         deadline = time.monotonic() + 2
         while not self.ask_mic.called and time.monotonic() < deadline:
@@ -177,16 +177,154 @@ class PermissionStepTests(_OnboardingCase):
         ctrl.windowDidBecomeKey_(None)                # no tick needed
         self.assertEqual(self._states(ctrl), ["on", "on", "current"])
 
-    def test_a_relaunch_from_system_settings_brings_the_window_back(self):
-        self.on.update(ax=False, input=False)
+    def test_lost_permission_opens_here_with_advice_for_a_long_time_user(self):
+        self.on["ax"] = False
+        ctrl, app = self._ctrl()
+        ctrl._start_over(1)                           # what show(step=1) does
+        self.assertFalse(ctrl._pages[1].isHidden())
+        self.assertEqual(str(ctrl._perm_head.stringValue()), "One permission is off")
+        row = ctrl._perm_rows["ax"]
+        self.assertIn("turn it off and on again", str(row["how"].stringValue()))
+        self.assertFalse(row["restart"].isHidden())   # no trip needed first
+        ctrl._start_over()                            # the first-run wording again
+        ctrl.primaryClicked_(None)
+        self.assertEqual(str(ctrl._perm_head.stringValue()), "Turn on three permissions")
+        self.assertTrue(row["restart"].isHidden())
+
+    def test_headline_stays_put_while_the_cards_change(self):
+        self.on.update(mic=0, ax=False, input=False)
         ctrl, _app = self._ctrl(step=1)
 
-        def done():
-            return json.loads(flow.CONFIG_PATH.read_text())["onboarding_done"]
+        def top():
+            ctrl._win.contentView().layoutSubtreeIfNeeded()
+            head = ctrl._perm_head
+            return head.convertPoint_toView_((0, 0), None).y
+        tops = [top()]
+        self.on["mic"] = 3
+        ctrl.tick_(None)
+        tops.append(top())
         ctrl.permClicked_(ctrl._perm_rows["ax"]["button"])
-        self.assertIs(done(), False)
-        ctrl.windowWillClose_(None)
-        self.assertIs(done(), True)
+        ctrl.windowDidBecomeKey_(None)                # "It's still off"
+        tops.append(top())
+        self.on.update(ax=True, input=True)
+        ctrl.tick_(None)
+        tops.append(top())
+        self.assertEqual(len(set(tops)), 1, tops)
+
+
+    def test_the_window_keeps_its_size(self):
+        self.on.update(ax=False, input=False)
+        ctrl, _app = self._ctrl()
+
+        def height():
+            ctrl._win.contentView().layoutSubtreeIfNeeded()
+            ctrl._win.layoutIfNeeded()
+            return ctrl._win.frame().size.height
+        heights = [height()]
+        ctrl._start_over(1)                           # the longest advice
+        heights.append(height())
+        ctrl.laterClicked_(None)
+        heights.append(height())
+        self.assertEqual(heights, [600.0] * 3)
+
+
+class ClosingTests(_OnboardingCase):
+    def _wait_for_the_question(self):
+        deadline = time.monotonic() + 2
+        while not self.ask_mic.called and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def test_closing_asks_for_a_microphone_macos_never_asked_about(self):
+        self.on.update(mic=0, ax=False, input=False)
+        ctrl, _app = self._ctrl(step=1)
+        ctrl.laterClicked_(None)
+        self.ask_mic.assert_not_called()
+        for _ in range(2):                            # closed, reopened, closed
+            self.assertTrue(ctrl.windowShouldClose_(None))
+        self._wait_for_the_question()
+        time.sleep(0.05)
+        self.ask_mic.assert_called_once_with()
+
+    def test_closing_does_not_ask_twice_or_when_answered(self):
+        self.on["mic"] = 0
+        ctrl, _app = self._ctrl(step=1)
+        ctrl.permClicked_(ctrl._perm_rows["mic"]["button"])
+        self._wait_for_the_question()
+        ctrl.windowShouldClose_(None)                 # the question is still up
+        for status in (2, 3):
+            self.on["mic"] = status
+            other, _app = self._ctrl(step=1)
+            other.windowShouldClose_(None)
+        time.sleep(0.05)
+        self.ask_mic.assert_called_once_with()
+
+    def test_quitting_leaves_the_setup_marked_and_closing_does_not(self):
+        self.on.update(ax=False, input=False)
+        ctrl, _app = self._ctrl(step=1)
+        self.assertFalse(flow._setup_cut_short())
+        ctrl.permClicked_(ctrl._perm_rows["ax"]["button"])
+        self.assertTrue(flow._setup_cut_short())
+        ctrl.windowWillClose_(None)                   # all that quitting sends
+        self.assertTrue(flow._setup_cut_short())
+        ctrl.windowShouldClose_(None)
+        self.assertFalse(flow._setup_cut_short())
+
+
+class LaunchTests(_OnboardingCase):
+    def _launch(self, done, missing):
+        app = flow.FlowApp.__new__(flow.FlowApp)
+        app.cfg = {**flow.DEFAULT_CONFIG, "onboarding_done": done}
+        with mock.patch.object(flow.FlowApp, "_needs_onboarding_permissions",
+                               lambda _self: missing):
+            return app._onboarding_step_at_launch(), app.cfg["onboarding_done"]
+
+    def test_first_launch_opens_only_if_something_is_missing(self):
+        self.assertEqual(self._launch(done=False, missing=True), (0, True))
+        self.assertEqual(self._launch(done=False, missing=False), (None, True))
+        self.assertEqual(self._launch(done=True, missing=True), (None, True))
+
+    def test_quit_and_reopen_carries_on_once(self):
+        flow._mark_setup_cut_short(True)
+        self.assertEqual(self._launch(done=True, missing=False)[0], 2)   # try it
+        self.assertIsNone(self._launch(done=True, missing=False)[0])     # no loop
+        flow._mark_setup_cut_short(True)
+        self.assertEqual(self._launch(done=True, missing=True)[0], 0)
+
+
+class OwnWindowTests(unittest.TestCase):
+    """macOS answers an Accessibility read of our own window on the calling thread,
+    so a worker asking for it would run AppKit off the main thread."""
+
+    def _focused(self, pid):
+        ax = types.SimpleNamespace(
+            AXUIElementCreateSystemWide=lambda: "system",
+            AXUIElementCopyAttributeValue=mock.Mock(return_value=(0, "EL")),
+            kAXFocusedUIElementAttribute="AXFocusedUIElement")
+        with mock.patch.dict(sys.modules, {"ApplicationServices": ax}), \
+                mock.patch.object(flow, "_ax_trusted", return_value=True), \
+                mock.patch.object(flow, "_focused_app_info",
+                                  return_value=("App", "an.app", pid)):
+            return flow._ax_focused_element(), ax.AXUIElementCopyAttributeValue
+
+    def test_our_own_focus_is_never_read(self):
+        el, read = self._focused(flow.os.getpid())
+        self.assertIsNone(el)
+        read.assert_not_called()
+        self.assertEqual(self._focused(4242)[0], "EL")
+
+    def test_nothing_is_armed_after_dictating_into_our_own_window(self):
+        app = flow.FlowApp.__new__(flow.FlowApp)
+        app.cfg = dict(flow.DEFAULT_CONFIG)
+        app._state_lock = threading.RLock()
+        app._undo_stack, app._pending_learn = [], None
+        with mock.patch.object(flow, "_ax_trusted", return_value=True), \
+                mock.patch.object(flow, "_focused_app_name", return_value="früt Flow"), \
+                mock.patch.object(flow, "_focused_app_info",
+                                  return_value=("früt Flow", None, flow.os.getpid())):
+            app._remember_insertion(" Hello.")
+            app._arm_edit_learning("Hello.")
+        self.assertEqual(app._undo_stack, [(" Hello.", "früt Flow", None)])
+        self.assertIsNone(app._pending_learn)         # so learn_from_edit never runs
 
 
 class StepAndTimerTests(_OnboardingCase):
@@ -256,10 +394,10 @@ class TryItTests(_OnboardingCase):
         self.assertTrue(ctrl._meter.isHidden())
         # The text lands while the app still says it is transcribing.
         ctrl._tv.insertText_replacementRange_(" Hello there.", (0, 0))
-        self.assertEqual(self._line(ctrl), "That's it. It works in any app.")
+        self.assertEqual(self._line(ctrl), "That’s it. It works in any app.")
         app._last_glyph = "🎙️"
         ctrl.tick_(None)
-        self.assertEqual(self.said, ["That's it. It works in any app."])
+        self.assertEqual(self.said, ["That’s it. It works in any app."])
 
     def test_typing_by_hand_is_not_success(self):
         ctrl, _app = self._ctrl(step=2)
@@ -332,7 +470,7 @@ class TryItTests(_OnboardingCase):
         ctrl.laterClicked_(None)
         self.assertEqual(ctrl._try_mode, "later")
         self.assertIn("Microphone and Input Monitoring are on",
-                      str(ctrl._done_para.stringValue()))
+                      str(ctrl._done_note.stringValue()))
         self.assertEqual(str(ctrl._primary.title()), "Done")
 
     def test_keycap_and_where_to_find_it(self):
