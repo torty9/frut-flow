@@ -6711,31 +6711,24 @@ def _menu_actions_class():
             if self is None:
                 return None
             self._app = app
+            self._menu_live = {}
             return self
 
-        # Called on the main thread (via performSelectorOnMainThread) to reflect
-        # the current dictation state in the menu bar. Never raises.
+        # Called on the main thread (via performSelectorOnMainThread, which also
+        # delivers while a menu is open) to reflect the current dictation state
+        # in the menu bar, the pill and an open menu. Never raises.
         def applyStatus_(self, arr):
             try:
                 app = self._app
                 glyph, label = arr[0], arr[1]
-                # Remember the latest glyph so the rich popover can colour its
-                # status dot to match the menu bar the next time it's shown.
-                app._last_glyph = glyph
+                app._last_glyph = glyph       # what the menu's status line reads
                 item = app._status_item
                 if item is not None:
                     _show_status_glyph(item, glyph)
-                if app._status_line is not None:
-                    app._status_line.setTitle_(label)
-                # Same state, second surface: the floating recording HUD.
-                app._hud_apply(glyph)
-                # Third surface: if the popover is open right now, live-update it.
-                pc = app._popover_ctrl
-                if pc is not None:
-                    try:
-                        pc._apply_status_to_vc()
-                    except Exception:  # noqa: BLE001
-                        pass
+                # Same state, second surface: the recording pill.
+                app._hud_apply(glyph, label)
+                # Third surface: the menu, if it happens to be open right now.
+                _update_status_menu(app, self)
                 # Fourth: the History home page lists the latest dictations and
                 # the time saved. It used to refresh only on open, so a window
                 # left open went stale. Back-to-idle means a dictation just
@@ -6761,35 +6754,38 @@ def _menu_actions_class():
             except Exception:  # noqa: BLE001
                 pass
 
-        # Status-item button click handler. LEFT click -> rich popover; a
-        # CONTROL-click or RIGHT click -> the classic NSMenu fallback (so the app
-        # is ALWAYS controllable even if the popover ever misbehaves). We read the
-        # triggering NSEvent to decide. Runs on the main thread.
-        def statusClicked_(self, sender):
+        # -- the status menu (see _build_status_menu) --------------------------
+        def menuNeedsUpdate_(self, menu):
+            _refresh_status_menu(menu, self._app, self)
+
+        def menuWillOpen_(self, _menu):
+            self._app._menu_open = True
+
+        def menuDidClose_(self, _menu):
+            self._app._menu_open = False
+
+        # Main-thread half of FlowApp._close_menu_for_typing.
+        def closeMenu_(self, _arg):
+            menu = self._app._menu
+            if menu is not None:
+                menu.cancelTrackingWithoutAnimation()
+
+        def toggleDictation_(self, sender):
             try:
-                from Cocoa import (NSApplication, NSEventTypeRightMouseUp,
-                                   NSEventModifierFlagControl)
-                ev = NSApplication.sharedApplication().currentEvent()
-                want_menu = False
-                if ev is not None:
-                    try:
-                        if ev.type() == NSEventTypeRightMouseUp:
-                            want_menu = True
-                        elif ev.modifierFlags() & NSEventModifierFlagControl:
-                            want_menu = True
-                    except Exception:  # noqa: BLE001
-                        want_menu = False
-                if want_menu:
-                    self._app._popup_menu()
-                else:
-                    self._app._show_popover()
+                app = self._app
+                app._request_capture(not _dictation_active(app))
             except Exception:  # noqa: BLE001
-                # Last-resort safety: if anything above fails, fall back to the
-                # classic menu so the user is never locked out.
-                try:
-                    self._app._popup_menu()
-                except Exception:  # noqa: BLE001
-                    pass
+                pass
+
+        def copyRecent_(self, sender):
+            _clip_set(str(sender.representedObject()))
+            self.applyNotice_("copied")      # nothing else shows that it worked
+
+        def chooseStyle_(self, sender):
+            _set_default_style(self._app, str(sender.representedObject()))
+
+        def openPermissions_(self, sender):
+            _show_settings_pane(self._app, "Privacy")
 
         def teachWord_(self, sender):
             self._app._show_teach_window()
@@ -6798,17 +6794,6 @@ def _menu_actions_class():
             try:
                 subprocess.Popen([OPEN,
                                   str(Path.home() / ".flowdictate" / "flow.log")])
-            except Exception:  # noqa: BLE001
-                pass
-
-        def openPrivacy_(self, sender):
-            # Jump straight to the Input Monitoring pane (the grant needed for the
-            # hotkey tap). Accessibility + Microphone live one click away in the
-            # same Privacy & Security list.
-            try:
-                subprocess.Popen([OPEN,
-                    "x-apple.systempreferences:com.apple.preference.security"
-                    "?Privacy_ListenEvent"])
             except Exception:  # noqa: BLE001
                 pass
 
@@ -6913,6 +6898,256 @@ def _menu_actions_class():
 
     _MENU_ACTIONS_CLASS = _MenuActions
     return _MENU_ACTIONS_CLASS
+
+
+# ---------------------------------------------------------------------------
+# The status menu: what a click on the menu-bar icon opens. A real NSMenu, so it
+# has arrow keys, type-to-select, VoiceOver and Esc, and it never activates us:
+# the app you are dictating into keeps the focus. Refilled each time it opens.
+# ---------------------------------------------------------------------------
+_APP_ICON = None
+
+
+def _app_icon():
+    """The app's icon, from the file beside this module: we run as Python, so
+    AppKit's own idea of "the application icon" can be Python's. None if missing."""
+    global _APP_ICON
+    if _APP_ICON is None:
+        from Cocoa import NSImage
+        _APP_ICON = NSImage.alloc().initWithContentsOfFile_(
+            str(Path(__file__).resolve().parent / "assets" / "frut-flow.icns"))
+    return _APP_ICON
+
+
+def _setup_problem(app) -> "tuple[str, str] | None":
+    """What keeps dictation from working, as (menu item title, its action), or
+    None. The key comes first: without it nothing else can even be tried."""
+    if not app._tap_ok:
+        from Quartz import CGPreflightListenEventAccess
+        if CGPreflightListenEventAccess():       # granted, but not to this process
+            return "Restart to Finish Setup", "restart:"
+        return "Turn On Input Monitoring…", "openPermissions:"
+    import AVFoundation
+    if int(AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
+            AVFoundation.AVMediaTypeAudio)) != 3:
+        return "Turn On Microphone…", "openPermissions:"
+    if not _ax_trusted():
+        return "Turn On Accessibility…", "openPermissions:"
+    return None
+
+
+def _dictation_active(app) -> bool:
+    """Recording, or about to: the microphone can take a moment to open."""
+    return bool(app._capture_requested or app.recorder.recording)
+
+
+def _menu_status_text(app, problem=None) -> str:
+    """The line under the app's name: what it is doing, or how to start."""
+    glyph = app._last_glyph
+    if glyph == "🔴":
+        return "Listening… Press the ` key to stop" if app._locked else "Listening…"
+    if glyph == "⏳":
+        return "Transcribing…"
+    if problem is not None or glyph == "⚠️":
+        return "Setup isn't finished"
+    name = _hotkey_display_name(str(app.hotkey_name))
+    sym = _hotkey_glyph(str(app.hotkey_name))
+    key = name if sym == name else f"{sym} {name}"
+    return (f"Hold {key} to dictate" if app.cfg.get("mode") == "hold"
+            else f"Tap {key} to start and stop")
+
+
+def _menu_snippet(text: str, limit: int = 42) -> str:
+    """A dictation as a one-line menu title, cut after a whole word."""
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    if not text[limit].isspace() and " " in head[limit // 2:]:
+        head = head[:head.rindex(" ")]
+    return head.rstrip(" ,.;:!?-–—") + "…"
+
+
+def _menu_header(app, problem):
+    """(view, status label) for the top of the menu: icon, name, status line."""
+    from Cocoa import NSImageView, NSMakeRect, NSTextField, NSView
+    G = _glass()
+    # Text starts where AppKit starts a menu title (16pt in, no checkmark column).
+    X, ICON, GAP, H = 16.0, 32.0, 6.0, 44.0
+    view = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 100, H))
+    icon = NSImageView.alloc().initWithFrame_(
+        NSMakeRect(X - 2, (H - ICON) / 2.0, ICON, ICON))     # its art is inset 2pt
+    icon.setImage_(_app_icon())
+    view.addSubview_(icon)
+    tx = X + ICON + GAP - 2
+    status = NSTextField.labelWithString_("")
+    status.setFont_(G.font(G.SECONDARY))
+    # As wide as the longest line it can show: it may change while the menu is
+    # open, and the menu's width is fixed by then.
+    w = 0.0
+    for text in ("Listening… Press the ` key to stop", _menu_status_text(app, problem)):
+        status.setStringValue_(text)
+        status.sizeToFit()
+        w = max(w, status.frame().size.width)
+    name = NSTextField.labelWithString_("früt Flow")
+    name.setFont_(G.font(G.BODY, G.SEMIBOLD))
+    for field, color, y in ((name, G.TEXT_1, H / 2.0), (status, G.TEXT_2, 6.5)):
+        field.setTextColor_(color)
+        field.setFrame_(NSMakeRect(tx, y, w, G.LINE_H[field.font().pointSize()]))
+        view.addSubview_(field)
+    view.setFrameSize_((tx + w + X, H))
+    view.setAutoresizingMask_(2)                 # as wide as the menu
+    view.setAccessibilityElement_(True)
+    view.setAccessibilityRole_("AXStaticText")
+    return view, status
+
+
+def _refresh_status_menu(menu, app, target) -> None:
+    """(Re)fill the menu. Every part but the last is a convenience and is built on
+    its own, so one that fails is only missing; Settings and Quit always come."""
+    from Cocoa import NSMenu, NSMenuItem
+    CMD, OPT = 1 << 20, 1 << 19
+    try:
+        problem = _setup_problem(app)
+    except Exception:  # noqa: BLE001  can't tell: don't claim there is one
+        problem = None
+    live = target._menu_live = {"problem": problem}    # for _update_status_menu
+
+    def add(title, action, key="", to=menu, value=None):
+        item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            title, action, key)
+        item.setTarget_(target)
+        item.setRepresentedObject_(value)
+        to.addItem_(item)
+        return item
+
+    def gap():
+        n = menu.numberOfItems()
+        if n and not menu.itemAtIndex_(n - 1).isSeparatorItem():
+            menu.addItem_(NSMenuItem.separatorItem())
+
+    def header():
+        view, live["status"] = _menu_header(app, problem)
+        item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+            "früt Flow", None, "")
+        item.setView_(view)
+        menu.addItem_(item)
+        live["header"] = view
+        _update_status_menu(app, target)
+
+    def setup():
+        if problem is None:
+            return
+        item = add(*problem)
+        from Cocoa import NSColor
+        item.setImage_(_symbol_image(
+            "exclamationmark.triangle.fill", 13.0, desc="Needs attention",
+            colors=[NSColor.whiteColor(), NSColor.systemOrangeColor()]))
+        if item.respondsToSelector_("setPreferredImageVisibility:"):
+            item.setPreferredImageVisibility_(1)     # macOS 27 hides menu symbols
+
+    def dictate():
+        if app.cfg.get("mode") != "hold":
+            live["dictate"] = add("", "toggleDictation:")
+            _update_status_menu(app, target)
+
+    def recent():
+        latest = (load_history()[:3]
+                  if app.cfg.get("history_enabled", True) else [])
+        gap()
+        if latest:
+            if NSMenuItem.respondsToSelector_("sectionHeaderWithTitle:"):
+                menu.addItem_(NSMenuItem.sectionHeaderWithTitle_("Recent"))
+            else:                                    # before macOS 14
+                add("Recent", None)
+            for entry in latest:
+                add(_menu_snippet(entry["text"]), "copyRecent:",
+                    value=entry["text"]).setToolTip_(entry["text"])
+        add("Show All History…" if latest else "History…", "historyWindow:")
+
+    def tools():
+        gap()
+        add("Transcribe File…", "transcribeFile:")
+        add("Teach a Word…", "teachWord:")
+        styles = NSMenu.alloc().initWithTitle_("Writing Style")
+        for style, title in STYLE_LABELS.items():
+            add(title, "chooseStyle:", to=styles, value=style).setState_(
+                int(style == app.cfg.get("style", "verbatim")))
+        add("Writing Style", None).setSubmenu_(styles)
+
+    menu.removeAllItems()
+    for part in (header, setup, dictate, recent, tools):
+        try:
+            part()
+        except Exception as e:  # noqa: BLE001
+            print(f"[flow] menu: {part.__name__} is missing: {e}", flush=True)
+    gap()
+    add("Settings…", "settings:", ",")
+    add("Quit früt Flow", "quit:", "q")
+    restart = add("Restart früt Flow", "restart:", "q")     # Quit, with Option held
+    restart.setKeyEquivalentModifierMask_(CMD | OPT)
+    restart.setAlternate_(True)
+
+
+def _update_status_menu(app, target) -> None:
+    """Bring the menu's live parts up to date; harmless while it is closed."""
+    try:
+        live = target._menu_live
+        if "status" in live:
+            text = _menu_status_text(app, live["problem"])
+            live["status"].setStringValue_(text)
+            live["header"].setAccessibilityLabel_(f"früt Flow. {text}")
+        if "dictate" in live:
+            live["dictate"].setTitle_("Stop Dictation" if _dictation_active(app)
+                                      else "Start Dictation")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _build_status_menu(app, target=None):
+    """The menu-bar menu, filled in. It keeps itself current through its delegate
+    (`target`, whose menuNeedsUpdate_ refills it). Without a `target` (a test, a
+    preview) it makes one and leaves it on the app, which must keep it alive."""
+    from Cocoa import NSMenu
+    if target is None:
+        target = app._menu_target = _menu_actions_class().alloc().initWithApp_(app)
+    menu = NSMenu.alloc().initWithTitle_("früt Flow")
+    menu.setDelegate_(target)
+    _refresh_status_menu(menu, app, target)
+    return menu
+
+
+def _show_settings_pane(app, pane: str) -> None:
+    app._show_settings_window()
+    try:
+        app._settings_ctrl.show(pane=pane)
+    except Exception:  # noqa: BLE001  Settings is open, on another pane
+        pass
+
+
+def _set_default_style(app, style: str) -> None:
+    """Change the default writing style from the menu, as Settings does: save it,
+    use it from the next dictation on, and get the on-device model it needs."""
+    saved = _settings_config_save("style", style)
+    app.cfg["style"] = style
+    if saved and style == "verbatim":
+        return
+    # Fetching the model (with its progress and Retry) and explaining a config
+    # file that can't be saved both belong to Settings; have it do them.
+    try:
+        ctrl = app._settings_ctrl
+        if ctrl is None:
+            ctrl = app._settings_ctrl = (
+                _settings_controller_class().alloc().initWithApp_(app))
+        if not saved:
+            ctrl._config_not_saved()
+        if style != "verbatim":
+            ctrl._prepare_cleanup_model()
+            if _hf_cached_snapshot(str(app.cfg.get("local_repair_model"))) is None:
+                _show_settings_pane(app, "Writing")    # a big download: show it
+    except Exception as e:  # noqa: BLE001
+        print(f"[flow] couldn't prepare the {style} style: {e}", flush=True)
+        app.request_repair_preload()     # the plain way: the worker loads it
 
 
 def _build_main_menu(target):
@@ -9586,12 +9821,10 @@ def _history_controller_class():
 
 
 # ---------------------------------------------------------------------------
-# Floating recording HUD — the waveform "pill" that appears near the bottom of
-# the screen while you dictate: a dark capsule with a breathing status dot, a
-# live waveform, a running m:ss clock and a Stop button, plus a hint line
-# beneath. It floats over whatever you are working in, so it is as small as
-# those four things allow. While a clip is being transcribed it goes still and
-# grey, so the two states read apart by colour and motion, not by a word.
+# The recording pill: one always-dark glass capsule near the bottom of the screen
+# while you dictate. Listening: your voice as a live lime waveform, a clock and a
+# Stop button. Transcribing: a spinner and a word. And when a dictation ends any
+# other way than with its text appearing, a short line saying what happened.
 #
 # Safety properties that MUST hold (this shows while you dictate into another
 # app): it is a NON-ACTIVATING floating panel shown with orderFrontRegardless,
@@ -9602,9 +9835,25 @@ def _history_controller_class():
 # ---------------------------------------------------------------------------
 _HUD_CTRL_CLASS = None
 
+# How a dictation ended (FlowApp.show_notice): (symbol, needs attention?, words,
+# seconds on screen). The longer ones ask you to do something.
+_NOTICES = {
+    "copied": ("doc.on.clipboard", False, "Copied. Press ⌘V to paste", 4.0),
+    "nothing": ("waveform.slash", False, "Didn't catch that", 2.5),
+    "nomic": ("mic.slash.fill", True, "Microphone isn't available", 2.5),
+    "silent": ("mic.slash.fill", True, "No sound from the microphone", 2.5),
+    "undone": ("arrow.uturn.backward", False, "Deleted", 2.5),
+    "notundone": ("arrow.uturn.backward", True,
+                  "Couldn't undo that. Nothing changed", 2.5),
+    "error": ("exclamationmark.triangle.fill", True,
+              "Something went wrong. Text copied", 4.0),
+    "failed": ("exclamationmark.triangle.fill", True,
+               "Something went wrong. Please try again", 4.0),
+}
+
 
 def _hud_controller_class():
-    """Lazily build & cache the NSObject subclass that owns the recording HUD
+    """Lazily build & cache the NSObject subclass that owns the recording pill's
     panel. Deferred AppKit import so CLI paths never touch Cocoa."""
     global _HUD_CTRL_CLASS
     if _HUD_CTRL_CLASS is not None:
@@ -9612,26 +9861,20 @@ def _hud_controller_class():
 
     import math
     import objc
-    from Quartz import CATransform3DMakeScale
+    import AppKit
+    from Quartz import CALayer, CATransaction, CATransform3DMakeScale
     from Cocoa import (
         NSObject, NSPanel, NSView, NSVisualEffectView, NSTextField, NSButton,
-        NSColor, NSFont, NSScreen,
-        NSMakeRect, NSBackingStoreBuffered,
-        NSTextAlignmentCenter, NSTextAlignmentRight,
+        NSColor, NSFont, NSImageView, NSProgressIndicator, NSScreen, NSTimer,
+        NSMakeRect, NSBackingStoreBuffered, NSRunLoopCommonModes,
         NSWindowStyleMaskBorderless, NSWindowStyleMaskNonactivatingPanel,
     )
 
     G = _glass()
+    D = G.dark                             # always-dark surface: static colours
 
-    # Dark HUD vibrancy material (always-dark frosted look, independent of the
-    # system light/dark setting). Fall back to the popover material or the raw
-    # enum value on older AppKit.
-    try:
-        from Cocoa import NSVisualEffectMaterialHUDWindow as _MAT_HUD
-    except ImportError:  # pragma: no cover
-        _MAT_HUD = 13
-
-    # Float above ordinary windows (and over full-screen apps / every Space).
+    # Window level + collection behaviour so the pill floats over everything and
+    # on all Spaces, including over full-screen apps.
     try:
         from Cocoa import (
             NSStatusWindowLevel as _LEVEL,
@@ -9646,29 +9889,34 @@ def _hud_controller_class():
     except ImportError:  # pragma: no cover
         _OCC_VISIBLE = 2
 
-    D = G.dark                             # always-dark surface: static colours
-    PILL_BG = NSColor.colorWithSRGBRed_green_blue_alpha_(
-        0.110, 0.110, 0.118, 0.94)         # rgba(28,28,30,.94)
-
-    # --- geometry: dot · waveform · clock · stop ----------------------------
-    PILL_W, PILL_H = 280.0, 44.0
-    HINT_H, GAP_V = 16.0, 8.0
-    PANEL_W, PANEL_H = PILL_W, PILL_H + GAP_V + HINT_H
-    PILL_Y = HINT_H + GAP_V                 # pill sits above the hint line
-    DOT, STOP, CLOCK_W = 8.0, 28.0, 36.0    # the clock fits "10:00", the cap
+    # --- geometry. The pill is as wide as what it shows right now. -----------
+    PILL_H, STOP = 40.0, 28.0
     # The Stop button is inset as far from the pill's end as from its top and
     # bottom, so the circle sits concentric in the rounded end cap.
-    PAD_L, PAD_R, GAP = 16.0, (PILL_H - STOP) / 2.0, 12.0
-    WAVE_H, BAR_W, BAR_PITCH = 20.0, 2.0, 6.0
+    PAD, PAD_STOP, GAP = 18.0, (PILL_H - STOP) / 2.0, 12.0
+    # Bars mirror outwards from the middle one: index 0 is the centre.
+    HALF, BAR_W, BAR_PITCH, WAVE_H = 9, 3.0, 5.5, 24.0
+    WAVE_W = 2 * HALF * BAR_PITCH + BAR_W
     BAR_MIN, WAVE_DT = 0.14, 0.05           # silent bar height (fraction); update period
-    STOP_X = PILL_W - PAD_R - STOP
-    CLOCK_X = STOP_X - GAP - CLOCK_W
-    WAVE_X = PAD_L + DOT + GAP
-    WAVE_W = CLOCK_X - GAP - WAVE_X         # the flexible part of the row
-    # As many 2pt bars on a 6pt pitch as the flexible part holds (25 at 280pt),
-    # centred in it — a fixed count would leave a hole before the clock.
-    NBARS = int((WAVE_W - BAR_W) // BAR_PITCH) + 1
-    WAVE_INSET = (WAVE_W - ((NBARS - 1) * BAR_PITCH + BAR_W)) / 2.0
+    # A squashed layer has squashed corners. Each bar is therefore built this many
+    # times too wide, with corners to match, and scaled back on x: its ends are
+    # then round at speaking height instead of only at full height.
+    BAR_WIDEN = 2.4
+    # How tall each bar may get, centre first: a voice-like outline that thins out
+    # towards the ends.
+    BAR_SHAPE = (1.0, 0.80, 0.94, 0.68, 0.84, 0.58, 0.66, 0.42, 0.46, 0.28)
+    HINT_DICTATIONS = 10                    # how long someone counts as new here
+
+    def _reduce(what):
+        ws = AppKit.NSWorkspace.sharedWorkspace()
+        return bool(getattr(ws, "accessibilityDisplayShould" + what)())
+
+    class _PillPanel(NSPanel):
+        def canBecomeKeyWindow(self):
+            return False                    # the app you type into keeps the keyboard
+
+        def canBecomeMainWindow(self):
+            return False
 
     class _HudController(NSObject):
         def initWithApp_(self, app):
@@ -9676,27 +9924,30 @@ def _hud_controller_class():
             if self is None:
                 return None
             self._app = app
-            self._built = False
-            self._panel = None
-            self._bars = []
-            self._dot = None                # set by _build; read by _stop_anim
+            self._panel = None              # built on first show
+            self._bars = []                 # (layer, distance from the centre)
             self._timer = None
-            self._anim_on = False
             self._wave_timer = None
-            self._hist = [0.0] * NBARS      # recent loudness, oldest first
+            self._fade_timer = None
+            self._fade_from = 1.0
+            self._hist = [0.0] * (HALF + 1)   # recent loudness, newest first
             self._env = 0.0                 # smoothed level (fast attack, slow release)
-            self._state = "hidden"          # hidden | listening | transcribing
+            self._state = "hidden"          # hidden | listening | transcribing | notice
+            self._under = "hidden"          # what a notice gives way to when it ends
+            self._hands_free = False
+            self._still = False             # Reduce Motion
+            self._veteran = False           # past the first dictations: no more hint
             self._t0 = 0.0
             return self
 
         # -- build (lazy, first show) ---------------------------------------
         def _build(self):
-            if self._built:
+            if self._panel is not None:
                 return
             style = NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-            panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
-                NSMakeRect(0, 0, PANEL_W, PANEL_H), style,
-                NSBackingStoreBuffered, False)
+            frame = NSMakeRect(0, 0, 2 * PAD + WAVE_W, PILL_H)
+            panel = _PillPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+                frame, style, NSBackingStoreBuffered, False)
             panel.setOpaque_(False)
             panel.setBackgroundColor_(NSColor.clearColor())
             panel.setHasShadow_(True)               # server shadow follows the pill shape
@@ -9707,226 +9958,187 @@ def _hud_controller_class():
             panel.setBecomesKeyOnlyIfNeeded_(True)
             panel.setHidesOnDeactivate_(False)
             panel.setReleasedWhenClosed_(False)
+            panel.setAppearance_(_appearance_for("dark"))
             try:
                 panel.setCollectionBehavior_(_CB_ALL | _CB_STATIONARY | _CB_FSAUX)
             except Exception:  # noqa: BLE001
                 pass
-            self._panel = panel
 
-            content = panel.contentView()
+            # Everything sits on `ui`, whose dark wash is what keeps the text and
+            # the lime readable: glass alone turns light grey over a white page,
+            # and tinting the glass dark makes it lighter still.
+            ui = NSView.alloc().initWithFrame_(frame)
+            G.round_layer(ui, PILL_H / 2.0).setBorderWidth_(1.0)
+            ui.layer().setCornerCurve_("circular")           # as the glass draws it
+            self._ui = ui
+            if hasattr(AppKit, "NSGlassEffectView"):         # macOS 26
+                pill = AppKit.NSGlassEffectView.alloc().initWithFrame_(frame)
+                pill.setCornerRadius_(PILL_H / 2.0)
+                pill.setContentView_(ui)
+                self._wash = 0.72
+            else:
+                pill = NSVisualEffectView.alloc().initWithFrame_(frame)
+                pill.setMaterial_(13)                        # HUDWindow
+                pill.setBlendingMode_(G.BLEND_BEHIND)
+                pill.setState_(G.STATE_ACTIVE)
+                G.round_layer(pill, PILL_H / 2.0)
+                ui.setAutoresizingMask_(2 | 16)
+                pill.addSubview_(ui)
+                self._wash = 0.90
+            panel.setContentView_(pill)
 
-            # The pill: a behind-window frosted capsule (blurs whatever is under it).
-            pill = NSVisualEffectView.alloc().initWithFrame_(
-                NSMakeRect(0, PILL_Y, PILL_W, PILL_H))
-            pill.setBlendingMode_(G.BLEND_BEHIND)
-            pill.setState_(G.STATE_ACTIVE)
-            try:
-                pill.setMaterial_(_MAT_HUD)
-            except Exception:  # noqa: BLE001
-                pass
-            # Force the dark frosted look regardless of the system light/dark
-            # setting. Vibrant-dark also makes the white-on-dark text and the
-            # stop button read correctly.
-            try:
-                from Cocoa import NSAppearance
-                ap = NSAppearance.appearanceNamed_("NSAppearanceNameVibrantDark")
-                if ap is not None:
-                    pill.setAppearance_(ap)
-            except Exception:  # noqa: BLE001
-                pass
-            pl = G.round_layer(pill, PILL_H / 2.0, mask=True)
-            if pl is not None:
-                pl.setBorderWidth_(1.0)
-                pl.setBorderColor_(D.white(0.12).CGColor())
-            # The blur alone turns milky over a bright window; a near-opaque
-            # charcoal wash keeps the pill the same colour wherever it floats.
-            wash = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, PILL_W, PILL_H))
-            wash.setWantsLayer_(True)
-            wash.layer().setBackgroundColor_(PILL_BG.CGColor())
-            pill.addSubview_(wash)
-            content.addSubview_(pill)
-            self._pill = pill
-
-            # status dot (breathing lime, soft glow) — grey and still while
-            # transcribing; see _set_listening.
-            dot = NSView.alloc().initWithFrame_(
-                NSMakeRect(PAD_L, (PILL_H - DOT) / 2.0, DOT, DOT))
-            dot.setWantsLayer_(True)
-            dl = dot.layer()
-            if dl is not None:
-                dl.setCornerRadius_(DOT / 2.0)
-                dl.setMasksToBounds_(False)
-                dl.setShadowColor_(G.ACCENT.CGColor())
-                dl.setShadowRadius_(6.0)
-                dl.setShadowOffset_(_zero_size())
-            pill.addSubview_(dot)
-            self._dot = dot
-
-            # "Transcribing" takes the waveform's place. There is no "Listening"
-            # word: a pulsing lime dot and a live waveform already say it.
-            line = G.LINE_H[G.BODY]
-            label = NSTextField.labelWithString_("Transcribing")
-            label.setFrame_(NSMakeRect(WAVE_X - 2, (PILL_H - line) / 2.0,
-                                       WAVE_W, line))
-            label.setFont_(G.font(G.BODY, G.REGULAR))
-            label.setTextColor_(D.white(0.72))
-            label.setHidden_(True)
-            pill.addSubview_(label)
-            self._label = label
-
-            # waveform: NBARS thin bars as raw CALayers, scaled on y by the live
-            # microphone level (see _wave_tick): the newest sample enters on the
-            # right and scrolls left, so the bars trace your voice as you speak.
-            from Quartz import CALayer
-            wave = NSView.alloc().initWithFrame_(
-                NSMakeRect(WAVE_X, (PILL_H - WAVE_H) / 2.0, WAVE_W, WAVE_H))
+            # The waveform: thin bars as raw CALayers, scaled by the live
+            # microphone level (see waveTick_).
+            wave = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, WAVE_W, WAVE_H))
             wave.setWantsLayer_(True)
-            pill.addSubview_(wave)
-            bar_color = G.ACCENT.colorWithAlphaComponent_(0.85).CGColor()
-            self._bars = []                 # list of CALayer
-            for i in range(NBARS):
-                bl = CALayer.layer()
-                bl.setBounds_(NSMakeRect(0, 0, BAR_W, WAVE_H))
-                bl.setPosition_((WAVE_INSET + i * BAR_PITCH + BAR_W / 2.0,
-                                 WAVE_H / 2.0))   # anchor (0.5, 0.5)
-                bl.setCornerRadius_(BAR_W / 2.0)
-                bl.setBackgroundColor_(bar_color)
-                bl.setTransform_(CATransform3DMakeScale(1.0, BAR_MIN, 1.0))
-                if wave.layer() is not None:
-                    wave.layer().addSublayer_(bl)
-                self._bars.append(bl)
+            for i in range(-HALF, HALF + 1):
+                bar = CALayer.layer()
+                bar.setBounds_(NSMakeRect(0, 0, BAR_W * BAR_WIDEN, WAVE_H))
+                bar.setPosition_((WAVE_W / 2.0 + i * BAR_PITCH, WAVE_H / 2.0))
+                bar.setCornerRadius_(BAR_W * BAR_WIDEN / 2.0)
+                bar.setBackgroundColor_(G.ACCENT.CGColor())
+                bar.setTransform_(CATransform3DMakeScale(1 / BAR_WIDEN, BAR_MIN, 1.0))
+                wave.layer().addSublayer_(bar)
+                self._bars.append((bar, abs(i)))
             self._wave = wave
 
-            # running clock (m:ss, tabular figures so it doesn't jitter).
-            try:
-                tfont = NSFont.monospacedDigitSystemFontOfSize_weight_(
-                    G.CAPTION, G.MEDIUM)
-            except Exception:  # noqa: BLE001
-                tfont = G.font(G.CAPTION, G.MEDIUM)
-            cap = G.LINE_H[G.CAPTION]
-            tlab = NSTextField.labelWithString_("0:00")
-            # +2: a label draws its text 2pt inside its frame.
-            tlab.setFrame_(NSMakeRect(CLOCK_X + 2, (PILL_H - cap) / 2.0,
-                                      CLOCK_W, cap))
-            tlab.setFont_(tfont)
-            tlab.setAlignment_(NSTextAlignmentRight)
-            pill.addSubview_(tlab)
-            self._time = tlab
+            self._lock = NSImageView.imageViewWithImage_(
+                _symbol_image("lock.fill", 11.0, desc="Hands-free"))
+            self._lock.setContentTintColor_(D.white(0.75))
+            self._icon = NSImageView.alloc().initWithFrame_(NSMakeRect(0, 0, 20, 20))
+            spinner = NSProgressIndicator.alloc().initWithFrame_(
+                NSMakeRect(0, 0, 16, 16))
+            spinner.setStyle_(1)                             # spinning
+            spinner.setControlSize_(1)                       # small
+            spinner.setIndeterminate_(True)
+            self._spinner = spinner
+            self._label = self._text(G.font(G.BODY, G.MEDIUM), 0.92)
+            self._hint = self._text(G.font(G.SECONDARY), 0.78)
+            # Tabular figures, so the clock doesn't jitter.
+            self._time = self._text(NSFont.monospacedDigitSystemFontOfSize_weight_(
+                G.SECONDARY, G.MEDIUM), 0.92)
+            self._stop = self._make_stop_button()
+            for v in (wave, self._lock, self._icon, spinner, self._label,
+                      self._hint, self._time, self._stop):
+                ui.addSubview_(v)
+            self._panel = panel
 
-            # Stop button — ends the current capture (safe in hold + toggle).
-            stop = self._make_stop_button()
-            stop.setFrame_(NSMakeRect(STOP_X, (PILL_H - STOP) / 2.0, STOP, STOP))
-            pill.addSubview_(stop)
-            self._stop = stop
+        @objc.python_method
+        def _text(self, font, alpha):
+            field = NSTextField.labelWithString_("")
+            field.setFont_(font)
+            field.setTextColor_(D.white(alpha))
+            return field
 
-            # hint line beneath the pill.
-            hint = NSTextField.labelWithString_(self._hint_text())
-            hint.setFrame_(NSMakeRect(0, 0, PILL_W, HINT_H))
-            hint.setFont_(G.font(G.CAPTION, G.REGULAR))
-            hint.setTextColor_(D.white(0.42))
-            hint.setAlignment_(NSTextAlignmentCenter)
-            self._apply_hint_shadow(hint)
-            content.addSubview_(hint)
-            self._hint = hint
-
-            self._set_listening(True)
-            self._built = True
-
+        @objc.python_method
         def _make_stop_button(self):
-            img = None
-            try:
-                img = _phosphor_sf(
-                    "stop.fill", "Stop", point=10.0)
-            except Exception:  # noqa: BLE001
-                img = None
+            img = _symbol_image("stop.fill", 10.0, desc="Stop Dictation")
             if img is not None:
                 btn = NSButton.buttonWithImage_target_action_(img, self, "stop:")
             else:
                 btn = NSButton.buttonWithTitle_target_action_("■", self, "stop:")
             btn.setBordered_(False)
-            try:
-                btn.setContentTintColor_(D.white(0.80))
-            except Exception:  # noqa: BLE001
-                pass
-            btn.setWantsLayer_(True)
-            bl = btn.layer()
-            if bl is not None:
-                # No rim: a second outline inside the pill reads as a second control.
-                bl.setCornerRadius_(STOP / 2.0)
-                bl.setBackgroundColor_(D.white(0.10).CGColor())
-            btn.setToolTip_("Stop")
+            btn.setContentTintColor_(D.white(0.92))
+            btn.setFrame_(NSMakeRect(0, 0, STOP, STOP))
+            # No rim: a second outline inside the pill reads as a second control.
+            G.round_layer(btn, STOP / 2.0).setBackgroundColor_(D.white(0.16).CGColor())
+            btn.setToolTip_("Stop Dictation")
+            btn.setAccessibilityLabel_("Stop Dictation")
             return btn
 
+        # -- what it shows ---------------------------------------------------
         @objc.python_method
-        def _set_listening(self, listening):
-            """Dress the pill for its state. Listening: lime dot with a glow, the
-            waveform, a Stop button and the hint. Transcribing: a still grey dot
-            and the word, nothing to press — told apart at a glance, by colour
-            and motion rather than by reading."""
-            dl = self._dot.layer() if self._dot is not None else None
-            if dl is not None:
-                dl.setBackgroundColor_(
-                    (G.ACCENT if listening else D.white(0.45)).CGColor())
-                dl.setShadowOpacity_(0.8 if listening else 0.0)
-            self._wave.setHidden_(not listening)
-            self._label.setHidden_(listening)
-            self._stop.setHidden_(not listening)
-            self._hint.setHidden_(not listening)
-            self._time.setTextColor_(D.white(0.72 if listening else 0.45))
-            # Without the Stop button the clock moves up to the end, as far in
-            # from that edge as the dot is from the other (+2: text bearing).
-            f = self._time.frame()
-            self._time.setFrameOrigin_(
-                (CLOCK_X + 2 if listening else PILL_W - PAD_L - CLOCK_W + 2,
-                 f.origin.y))
+        def _layout(self):
+            """Line up what the state calls for, left to right, hide the rest, and
+            fit the pill around it."""
+            keep = 0.0
+            if self._state == "listening":
+                row = [(self._lock, 8.0)] if self._hands_free else []
+                row.append((self._wave, GAP))
+                if self._hint.stringValue():
+                    row.append((self._hint, GAP))
+                row += [(self._time, 10.0), (self._stop, PAD_STOP)]
+            elif self._state == "transcribing":
+                row = [(self._spinner, 8.0), (self._label, PAD)]
+                # Transcribing is mostly over in a blink: a pill that shrank for
+                # it would only twitch.
+                keep = self._panel.frame().size.width if self._panel.isVisible() else 0
+            else:
+                row = [(self._icon, 8.0), (self._label, PAD)]
+                if self._icon.image() is None:
+                    del row[0]
+            shown = [v for v, _gap in row]
+            for v in self._ui.subviews():
+                v.setHidden_(v not in shown)
+            for v in shown:
+                if v.isKindOfClass_(NSTextField):
+                    v.sizeToFit()
+            fit = PAD + sum(v.frame().size.width + gap for v, gap in row)
+            width = math.ceil(max(fit, keep) / 2.0) * 2.0
+            f = self._panel.frame()
+            if f.size.width != width:
+                self._panel.setFrame_display_(NSMakeRect(
+                    f.origin.x + (f.size.width - width) / 2.0, f.origin.y,
+                    width, PILL_H), True)
+                self._panel.invalidateShadow()
+            x = PAD + (width - fit) / 2.0
+            for v, gap in row:
+                size = v.frame().size
+                v.setFrameOrigin_((round(x * 2) / 2.0,
+                                   round(PILL_H - size.height) / 2.0))
+                x += size.width + gap
 
+        @objc.python_method
+        def _dress(self):
+            """Read the accessibility settings anew for each showing."""
+            solid, contrast = _reduce("ReduceTransparency"), _reduce("IncreaseContrast")
+            layer = self._ui.layer()
+            layer.setBackgroundColor_(NSColor.colorWithSRGBRed_green_blue_alpha_(
+                0.07, 0.07, 0.08, 1.0 if solid or contrast else self._wash).CGColor())
+            layer.setBorderColor_(D.white(0.60 if contrast else 0.14).CGColor())
+            self._still = _reduce("ReduceMotion")
+
+        @objc.python_method
         def _hint_text(self):
-            # Just the one thing to do next. ("Never mind" is taught in onboarding
-            # and Help, not on a pill you see several times an hour.)
+            """What ends this recording: for people still new to it, and whenever
+            it is locked on, since letting go of the key no longer does."""
+            if self._hands_free:
+                return "Press the ` key to stop"
+            if not self._veteran:
+                self._veteran = (load_usage_stats().get("dictations", 0)
+                                 >= HINT_DICTATIONS)
+            if self._veteran:
+                return ""
             sym = _hotkey_glyph(str(self._app.hotkey_name))
             return ("Release %s to insert" if self._app.cfg.get("mode") == "hold"
                     else "Tap %s to stop") % sym
 
-        def _apply_hint_shadow(self, field):
-            # A soft dark shadow keeps the low-alpha hint legible over both light
-            # and dark backgrounds (it floats over whatever app you're in).
-            try:
-                from Cocoa import (
-                    NSShadow, NSAttributedString, NSColor as _C,
-                    NSShadowAttributeName, NSFontAttributeName,
-                    NSForegroundColorAttributeName, NSParagraphStyleAttributeName,
-                    NSMutableParagraphStyle,
-                )
-                sh = NSShadow.alloc().init()
-                sh.setShadowColor_(_C.blackColor().colorWithAlphaComponent_(0.6))
-                sh.setShadowBlurRadius_(3.0)
-                sh.setShadowOffset_(_zero_size())
-                para = NSMutableParagraphStyle.alloc().init()
-                para.setAlignment_(NSTextAlignmentCenter)
-                attrs = {
-                    NSFontAttributeName: field.font(),
-                    NSForegroundColorAttributeName: D.white(0.42),
-                    NSShadowAttributeName: sh,
-                    NSParagraphStyleAttributeName: para,
-                }
-                field.setAttributedStringValue_(
-                    NSAttributedString.alloc().initWithString_attributes_(
-                        field.stringValue(), attrs))
-            except Exception:  # noqa: BLE001
-                pass
+        @objc.python_method
+        def _announce(self, text):
+            """Say it through VoiceOver, which can't see a panel that never gets
+            the focus."""
+            AppKit.NSAccessibilityPostNotificationWithUserInfo(
+                AppKit.NSApplication.sharedApplication(),
+                AppKit.NSAccessibilityAnnouncementRequestedNotification,
+                {AppKit.NSAccessibilityAnnouncementKey: text,
+                 AppKit.NSAccessibilityPriorityKey: 90})
 
         # -- placement -------------------------------------------------------
-        def _position(self):
+        @objc.python_method
+        def _visible_frame(self):
             screen = NSScreen.mainScreen()
             if screen is None:
                 screens = NSScreen.screens()
                 screen = screens[0] if screens else None
-            if screen is None:
+            return screen.visibleFrame() if screen is not None else None
+
+        def _position(self):
+            vf = self._visible_frame()
+            if vf is None:
                 return
-            vf = screen.visibleFrame()
-            x = vf.origin.x + (vf.size.width - PANEL_W) / 2.0
-            y = vf.origin.y + 24.0
-            self._panel.setFrameOrigin_((x, y))
+            self._panel.setFrameOrigin_((
+                vf.origin.x + (vf.size.width - self._panel.frame().size.width) / 2.0,
+                vf.origin.y + 24.0))
 
         def _present(self):
             # Place the pill on the current screen and order it in. Safe to
@@ -9935,7 +10147,19 @@ def _hud_controller_class():
             self._panel.orderFrontRegardless()
             # A moment later, ask the window server whether any of it is
             # actually on screen (see checkVisible_).
-            self.performSelector_withObject_afterDelay_("checkVisible:", None, 0.4)
+            self._later("checkVisible:", 0.4)
+
+        @objc.python_method
+        def _later(self, selector, seconds):
+            # Common modes: an open menu must not hold it up.
+            self._not_later(selector)
+            self.performSelector_withObject_afterDelay_inModes_(
+                selector, None, seconds, [NSRunLoopCommonModes])
+
+        @objc.python_method
+        def _not_later(self, selector):
+            NSObject.cancelPreviousPerformRequestsWithTarget_selector_object_(
+                self, selector, None)
 
         def checkVisible_(self, _arg):
             # The pill was ordered in but the window server shows none of it:
@@ -10013,109 +10237,183 @@ def _hud_controller_class():
                 self._build()
                 new_capture = self._state != "listening"
                 self._state = "listening"
-                self._set_listening(True)
                 if new_capture:
                     # Entering listening from ANY other state is a new clip:
                     # restart the clock. (Resetting only from "hidden" left the
                     # previous clip's time running when a capture began while
                     # the worker was still transcribing.)
                     self._t0 = time.monotonic()
-                    self._time.setStringValue_("0:00")
+                    self._hands_free = False
+                    self._hist = [0.0] * (HALF + 1)
+                    self._env = 0.0
+                    self._not_later("noticeOver:")
+                    self._stop_fade()
+                    self._spinner.stopAnimation_(None)
+                    self._dress()
                     # Hotkey and mode are live-changeable in Settings; recompute
                     # the hint so it never shows the old key/verb.
                     self._hint.setStringValue_(self._hint_text())
-                    self._apply_hint_shadow(self._hint)
+                    self._time.setStringValue_("0:00")
+                    self.tick_(None)
+                    self._layout()
                 if new_capture or not self._panel.isVisible():
                     # Re-place and re-raise the pill for every new clip, not only
                     # one that starts from hidden: a clip begun while the last
                     # one was still transcribing used to keep whatever pill was
                     # there, even one that had been covered or ordered out.
                     self._present()
-                self._start_anim()
-                self._ensure_timer()
+                self._ensure_timers()
+                if new_capture:
+                    self._announce("Listening")
+            except Exception:  # noqa: BLE001
+                pass
+
+        @objc.python_method
+        def set_hands_free(self, on):
+            """Recording goes on without the key: show the lock and how to stop."""
+            try:
+                if self._state != "listening" or on == self._hands_free:
+                    return
+                self._hands_free = on
+                self._hint.setStringValue_(self._hint_text())
+                self._layout()
+                if on:
+                    self._announce("Hands-free")
             except Exception:  # noqa: BLE001
                 pass
 
         def showTranscribing(self):
             try:
+                if self._state == "notice":
+                    self._under = "transcribing"     # the notice has its say first
+                    return
                 self._build()
-                if self._state == "hidden":
-                    # Transcribing a queued clip while nothing is actively
-                    # recording — surface the pill so state stays visible.
-                    self._t0 = time.monotonic()
-                self._state = "transcribing"
-                self._set_listening(False)
-                self._stop_anim()           # still: no waveform, no breathing dot
+                if self._state != "transcribing":
+                    fading = self._fade_timer is not None
+                    self._stop_fade()
+                    self._state = "transcribing"
+                    self._stop_timers()
+                    self._dress()
+                    self._label.setStringValue_("Transcribing…")
+                    self._spinner.startAnimation_(None)
+                    self._layout()
+                    if fading:
+                        self._present()
                 if not self._panel.isVisible():
                     self._present()
-                self._ensure_timer()
             except Exception:  # noqa: BLE001
                 pass
+
+        def showNotice_(self, kind):
+            """Say how a dictation ended, for a moment. Never over a recording."""
+            try:
+                if self._state == "listening" or kind not in _NOTICES:
+                    return
+                self._build()
+                if self._state != "notice":
+                    self._under = self._state
+                symbol, alarm, words, seconds = _NOTICES[kind]
+                self._stop_fade()
+                self._state = "notice"
+                self._spinner.stopAnimation_(None)
+                self._dress()
+                self._icon.setImage_(_symbol_image(symbol, 13.0, weight=G.MEDIUM))
+                self._icon.setContentTintColor_(
+                    NSColor.systemOrangeColor() if alarm else D.white(0.92))
+                self._label.setStringValue_(words)
+                self._layout()
+                self._present()
+                self._announce(words)
+                self._later("noticeOver:", seconds)
+            except Exception:  # noqa: BLE001
+                pass
+
+        def noticeOver_(self, _arg):
+            if self._state != "notice":
+                return
+            self._state = "hidden"
+            if self._under == "transcribing":
+                self.showTranscribing()
+            else:
+                self._fade_out()
 
         def hideHud(self):
-            try:
-                self._state = "hidden"
-                self._stop_anim()
-                self._stop_timer()
-                if self._panel is not None:
-                    self._panel.orderOut_(None)
-            except Exception:  # noqa: BLE001
-                pass
-
-        # -- animation (render-server / Core Animation, NOT the main thread) --
-        def _start_anim(self):
-            if self._anim_on:
+            """The dictation is over. A notice stays: the worker posts it just
+            BEFORE the status update that ends up here."""
+            if self._state == "notice":
+                self._under = "hidden"
                 return
-            try:
-                from Quartz import CABasicAnimation
-                dl = self._dot.layer() if self._dot is not None else None
-                if dl is not None:
-                    d = CABasicAnimation.animationWithKeyPath_("opacity")
-                    d.setFromValue_(0.5)
-                    d.setToValue_(1.0)
-                    d.setDuration_(0.75)
-                    d.setAutoreverses_(True)
-                    d.setRepeatCount_(1.0e9)
-                    d.setRemovedOnCompletion_(False)
-                    dl.addAnimation_forKey_(d, "breathe")
-                self._anim_on = True
-            except Exception:  # noqa: BLE001
-                pass
-            self._hist = [0.0] * NBARS
-            self._env = 0.0
-            self._ensure_wave_timer()
+            self._state = "hidden"
+            self._stop_timers()
+            self._fade_out()
 
-        def _stop_anim(self):
-            self._anim_on = False
-            self._stop_wave_timer()
-            try:
-                dl = self._dot.layer() if self._dot is not None else None
-                if dl is not None:
-                    dl.removeAnimationForKey_("breathe")
-            except Exception:  # noqa: BLE001
-                pass
+        @objc.python_method
+        def dismiss(self):
+            """Gone at once, whatever it shows: the pill was switched off."""
+            self._state = "hidden"
+            self._not_later("noticeOver:")
+            self._stop_timers()
+            self._stop_fade()
+            if self._panel is not None:
+                self._panel.orderOut_(None)
+                self._spinner.stopAnimation_(None)
 
-        # The waveform follows the microphone: ~20 light updates a second, each
-        # one reading a float and setting NBARS layer transforms (no drawing).
-        def _ensure_wave_timer(self):
-            if self._wave_timer is not None:
+        # A fade on our own timer, not the animator: a new clip can then end it on
+        # the spot, with nothing left running that could still fade the pill away.
+        @objc.python_method
+        def _fade_out(self):
+            if (self._fade_timer is not None or self._panel is None
+                    or not self._panel.isVisible()):
                 return
-            from Cocoa import NSTimer
-            self._wave_timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-                WAVE_DT, self, "waveTick:", None, True)
-            _timer_in_common_modes(self._wave_timer)
+            self._fade_from = self._panel.alphaValue()
+            self._fade_timer = self._every(1 / 30.0, "fadeTick:")
 
-        def _stop_wave_timer(self):
+        def fadeTick_(self, _timer):
+            alpha = self._panel.alphaValue() - self._fade_from / 6.0
+            if alpha > 0.01:
+                self._panel.setAlphaValue_(alpha)
+                return
+            self._panel.orderOut_(None)
+            self._stop_fade()
+            self._spinner.stopAnimation_(None)
+
+        @objc.python_method
+        def _stop_fade(self):
+            if self._fade_timer is not None:
+                self._fade_timer.invalidate()
+                self._fade_timer = None
+                self._panel.setAlphaValue_(self._fade_from)
+
+        # -- timers ----------------------------------------------------------
+        @objc.python_method
+        def _every(self, seconds, selector):
+            timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                seconds, self, selector, None, True)
+            # Keep going while a menu is open or a window is being dragged (those
+            # run the loop in a tracking mode, not the default one).
+            _timer_in_common_modes(timer)
+            return timer
+
+        @objc.python_method
+        def _ensure_timers(self):
+            if self._timer is None:
+                self._timer = self._every(1.0, "tick:")          # the clock
+            if self._wave_timer is None:
+                self._wave_timer = self._every(WAVE_DT, "waveTick:")
+
+        @objc.python_method
+        def _stop_timers(self):
+            if self._timer is not None:
+                self._timer.invalidate()
+                self._timer = None
             if self._wave_timer is not None:
-                try:
-                    self._wave_timer.invalidate()
-                except Exception:  # noqa: BLE001
-                    pass
+                self._wave_timer.invalidate()
                 self._wave_timer = None
 
+        # The waveform follows the microphone: ~20 light updates a second, each
+        # one reading a float and setting one layer transform per bar (no drawing).
         def waveTick_(self, _timer):
             try:
-                from Quartz import CATransaction
                 # The audio thread only stores its newest block; the RMS is
                 # computed here, on the main thread.
                 level = getattr(self._app.recorder, "current_level", None)
@@ -10126,40 +10424,35 @@ def _hud_controller_class():
                 x = min(1.0, max(0.0, (db + 52.0) / 36.0))
                 # Fast attack, slower release: syllables snap up and ease down.
                 self._env = x if x > self._env else self._env * 0.6 + x * 0.4
-                self._hist.pop(0)
-                self._hist.append(self._env)
+                # Your voice starts in the middle and runs out to both ends. Under
+                # Reduce Motion nothing travels: every bar shows the level now.
+                self._hist.insert(0, self._env)
+                self._hist.pop()
                 CATransaction.begin()
-                CATransaction.setAnimationDuration_(WAVE_DT)
-                for bl, v in zip(self._bars, self._hist):
-                    bl.setTransform_(CATransform3DMakeScale(
-                        1.0, BAR_MIN + (1.0 - BAR_MIN) * v, 1.0))
+                CATransaction.setAnimationDuration_(2 * WAVE_DT)
+                for bar, d in self._bars:
+                    v = self._env if self._still else self._hist[d]
+                    bar.setTransform_(CATransform3DMakeScale(
+                        1 / BAR_WIDEN,
+                        BAR_MIN + (1.0 - BAR_MIN) * v * BAR_SHAPE[d], 1.0))
                 CATransaction.commit()
             except Exception:  # noqa: BLE001
                 pass
 
-        # A LIGHT 1-second timer for the clock label only.
-        def _ensure_timer(self):
-            if self._timer is not None:
-                return
-            from Cocoa import NSTimer
-            self._timer = NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
-                1.0, self, "tick:", None, True)
-            # Keep the clock ticking while a menu is open or a window is being
-            # dragged (those run the loop in a tracking mode, not the default one).
-            _timer_in_common_modes(self._timer)
-
-        def _stop_timer(self):
-            if self._timer is not None:
-                try:
-                    self._timer.invalidate()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._timer = None
-
+        # The clock counts up, then down in orange once the time limit is near.
         def tick_(self, _timer):
             try:
-                secs = max(0, int(time.monotonic() - self._t0))
-                self._time.setStringValue_("%d:%02d" % (secs // 60, secs % 60))
+                gone = max(0.0, time.monotonic() - self._t0)
+                left = float(self._app._MAX_RECORD_SECONDS) - gone
+                ending = left <= float(self._app._warn_before)
+                secs = max(0, math.ceil(left)) if ending else int(gone)
+                text = "%d:%02d%s" % (secs // 60, secs % 60, " left" if ending else "")
+                resized = len(text) != len(self._time.stringValue())
+                self._time.setStringValue_(text)
+                self._time.setTextColor_(NSColor.systemOrangeColor() if ending
+                                         else D.white(0.92))
+                if resized:
+                    self._layout()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -10172,11 +10465,6 @@ def _hud_controller_class():
 
     _HUD_CTRL_CLASS = _HudController
     return _HUD_CTRL_CLASS
-
-
-def _zero_size():
-    from Cocoa import NSMakeSize
-    return NSMakeSize(0.0, 0.0)
 
 
 _SETTINGS_CTRL_CLASS = None
@@ -12996,671 +13284,6 @@ def _onboarding_controller_class():
     return _ONBOARDING_CTRL_CLASS
 
 
-_POPOVER_CTRL_CLASS = None
-
-
-def _popover_controller_class():
-    """Lazily build & cache the NSObject subclass that owns the menu-bar POPOVER —
-    a richer replacement for the plain NSMenu, shown on a LEFT-click of the
-    status-item glyph and built to menu metrics (30pt rows, 16pt monochrome
-    glyphs, one hover fill). The classic NSMenu stays reachable (control-click /
-    right-click) as an always-available fallback, so the app can never become
-    uncontrollable.
-
-    Implemented with an NSPopover (behavior = transient) anchored to the status
-    button: the popover handles transient dismissal, positioning, and — crucially
-    for a dictation app — does NOT activate früt Flow or steal key focus from the
-    app you're dictating into. Its content is an NSViewController whose view holds
-    the header, the push-to-talk row, the nav rows and the footer rows. The popover
-    appearance is forced vibrant-dark so its white-on-dark text reads correctly
-    regardless of the system light/dark mode.
-
-    Deferred AppKit import so non-app / CLI code paths never touch Cocoa."""
-    global _POPOVER_CTRL_CLASS
-    if _POPOVER_CTRL_CLASS is not None:
-        return _POPOVER_CTRL_CLASS
-
-    import objc
-    from Cocoa import (
-        NSObject, NSView, NSViewController, NSPopover, NSTextField,
-        NSImage, NSImageView, NSColor, NSBezierPath, NSTrackingArea,
-        NSMakeRect, NSMakeSize, NSInsetRect, NSPointInRect,
-        NSTextAlignmentCenter, NSTextAlignmentLeft, NSTextAlignmentRight,
-        NSImageScaleProportionallyUpOrDown,
-    )
-
-    G = _glass()
-
-    # NSPopover behavior + preferred edge. Import by name; fall back to the stable
-    # raw enum values (an unimported constant is a runtime NameError, not compile).
-    try:
-        from Cocoa import NSPopoverBehaviorTransient as _BEHAVIOR_TRANSIENT
-    except ImportError:  # pragma: no cover — very old pyobjc
-        _BEHAVIOR_TRANSIENT = 1
-    try:
-        from Cocoa import NSMinYEdge as _MIN_Y_EDGE
-    except ImportError:  # pragma: no cover
-        _MIN_Y_EDGE = 1
-
-    # Tracking-area option flags for the row hover highlight.
-    try:
-        from Cocoa import (
-            NSTrackingMouseEnteredAndExited as _TR_ENTER_EXIT,
-            NSTrackingActiveAlways as _TR_ACTIVE_ALWAYS,
-            NSTrackingInVisibleRect as _TR_IN_VISIBLE,
-        )
-    except ImportError:  # pragma: no cover
-        _TR_ENTER_EXIT, _TR_ACTIVE_ALWAYS, _TR_IN_VISIBLE = 0x01, 0x80, 0x200
-
-    def _rgb(r, g, b, a=1.0):
-        return NSColor.colorWithSRGBRed_green_blue_alpha_(r, g, b, a)
-
-    D = G.dark                                 # pinned vibrant-dark: static colours
-    RED_HOVER = _rgb(1.0, 0.353, 0.314, 0.16)  # ~rgba(255,90,80,.16) — Quit hover
-
-    # --- geometry: menu metrics, not a card stack ---------------------------
-    PW = 326.0                       # popover content width
-    TOP_PAD, BOTTOM_PAD = 8.0, 8.0      # = CARD_INSET: the Quit band's inset too
-    HEADER_H = 42.0                  # icon · wordmark · status capsule
-    HEADER_CY = TOP_PAD + 19.0       # the header's centre line
-    STATUS_H = 18.0                  # the status capsule (a pill: radius = h / 2)
-    CARD_INSET, CARD_H, CARD_GAP = 8.0, 42.0, 8.0
-    ROW_H = 30.0                     # nav row height
-    FOOT_ROW_H = 28.0                # footer row height
-    ROW_INSET = CARD_INSET           # a hover band spans exactly what the card does
-    ROW_PAD = 6.0                    # glyph / shortcut inset inside the band (14pt in)
-    GLYPH = 16.0
-    DIV_H = 1.0
-
-    # SF-Symbol names; _phosphor_sf maps each to its bundled Phosphor glyph.
-    SYM = {
-        "history": "clock.arrow.circlepath",
-        "transcribe": "waveform",
-        "teach": "graduationcap",
-        "settings": "gearshape",
-        "restart": "arrow.clockwise",
-        "quit": "power",
-    }
-
-    # -----------------------------------------------------------------------
-    # A hover-highlighting, clickable row. It is a plain NSView subclass (an
-    # NSObject, retained as a subview), so there is NO closure/lambda target that
-    # could be GC'd (HARD RULE 3b). On click it messages the controller via a
-    # stored (target, selector) and disambiguates by sender.tag().
-    # -----------------------------------------------------------------------
-    class _HoverRow(NSView):
-        @objc.python_method
-        def configure(self, controller, sel, tag, radius, hover_color):
-            self._ctl = controller
-            self._sel = sel                 # selector name, e.g. "rowClicked:"
-            self._rtag = int(tag)
-            self._radius = float(radius)
-            self._hover = hover_color       # NSColor or None
-            self._hovered = False
-            self._tints = ()                # (view, setter, rest, hovered) to recolour
-            self.setWantsLayer_(True)
-            return self
-
-        @objc.python_method
-        def tint_on_hover(self, view, setter, rest, hovered):
-            """Also recolour `view` (the row's glyph or label) while hovered."""
-            self._tints += ((view, setter, rest, hovered),)
-
-        @objc.python_method
-        def set_hovered(self, on):
-            self._hovered = bool(on)
-            for view, setter, rest, hovered in self._tints:
-                try:
-                    getattr(view, setter)(hovered if on else rest)
-                except Exception:  # noqa: BLE001
-                    pass
-            self.setNeedsDisplay_(True)
-
-        def tag(self):
-            # Override NSView.tag so sender.tag() works from the action.
-            try:
-                return self._rtag
-            except AttributeError:
-                return -1
-
-        def isFlipped(self):
-            return True
-
-        def updateTrackingAreas(self):
-            objc.super(_HoverRow, self).updateTrackingAreas()
-            try:
-                for ta in list(self.trackingAreas()):
-                    self.removeTrackingArea_(ta)
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                ta = NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
-                    self.bounds(),
-                    _TR_ENTER_EXIT | _TR_ACTIVE_ALWAYS | _TR_IN_VISIBLE,
-                    self, None)
-                self.addTrackingArea_(ta)
-            except Exception:  # noqa: BLE001
-                pass
-
-        def mouseEntered_(self, _ev):
-            self.set_hovered(True)
-
-        def mouseExited_(self, _ev):
-            self.set_hovered(False)
-
-        def drawRect_(self, _dirty):
-            try:
-                if self._hovered and self._hover is not None:
-                    r = NSInsetRect(self.bounds(), 0.0, 0.0)
-                    path = NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
-                        r, self._radius, self._radius)
-                    self._hover.set()
-                    path.fill()
-            except Exception:  # noqa: BLE001
-                pass
-
-        def mouseUp_(self, ev):
-            # AppKit sends mouseUp to the view that took the mouseDown wherever
-            # the button is released. Only act when it is released over THIS row,
-            # so pressing "Quit" and dragging away to change your mind is a no-op.
-            try:
-                p = self.convertPoint_fromView_(ev.locationInWindow(), None)
-                if not NSPointInRect(p, self.bounds()):
-                    return
-            except Exception:  # noqa: BLE001  can't tell — behave as before
-                pass
-            try:
-                self._ctl.performSelector_withObject_(self._sel, self)
-            except Exception:  # noqa: BLE001
-                pass
-
-        def acceptsFirstMouse_(self, _ev):
-            return True     # register the first click after the popover opens
-
-    # A flipped container so top-down origin math places children correctly.
-    class _FlippedView(NSView):
-        def isFlipped(self):
-            return True
-
-    # -----------------------------------------------------------------------
-    # The content view controller. Builds the styled view; reads live state from
-    # self._ctl (the _PopoverController), which holds self._app.
-    # -----------------------------------------------------------------------
-    class _PopoverContentVC(NSViewController):
-        @objc.python_method
-        def setController(self, ctl):
-            self._ctl = ctl
-            return self
-
-        def loadView(self):
-            self._build()
-
-        @objc.python_method
-        def _asset_icon(self):
-            """Load frut-flow.icns next to this module; None if missing."""
-            try:
-                base = Path(__file__).resolve().parent
-            except Exception:  # noqa: BLE001
-                base = Path(os.getcwd())
-            p = base / "assets" / "frut-flow.icns"
-            if not p.exists():
-                return None
-            try:
-                return NSImage.alloc().initWithContentsOfFile_(str(p))
-            except Exception:  # noqa: BLE001
-                return None
-
-        @objc.python_method
-        def _symbol(self, key, point=GLYPH):
-            """The template glyph for `key`; None on failure (older macOS)."""
-            return _phosphor_sf(SYM.get(key, key), point=point)
-
-        @objc.python_method
-        def _hotkey_glyph(self):
-            app = self._ctl._app
-            return _hotkey_glyph(str(getattr(app, "hotkey_name", "alt_r")))
-
-        @objc.python_method
-        def _hotkey_words(self):
-            app = self._ctl._app
-            return _hotkey_display_name(str(getattr(app, "hotkey_name", "alt_r")))
-
-        @objc.python_method
-        def _label(self, s, frame, size, weight, color, align=None):
-            f = NSTextField.labelWithString_(s)
-            f.setFrame_(frame)
-            f.setFont_(G.font(size, weight))
-            f.setTextColor_(color)
-            if align is not None:
-                f.setAlignment_(align)
-            f.setBackgroundColor_(NSColor.clearColor())
-            f.setBordered_(False)
-            f.setEditable_(False)
-            f.setSelectable_(False)
-            return f
-
-        @objc.python_method
-        def _glyph_view(self, img, frame, tint):
-            iv = NSImageView.alloc().initWithFrame_(frame)
-            iv.setImage_(img)
-            iv.setImageScaling_(NSImageScaleProportionallyUpOrDown)
-            try:
-                iv.setContentTintColor_(tint)
-                iv.setEnabled_(False)       # clicks fall through to the row
-            except Exception:  # noqa: BLE001
-                pass
-            return iv
-
-        @objc.python_method
-        def _divider(self, root, y):
-            root.addSubview_(G.hairline(NSMakeRect(0, y, PW, DIV_H), "DIVIDER",
-                                        dark=True))
-
-        @objc.python_method
-        def _nav_row(self, root, y, key, title, tag, chevron, danger=False):
-            """One nav/footer row: glyph + label (+ History's chevron / ⌘Q).
-            The whole row is a hover-highlighting clickable band that messages
-            rowClicked: with sender.tag() == `tag`."""
-            footer = danger or tag >= 100
-            h = FOOT_ROW_H if footer else ROW_H
-            band_w = PW - 2 * ROW_INSET
-            row = _HoverRow.alloc().initWithFrame_(
-                NSMakeRect(ROW_INSET, y, band_w, h))
-            row.configure(self._ctl, "rowClicked:", tag, G.R_CONTROL,
-                          RED_HOVER if danger else D.HOVER_FILL)
-            root.addSubview_(row)
-
-            # Monochrome: nothing in a menu is an action worth the accent. The
-            # footer is quieter still, and only the nav rows brighten on hover.
-            glyph_tint = D.ICON_QUIET if footer else D.ICON
-            img = self._symbol(key)
-            if img is not None:
-                iv = self._glyph_view(
-                    img, NSMakeRect(ROW_PAD, (h - GLYPH) / 2.0, GLYPH, GLYPH),
-                    glyph_tint)
-                row.addSubview_(iv)
-                if not footer:
-                    row.tint_on_hover(iv, "setContentTintColor_",
-                                      glyph_tint, D.ICON_ACTIVE)
-
-            text_x = ROW_PAD + GLYPH + 10.0
-            line = G.LINE_H[G.BODY]
-            tcolor = D.white(0.70) if footer else D.white(0.88)
-            lbl = self._label(title,
-                              NSMakeRect(text_x, (h - line) / 2.0,
-                                         band_w - text_x - 44, line),
-                              G.BODY, G.REGULAR, tcolor, NSTextAlignmentLeft)
-            row.addSubview_(lbl)
-            if not footer:
-                row.tint_on_hover(lbl, "setTextColor_", tcolor, D.TEXT_1)
-
-            if chevron:
-                cimg = self._symbol("chevron.right", 10.0)
-                if cimg is not None:
-                    row.addSubview_(self._glyph_view(
-                        cimg, NSMakeRect(band_w - ROW_PAD - 10, (h - 10) / 2.0,
-                                         10, 10), D.TEXT_4))
-            elif key == "quit":
-                cap = G.LINE_H[G.CAPTION]
-                # A label draws its text 2pt inside its frame; nudge it so the
-                # shortcut ends on the same line as History's chevron.
-                kb = self._label("⌘Q",
-                                 NSMakeRect(band_w - ROW_PAD + 2 - 36,
-                                            (h - cap) / 2.0, 36, cap),
-                                 G.CAPTION, G.REGULAR, D.TEXT_4,
-                                 NSTextAlignmentRight)
-                row.addSubview_(kb)
-
-            self._rows.append(row)
-            return row
-
-        @objc.python_method
-        def _layout_status(self):
-            """Size the status capsule to its label and pin it to the right edge
-            (the label runs from 'Idle' to 'Needs Input Monitoring')."""
-            lbl = self._status_text
-            lbl.sizeToFit()
-            w = lbl.frame().size.width      # includes the label's 2pt side bearings
-            cw = 17.0 + w + 7.0             # 7 · dot 6 · 6 · text · 9
-            self._status_pill.setFrame_(NSMakeRect(
-                PW - 14.0 - cw, HEADER_CY - STATUS_H / 2.0, cw, STATUS_H))
-            lbl.setFrame_(NSMakeRect(
-                17.0, (STATUS_H - G.LINE_H[G.CAPTION]) / 2.0, w,
-                G.LINE_H[G.CAPTION]))
-
-        @objc.python_method
-        def clear_hover(self):
-            """A row clicked shut never sees its mouseExited; reset before the
-            popover is shown again so it cannot reopen with a stuck highlight."""
-            for row in self._rows:
-                row.set_hovered(False)
-
-        @objc.python_method
-        def _build(self):
-            # Compute the layout top-down (view is flipped), then build.
-            card_top = TOP_PAD + HEADER_H
-            div1_y = card_top + CARD_H + CARD_GAP
-            nav_top = div1_y + DIV_H + 6.0
-            div2_y = nav_top + 4 * ROW_H + 6.0
-            foot_top = div2_y + DIV_H + 6.0
-            total_h = foot_top + 2 * FOOT_ROW_H + BOTTOM_PAD
-            self._rows = []
-
-            root = _FlippedView.alloc().initWithFrame_(
-                NSMakeRect(0, 0, PW, total_h))
-
-            # ===== header: app icon · wordmark · status capsule =====
-            # The icon is drawn bare: the icns artwork carries its own shape. Its
-            # canvas has ~3pt of transparent margin, so it starts 3pt early to put
-            # the visible badge on the 14pt line the row glyphs sit on.
-            icon = self._asset_icon()
-            if icon is not None:
-                iv = NSImageView.alloc().initWithFrame_(
-                    NSMakeRect(11, HEADER_CY - 16, 32, 32))
-                iv.setImage_(icon)
-                iv.setImageScaling_(NSImageScaleProportionallyUpOrDown)
-                root.addSubview_(iv)
-
-            line = G.LINE_H[G.BODY]
-            root.addSubview_(self._label(
-                "früt Flow", NSMakeRect(50, HEADER_CY - line / 2.0, 130, line),
-                G.BODY, G.SEMIBOLD, D.TEXT_1, NSTextAlignmentLeft))
-
-            pill = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, 60, STATUS_H))
-            G.fill(pill, fill="HOVER_FILL", radius=STATUS_H / 2.0, dark=True)
-            dot = NSView.alloc().initWithFrame_(
-                NSMakeRect(7, (STATUS_H - 6) / 2.0, 6, 6))
-            dot.setWantsLayer_(True)
-            dot.layer().setCornerRadius_(3.0)
-            pill.layer().setMasksToBounds_(False)     # let the live dot glow
-            pill.addSubview_(dot)
-            stext = self._label("Idle", NSMakeRect(17, 2, 40, 14),
-                                G.CAPTION, G.REGULAR, D.TEXT_2, NSTextAlignmentLeft)
-            pill.addSubview_(stext)
-            root.addSubview_(pill)
-            self._dot = dot
-            self._status_text = stext
-            self._status_pill = pill
-            self._layout_status()
-
-            # ===== push-to-talk: one row — the keycap and what it does =====
-            card_w = PW - 2 * CARD_INSET
-            card = NSView.alloc().initWithFrame_(
-                NSMakeRect(CARD_INSET, card_top, card_w, CARD_H))
-            G.fill(card, fill="CARD_FILL", radius=G.R_CONTAINER, dark=True)
-            root.addSubview_(card)
-
-            key_font = G.font(G.BODY, G.MEDIUM)
-            glyph = self._hotkey_glyph()
-            cap_w = max(26.0, G.title_width(glyph, key_font) + 12.0)
-            keycap = NSView.alloc().initWithFrame_(
-                NSMakeRect(12, (CARD_H - 22) / 2.0, cap_w, 22))
-            kl = G.round_layer(keycap, G.R_CONTROL)
-            kl.setBackgroundColor_(D.white(0.10).CGColor())
-            kl.setBorderWidth_(1.0)
-            kl.setBorderColor_(D.white(0.12).CGColor())
-            keycap.addSubview_(self._label(
-                glyph, NSMakeRect(0, 3, cap_w, line), G.BODY, G.MEDIUM,
-                D.TEXT_1, NSTextAlignmentCenter))
-            card.addSubview_(keycap)
-
-            # A global HOLD key can't be a click, so only toggle mode — where a
-            # tap really does start and stop — gets a button beside the sentence.
-            mode = str(self._ctl._app.cfg.get("mode", "hold")).lower()
-            text_x = 12.0 + cap_w + 10.0
-            text_w = card_w - text_x - 12.0
-            self._toggle_btn = None
-            if mode == "toggle":
-                btn = G.accent_button("Start", self._ctl, "toggleRecord:")
-                btn.setFrame_(NSMakeRect(card_w - 10 - 58, (CARD_H - 24) / 2.0,
-                                         58, 24))
-                card.addSubview_(btn)
-                self._toggle_btn = btn
-                text_w -= 58.0 + 8.0
-                lines = ("Tap %s to start and stop" % self._hotkey_words(),
-                         "Tap to start and stop")
-            else:
-                lines = ("Hold %s to dictate" % self._hotkey_words(),
-                         "Hold to dictate")
-            # The keycap already names the key; drop it from the sentence rather
-            # than truncate when a long key name will not fit.
-            body_font = G.font(G.BODY, G.REGULAR)
-            sentence = next((s for s in lines
-                             if G.title_width(s, body_font) + 4.0 <= text_w),
-                            lines[-1])
-            hint = self._label(sentence,
-                               NSMakeRect(text_x, (CARD_H - line) / 2.0,
-                                          text_w, line),
-                               G.BODY, G.REGULAR, D.white(0.75),
-                               NSTextAlignmentLeft)
-            try:
-                hint.setLineBreakMode_(4)      # NSLineBreakByTruncatingTail
-            except Exception:  # noqa: BLE001
-                pass
-            card.addSubview_(hint)
-
-            # ===== divider + nav rows =====
-            self._divider(root, div1_y)
-            self._nav_row(root, nav_top + 0 * ROW_H, "history",
-                          "History", 0, True)
-            self._nav_row(root, nav_top + 1 * ROW_H, "transcribe",
-                          "Transcribe Audio File…", 1, False)
-            self._nav_row(root, nav_top + 2 * ROW_H, "teach",
-                          "Teach a Word…", 2, False)
-            self._nav_row(root, nav_top + 3 * ROW_H, "settings",
-                          "Settings…", 3, False)
-
-            # ===== divider + footer rows =====
-            self._divider(root, div2_y)
-            self._nav_row(root, foot_top + 0 * FOOT_ROW_H, "restart",
-                          "Restart", 100, False)
-            self._nav_row(root, foot_top + 1 * FOOT_ROW_H, "quit",
-                          "Quit früt Flow", 101, False, danger=True)
-
-            self.setView_(root)
-            try:
-                self._ctl._apply_status_to_vc()
-            except Exception:  # noqa: BLE001
-                pass
-
-    # -----------------------------------------------------------------------
-    # The controller: owns the NSPopover + content VC, exposes toggle/close, and
-    # implements the row actions (all routing to the SAME FlowApp entry points
-    # the classic NSMenu uses). Its selectors run on the MAIN thread.
-    # -----------------------------------------------------------------------
-    class _PopoverController(NSObject):
-        def initWithApp_(self, app):
-            self = objc.super(_PopoverController, self).init()
-            if self is None:
-                return None
-            self._app = app
-            self._popover = None
-            self._vc = None
-            self._closed_at = 0.0
-            return self
-
-        @objc.python_method
-        def _ensure(self):
-            if self._popover is not None:
-                return
-            vc = _PopoverContentVC.alloc().init()
-            vc.setController(self)
-            self._vc = vc
-            pop = NSPopover.alloc().init()
-            pop.setContentViewController_(vc)
-            pop.setBehavior_(_BEHAVIOR_TRANSIENT)
-            pop.setAnimates_(True)
-            try:
-                from Cocoa import NSAppearance
-                ap = NSAppearance.appearanceNamed_("NSAppearanceNameVibrantDark")
-                if ap is not None:
-                    pop.setAppearance_(ap)
-            except Exception:  # noqa: BLE001
-                pass
-            pop.setDelegate_(self)
-            try:
-                sz = vc.view().frame().size
-                pop.setContentSize_(NSMakeSize(sz.width, sz.height))
-            except Exception:  # noqa: BLE001
-                pass
-            self._popover = pop
-
-        @objc.python_method
-        def toggle(self):
-            """Left-click of the status glyph: toggle the popover, anchored under
-            the status button. Never activates the app (transient popover)."""
-            self._ensure()
-            if self._popover.isShown():
-                self._popover.performClose_(None)
-                return
-            # Transient popovers dismiss on mouse-DOWN outside; the status
-            # button's action arrives on mouse-UP of that same click. Without
-            # this guard, clicking the glyph while the popover is open closes
-            # it and instantly re-shows it — the icon can only ever blink it.
-            if time.monotonic() - getattr(self, "_closed_at", 0.0) < 0.25:
-                return
-            item = getattr(self._app, "_status_item", None)
-            btn = item.button() if item is not None else None
-            if btn is None:
-                return
-            try:
-                self._apply_status_to_vc()
-                self._vc.clear_hover()
-            except Exception:  # noqa: BLE001
-                pass
-            self._popover.showRelativeToRect_ofView_preferredEdge_(
-                btn.bounds(), btn, _MIN_Y_EDGE)
-
-        @objc.python_method
-        def close(self):
-            if self._popover is not None and self._popover.isShown():
-                self._popover.performClose_(None)
-
-        @objc.python_method
-        def _apply_status_to_vc(self):
-            """Recolor the status dot + text (and the toggle button title) from
-            the app's last state glyph. Pure main-thread label writes."""
-            vc = self._vc
-            if vc is None or not hasattr(vc, "_dot"):
-                return
-            glyph = getattr(self._app, "_last_glyph", None)
-            if glyph is None:
-                glyph = "🎙️" if getattr(self._app, "_tap_ok", True) else "⚠️"
-            if glyph == "🔴":
-                color, text, glow = G.ACCENT, "Listening…", 0.9
-            elif glyph == "⏳":
-                color, text, glow = _rgb(1.0, 0.78, 0.35), "Transcribing…", 0.8
-            elif glyph == "⚠️":
-                color, text, glow = _rgb(1.0, 0.45, 0.4), \
-                    "Needs Input Monitoring", 0.0
-            else:
-                color, text, glow = D.white(0.40), "Idle", 0.0
-            try:
-                dl = vc._dot.layer()
-                dl.setBackgroundColor_(color.CGColor())
-                if glow > 0:
-                    dl.setShadowColor_(color.CGColor())
-                    dl.setShadowRadius_(4.0)
-                    dl.setShadowOpacity_(float(glow))
-                    dl.setShadowOffset_(NSMakeSize(0.0, 0.0))
-                else:
-                    dl.setShadowOpacity_(0.0)
-                vc._status_text.setStringValue_(text)
-                vc._layout_status()         # the capsule hugs its label
-                if getattr(vc, "_toggle_btn", None) is not None:
-                    rec = bool(getattr(self._app, "recorder", None)
-                               and self._app.recorder.recording)
-                    G.set_button_title(vc._toggle_btn,
-                                       "Stop" if rec else "Start", G.INK)
-            except Exception:  # noqa: BLE001
-                pass
-
-        # NSPopoverDelegate — timestamp closes for toggle()'s re-show guard.
-        def popoverDidClose_(self, _note):
-            self._closed_at = time.monotonic()
-
-        @objc.python_method
-        def invalidate(self):
-            """Drop the built popover so the NEXT open rebuilds its content.
-            Called after live config changes (hotkey, activation mode) that are
-            baked into the popover's static labels/buttons at build time."""
-            try:
-                self.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._popover = None
-            self._vc = None
-
-        # -- row actions (tag-dispatched; MAIN thread) ----------------------
-        def rowClicked_(self, sender):
-            try:
-                tag = int(sender.tag())
-            except Exception:  # noqa: BLE001
-                return
-            # Close first so opening a window (which activates the app) doesn't
-            # fight the transient popover, then perform the action.
-            self.close()
-            try:
-                app = self._app
-                if tag == 0:
-                    app._show_history_window()
-                elif tag == 1:
-                    app._show_transcribe_window()
-                elif tag == 2:
-                    threading.Thread(target=_teach_word_interactive,
-                                     daemon=True).start()
-                elif tag == 3:
-                    # Settings window is a separate screen; guard so a merge
-                    # ordering issue can never crash the popover.
-                    fn = getattr(app, "_show_settings_window", None)
-                    if callable(fn):
-                        fn()
-                    else:
-                        app._show_history_window()
-                elif tag == 100:
-                    self._do_restart()
-                elif tag == 101:
-                    self._do_quit()
-            except Exception:  # noqa: BLE001
-                pass
-
-        def toggleRecord_(self, _sender):
-            try:
-                app = self._app
-                active = bool(getattr(app, "_capture_requested", False)
-                              or (getattr(app, "recorder", None)
-                                  and app.recorder.recording))
-                app._request_capture(not active)
-                self._apply_status_to_vc()
-            except Exception:  # noqa: BLE001
-                pass
-
-        # Restart / Quit mirror _MenuActions.restart_ / quit_ exactly, so the
-        # popover and the classic menu behave identically.
-        @objc.python_method
-        def _do_restart(self):
-            try:
-                _relaunch_app_detached()
-            except Exception:  # noqa: BLE001
-                pass
-            from Cocoa import NSApplication
-            NSApplication.sharedApplication().terminate_(None)
-
-        @objc.python_method
-        def _do_quit(self):
-            try:
-                subprocess.run(
-                    [LAUNCHCTL, "bootout", f"gui/{os.getuid()}/{AGENT_LABEL}"],
-                    capture_output=True)
-            except Exception:  # noqa: BLE001
-                pass
-            from Cocoa import NSApplication
-            NSApplication.sharedApplication().terminate_(None)
-
-    _POPOVER_CTRL_CLASS = _PopoverController
-    return _POPOVER_CTRL_CLASS
-
-
 def _display_is_awake() -> bool:
     """Whether the main display is visibly active (not a maintenance DarkWake)."""
     try:
@@ -13693,6 +13316,7 @@ class FlowApp:
     # Class-level defaults (tests build FlowApp without __init__).
     _app_mode = False
     _menu_target = None
+    _menu_open = False           # our menu-bar menu is on screen
     _mic_stopping = False        # _end is inside recorder.stop() (guarded by _state_lock)
     _capture_target = None       # the app in front when the last capture ended
     _press_during_stop = False   # hold mode: the key went down again meanwhile
@@ -13807,13 +13431,10 @@ class FlowApp:
         )
         self._status_item = None   # NSStatusItem (menu-bar glyph)
         self._hud = None           # _HudController (floating waveform pill; lazy)
-        self._status_line = None   # disabled NSMenuItem showing the state text
-        self._menu = None          # NSMenu (retained so it isn't GC'd)
+        self._menu = None          # the menu-bar NSMenu (retained)
         self._menu_target = None   # _MenuActions instance (retained; action target)
         self._tap_ok = True        # False if Input Monitoring not yet granted
-        self._popover_ctrl = None  # _PopoverController (rich menu-bar popover; lazy)
-        self._last_glyph = None    # most recent state glyph, so the popover can
-                                   # colour its status dot to match the menu bar
+        self._last_glyph = None    # most recent state glyph, for the menu's status line
 
     def apply_hotkey(self, name: str) -> bool:
         """Switch the dictation trigger without restarting the app.
@@ -13849,21 +13470,14 @@ class FlowApp:
 
         if stop_recording:
             self._request_capture(False)
-        # The popover bakes the hotkey chip into its content at build time.
         self._invalidate_popover()
         print(f"[flow] hotkey changed: {old} -> {name} "
               f"(vks={sorted(target_vks)}).", flush=True)
         return True
 
     def _invalidate_popover(self) -> None:
-        """Rebuild the menu-bar popover on its next open (after live config
-        changes whose values are baked into its static content)."""
-        ctrl = getattr(self, "_popover_ctrl", None)
-        if ctrl is not None:
-            try:
-                ctrl.invalidate()
-            except Exception:  # noqa: BLE001
-                pass
+        """The hotkey or the hold/tap mode changed. Nothing to do on the Mac (its
+        menu is refilled each time it opens); the Windows build overrides this."""
 
     def _set_status(self, glyph: str, label: str) -> None:
         """Reflect the dictation state in the menu bar. No-op unless in app mode.
@@ -13890,15 +13504,31 @@ class FlowApp:
         except Exception:  # noqa: BLE001
             pass
 
-    def _hud_apply(self, glyph: str) -> None:
-        """Drive the floating recording HUD from the dictation state glyph. Runs
-        on the MAIN THREAD only (called from _MenuActions.applyStatus_). Builds
-        the HUD lazily and must never raise into the dictation path.
+    def _close_menu_for_typing(self) -> None:
+        """An open menu holds the keyboard, ours included: a ⌘V sent now would go
+        to it and the words would be lost. Worker thread; waits for the menu to
+        be gone (the main thread clears _menu_open), half a second at most."""
+        if not self._menu_open or self._menu_target is None:
+            return
+        try:
+            self._menu_target.performSelectorOnMainThread_withObject_waitUntilDone_(
+                "closeMenu:", None, False)
+            deadline = time.monotonic() + 0.5
+            while self._menu_open and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.05)             # the keyboard goes back to the app in front
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _hud_apply(self, glyph: str, label: str = "") -> None:
+        """Drive the recording pill from the dictation state glyph. Runs on the
+        MAIN THREAD only (called from _MenuActions.applyStatus_). Builds the pill
+        lazily and must never raise into the dictation path.
           🔴 -> listening   ⏳ -> transcribing   anything else -> hidden."""
         if not self.cfg.get("show_hud", True):
             if self._hud is not None:
                 try:
-                    self._hud.hideHud()
+                    self._hud.dismiss()
                 except Exception:  # noqa: BLE001
                     pass
             return
@@ -13907,6 +13537,9 @@ class FlowApp:
                 self._hud = _hud_controller_class().alloc().initWithApp_(self)
             if glyph == "🔴":
                 self._hud.showListening()
+                # _locked too: a clip finishing in the background re-announces
+                # "Listening" without the lock in its label.
+                self._hud.set_hands_free(label.startswith("🔒") or bool(self._locked))
             elif glyph == "⏳":
                 self._hud.showTranscribing()
             else:
@@ -14550,6 +14183,7 @@ class FlowApp:
                     self.show_notice("nothing")
                 return
             _log_transcript_result(text, cfg)
+            self._close_menu_for_typing()
             # Voice undo. A "never mind" phrase retracts the sentence spoken right
             # before it — INLINE, so you can talk, say "actually never mind", and keep
             # going in one breath (only that sentence is dropped from what's typed). If
@@ -16033,43 +15667,11 @@ class FlowApp:
         except Exception as e:  # noqa: BLE001
             print(f"[flow] couldn't open the transcribe window: {e}", flush=True)
 
-    def _show_popover(self) -> None:
-        """Toggle the rich menu-bar popover (LEFT-click of the status glyph).
-        Built lazily. Transient + non-activating, so it never steals focus from
-        the app you're dictating into. Any failure falls back to the classic
-        menu so the app is never uncontrollable. Main-thread only."""
-        try:
-            if self._popover_ctrl is None:
-                self._popover_ctrl = (
-                    _popover_controller_class().alloc().initWithApp_(self))
-            self._popover_ctrl.toggle()
-        except Exception as e:  # noqa: BLE001
-            print(f"[flow] popover failed ({e}); showing the classic menu.",
-                  flush=True)
-            self._popup_menu()
-
-    def _popup_menu(self) -> None:
-        """Pop up the classic NSMenu on demand (control-click / right-click, or as
-        a fallback if the popover ever fails). The menu is built in _run_menubar
-        but deliberately NOT assigned as the status item's menu — assigning it
-        would make macOS auto-open it on every click and swallow the left-click we
-        need for the popover — so we present it manually here. Main-thread only."""
-        try:
-            item, menu = self._status_item, self._menu
-            if item is None or menu is None:
-                return
-            item.popUpStatusItemMenu_(menu)
-        except Exception:  # noqa: BLE001
-            pass
-
     def _run_menubar(self) -> None:
         """Set up the menu-bar status item and run the NSApplication event loop.
-        Blocks until the app is told to quit. Only called in app mode. Every
-        interaction the old Terminal window + .command files gave you lives here:
-        state at a glance (glyph), Teach a Word, Restart, Open Log, Quit."""
+        Blocks until the app is told to quit. Only called in app mode."""
         from Cocoa import (NSApplication, NSApplicationActivationPolicyAccessory,
-                           NSStatusBar, NSVariableStatusItemLength,
-                           NSMenu, NSMenuItem)
+                           NSStatusBar, NSVariableStatusItemLength)
         try:
             # The bold app menu is named after the bundle this process loaded,
             # which is Python's; name it after us.
@@ -16100,71 +15702,17 @@ class FlowApp:
 
         # Initial state: healthy (idle) unless the hotkey tap couldn't be created
         # because Input Monitoring isn't granted to frutflow yet.
-        if self._tap_ok:
-            glyph, label = "🎙️", "● Idle"
-        else:
-            glyph, label = "⚠️", "● Needs Input Monitoring — grant, then Restart"
-
+        # Remembered, so a tap that comes back later clears the warning.
+        glyph = self._last_glyph = "🎙️" if self._tap_ok else "⚠️"
         item = NSStatusBar.systemStatusBar().statusItemWithLength_(
             NSVariableStatusItemLength)
         self._status_item = item
         _show_status_glyph(item, glyph)
+        self._menu = _build_status_menu(self, target)
+        item.setMenu_(self._menu)        # opens on a left and on a right click
 
-        # Route BOTH mouse buttons through our own action so we can decide
-        # popover-vs-menu ourselves (see _MenuActions.statusClicked_). We do NOT
-        # call item.setMenu_(menu) below: assigning a menu makes macOS auto-open
-        # it on every click and swallow the left-click we need for the popover.
-        # If wiring the button fails on very old AppKit, we fall back to the
-        # classic always-a-menu behaviour so the app stays controllable.
-        button_wired = False
-        try:
-            from Cocoa import NSEventMaskLeftMouseUp, NSEventMaskRightMouseUp
-            btn = item.button()
-            if btn is not None:
-                btn.setTarget_(target)
-                btn.setAction_("statusClicked:")
-                btn.sendActionOn_(NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp)
-                button_wired = True
-        except Exception:  # noqa: BLE001
-            button_wired = False
-
-        menu = NSMenu.alloc().init()
-        self._menu = menu
-
-        def _add(title, sel, enabled=True):
-            it = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
-                title, sel, "")
-            if sel is not None:
-                it.setTarget_(target)
-            it.setEnabled_(enabled)
-            menu.addItem_(it)
-            return it
-
-        _add("früt Flow", None, enabled=False)
-        self._status_line = _add(label, None, enabled=False)
-        menu.addItem_(NSMenuItem.separatorItem())
-        _add("History…", "historyWindow:")
-        _add("Transcribe Audio File…", "transcribeFile:")
-        _add("Teach a Word…", "teachWord:")
-        _add("Settings…", "settings:")
-        _add("Welcome / Setup…", "onboardingWindow:")
-        menu.addItem_(NSMenuItem.separatorItem())
-        _add("Restart", "restart:")
-        _add("Open Log", "openLog:")
-        _add("Privacy Settings…", "openPrivacy:")
-        menu.addItem_(NSMenuItem.separatorItem())
-        _add("Quit früt Flow", "quit:")
-        # Only bind the menu directly to the item as a LAST-RESORT fallback: if we
-        # couldn't wire the button's click action above, revert to the classic
-        # always-a-menu behaviour so the app is never uncontrollable. In the
-        # normal path we keep `menu` unassigned and present it manually from
-        # _popup_menu (control/right-click), leaving left-click for the popover.
-        if not button_wired:
-            item.setMenu_(menu)
-
-        # First-run onboarding. The Welcome window is otherwise only reachable
-        # through the control/right-click menu — which a brand-new user has no
-        # reason to discover — and without it nobody walks them through the
+        # First-run onboarding. A brand-new user has no reason to look for the
+        # Setup Assistant in the menus, and without it nobody walks them through the
         # Accessibility grant, so their first dictation silently lands on the
         # clipboard. Auto-show ONCE, and only when a permission is actually
         # missing; a healthy install just records the flag and shows nothing.

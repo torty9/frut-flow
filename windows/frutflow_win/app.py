@@ -509,8 +509,8 @@ class WinFlowApp(flow.FlowApp):
     # FlowApp's event taps, AppKit windows, menu bar and NSWorkspace wake
     # handling. Overridden so an accidental call fails loudly instead of
     # importing AppKit (tests/test_core.py checks nothing else reaches macOS).
-    run = _tap_callback = _lock_tap_callback = _run_menubar = _popup_menu = _mac_only
-    _show_popover = _after_display_only_wake = _needs_onboarding_permissions = _mac_only
+    run = _tap_callback = _lock_tap_callback = _run_menubar = _mac_only
+    _after_display_only_wake = _needs_onboarding_permissions = _mac_only
     _apply_saved_appearance = _show_history_window = _show_settings_window = _mac_only
     _show_transcribe_window = _show_onboarding_window = _mac_only
 
