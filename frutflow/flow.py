@@ -1530,6 +1530,26 @@ def _clear_mlx_cache() -> int:
         return 0
 
 
+_FRAME = SAMPLE_RATE // 100      # 10 ms
+
+
+def _frame_levels_dbfs(audio) -> np.ndarray:
+    """The level of every 10 ms of a clip."""
+    frames = audio[:len(audio) // _FRAME * _FRAME].reshape(-1, _FRAME)
+    return 20.0 * np.log10(np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+                           + 1e-9)
+
+
+def _speech_threshold_dbfs(levels) -> float:
+    """What counts as sound in THIS clip: clearly above its quietest tenth, and
+    within 32 dB of its loudest speech. Exact digital zeros (every recording has
+    ~100 ms of them as the mic comes up) say nothing about the room."""
+    heard = levels[levels > -150.0]
+    if not heard.size:
+        return math.inf
+    return float(max(np.percentile(heard, 10) + 8.0, np.percentile(heard, 97) - 32.0))
+
+
 def _tdt_greedy_decode(model, features, lengths=None, last_token=None, hidden_state=None):
     """parakeet_mlx's ParakeetTDT.decode_greedy, choosing the same tokens with one
     GPU round trip per step instead of three. The library fetches the token, a
@@ -1601,6 +1621,15 @@ class ParakeetTranscriber:
     _CHUNK_THRESHOLD_SECONDS = 120.0   # only chunk clips longer than this
     _CHUNK_DURATION_SECONDS = 120.0    # per-chunk window (matches the library default)
     _CHUNK_OVERLAP_SECONDS = 15.0      # overlap between chunks (the library's default)
+
+    #: Parakeet v2 sometimes goes blank for a whole stretch of clear speech when a
+    #: clip opens with a quarter second or more of silence (one real 30 s clip came
+    #: back with 42 of its 85 words). Seen only on clips well over this length.
+    _LOSS_CHECK_SECONDS = 12.0
+    _LOSS_GAP_SECONDS = 1.5      # no word for this long...
+    _LOSS_GAP_SOUND = 0.35       # ...while this share of it is sound
+    _LEAD_IN_SECONDS = 0.15      # opening silence left for the second try
+    _LOSS_MIN_WORDS = 3          # which must find this many more to be believed
 
     def __init__(self, model_name: str, language: str, *, normalize: bool = True,
                  normalize_peak: float = 0.95, normalize_method: str = "rms",
@@ -1715,12 +1744,8 @@ class ParakeetTranscriber:
         # prompt/hotwords intentionally ignored — Parakeet has no decoder biasing.
         if audio is None or audio.size == 0:
             return ""
-        if self.normalize:
-            audio = normalize_audio(audio, method=self.normalize_method,
-                                    peak=self.normalize_peak,
-                                    rms_dbfs=self.normalize_rms_dbfs)
-        else:
-            audio = np.ascontiguousarray(audio, dtype=np.float32)
+        recorded = audio
+        audio = self._level(audio)
         # Pad very short clips so the model doesn't drop them.
         min_len = int(self._MIN_AUDIO_SECONDS * SAMPLE_RATE)
         if audio.shape[0] < min_len:
@@ -1736,9 +1761,66 @@ class ParakeetTranscriber:
             except Exception as e:  # noqa: BLE001  fall back so a long clip never returns nothing
                 print(f"[flow] long-audio chunking failed ({e}); using whole-clip.",
                       flush=True)
+        result = self._decode(audio)
+        text = (result.text or "").strip()
+        if self._lost_speech(recorded, result):
+            text = self._retry_without_lead_in(recorded, text)
+        return text
+
+    def _level(self, audio: np.ndarray) -> np.ndarray:
+        if not self.normalize:
+            return np.ascontiguousarray(audio, dtype=np.float32)
+        return normalize_audio(audio, method=self.normalize_method,
+                               peak=self.normalize_peak,
+                               rms_dbfs=self.normalize_rms_dbfs)
+
+    def _decode(self, audio: np.ndarray):
         mel = self._get_logmel(self._mx.array(audio), self.model.preprocessor_config)
-        result = self.model.generate(mel)[0]
-        return (result.text or "").strip()
+        return self.model.generate(mel)[0]
+
+    def _lost_speech(self, recorded: np.ndarray, result) -> bool:
+        """Does the timeline of what was heard have a gap that is full of sound?"""
+        if len(recorded) < self._LOSS_CHECK_SECONDS * SAMPLE_RATE:
+            return False
+        try:
+            levels = _frame_levels_dbfs(recorded)
+            sound = levels > _speech_threshold_dbfs(levels)
+            tokens = [t for s in result.sentences for t in s.tokens]
+            ends = [0.0, *(t.end for t in tokens)]
+            starts = [*(t.start for t in tokens), len(recorded) / SAMPLE_RATE]
+            for end, start in zip(ends, starts):
+                gap = sound[int(end * 100):int(start * 100)]
+                if (start - end >= self._LOSS_GAP_SECONDS and gap.size
+                        and gap.mean() >= self._LOSS_GAP_SOUND):
+                    return True
+        except Exception as e:  # noqa: BLE001  a check only: keep the transcript
+            print(f"[flow] couldn't check the transcript for gaps ({e}).", flush=True)
+        return False
+
+    def _retry_without_lead_in(self, recorded: np.ndarray, text: str) -> str:
+        """Decode once more with the opening silence cut short, which brings a lost
+        stretch back. The first transcript stands unless the second has clearly more
+        words: gaps can also be music, a cough or someone else talking. (Always
+        cutting the silence is no alternative. It costs quiet first words, and
+        changes clips that were fine.)"""
+        try:
+            levels = _frame_levels_dbfs(recorded)
+            sound = (levels > _speech_threshold_dbfs(levels)).astype(int)
+            onset = np.flatnonzero(np.convolve(sound, np.ones(5, int), "valid") >= 4)
+            cut = (int(onset[0]) * _FRAME - int(self._LEAD_IN_SECONDS * SAMPLE_RATE)
+                   if onset.size else 0)
+            if cut <= 0:
+                return text
+            again = (self._decode(self._level(recorded[cut:])).text or "").strip()
+            gained = len(again.split()) - len(text.split())
+            kept = gained >= self._LOSS_MIN_WORDS
+            print(f"[flow] speech without words in this clip: decoded again without the "
+                  f"{cut / SAMPLE_RATE:.1f} s before it, {gained:+d} words "
+                  f"({'kept' if kept else 'not used'}).", flush=True)
+            return again if kept else text
+        except Exception as e:  # noqa: BLE001  never lose what the first pass heard
+            print(f"[flow] second decode failed ({e}); keeping the first.", flush=True)
+            return text
 
     def _transcribe_chunked(self, audio: np.ndarray) -> str:
         """Transcribe a long (>~120s) in-memory clip by chunking, because Conformer

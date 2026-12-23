@@ -820,5 +820,94 @@ class FastDecoderTests(unittest.TestCase):
         self.assertEqual(engine.model.decode_greedy, "its own")
 
 
+class LostSpeechTests(unittest.TestCase):
+    """Parakeet can go blank over clear speech: look for it, then decode again."""
+
+    HOT, QUIET = 0.1, 0.0003             # about -23 and -73 dBFS
+
+    def _clip(self, *parts):
+        """(seconds, amplitude) pairs -> noise at those levels. HOT parts get the
+        short breaks between words that real speech has."""
+        rng = np.random.default_rng(1)
+        clip = np.concatenate([
+            (rng.standard_normal(int(s * flow.SAMPLE_RATE)) * level).astype(np.float32)
+            for s, level in parts])
+        word_breaks = np.arange(len(clip)) / flow.SAMPLE_RATE % 1.0 > 0.8
+        clip[word_breaks] *= np.minimum(1.0, self.QUIET / np.repeat(
+            [level for _s, level in parts],
+            [int(s * flow.SAMPLE_RATE) for s, _l in parts])[word_breaks]).astype(np.float32)
+        return clip
+
+    def _engine(self, *results):
+        """Each result is [(word, start, end), ...]; decodes are handed out in turn."""
+        engine = flow.ParakeetTranscriber.__new__(flow.ParakeetTranscriber)
+        engine.normalize, engine.normalize_method = True, "rms"
+        engine.normalize_peak, engine.normalize_rms_dbfs = 0.95, -20.0
+        self.decoded, queue_ = [], list(results)
+
+        def decode(audio):
+            self.decoded.append(len(audio) / flow.SAMPLE_RATE)
+            words = queue_.pop(0)
+            tokens = [types.SimpleNamespace(start=a, end=b) for _w, a, b in words]
+            return types.SimpleNamespace(text=" ".join(w for w, _a, _b in words),
+                                         sentences=[types.SimpleNamespace(tokens=tokens)])
+        engine._decode = decode
+        return engine
+
+    @staticmethod
+    def _spoken(start, end, step=0.5):
+        return [("word", t, t + step) for t in np.arange(start, end, step)]
+
+    def _transcribe(self, engine, clip):
+        with _quiet():
+            return len(engine.transcribe(clip).split())
+
+    def setUp(self):
+        self.speech = self._clip((1.0, self.QUIET), (19.0, self.HOT))
+
+    def test_a_silent_stretch_of_speech_is_decoded_again_without_the_lead_in(self):
+        holed = self._spoken(1, 8) + self._spoken(14, 20)
+        engine = self._engine(holed, self._spoken(0.15, 19.15))
+        self.assertEqual(self._transcribe(engine, self.speech), 38)
+        self.assertAlmostEqual(self.decoded[1], 19.15, delta=0.05)     # 150 ms of silence kept
+
+    def test_the_start_and_the_end_count_too(self):
+        for heard in (self._spoken(6, 20), self._spoken(1, 15), []):
+            engine = self._engine(heard, self._spoken(0, 19))
+            self.assertEqual(self._transcribe(engine, self.speech), 38)
+
+    def test_a_second_decode_without_clearly_more_words_is_not_used(self):
+        holed = self._spoken(1, 8) + self._spoken(14, 20)
+        for again in (holed[2:], holed + holed[:2]):
+            self.assertEqual(self._transcribe(self._engine(holed, again), self.speech), len(holed))
+            self.assertEqual(len(self.decoded), 2)
+
+    def test_complete_transcripts_pauses_and_short_clips_are_decoded_once(self):
+        pause = self._clip((1.0, self.QUIET), (8.0, self.HOT), (5.0, self.QUIET), (6.0, self.HOT))
+        short = self._clip((1.0, self.QUIET), (10.0, self.HOT))
+        for clip, heard in ((self.speech, self._spoken(1, 20)),
+                            (pause, self._spoken(1, 9) + self._spoken(14, 20)),
+                            (short, self._spoken(1, 4))):
+            self.assertEqual(self._transcribe(self._engine(heard), clip), len(heard))
+            self.assertEqual(len(self.decoded), 1)
+
+    def test_without_a_lead_in_there_is_nothing_to_retry(self):
+        clip = self._clip((0.1, self.QUIET), (19.9, self.HOT))
+        self.assertEqual(self._transcribe(self._engine(self._spoken(5, 20)), clip), 30)
+        self.assertEqual(len(self.decoded), 1)
+
+    def test_the_zeros_a_recording_starts_with_are_not_the_room(self):
+        # As one tenth of the clip they would drag "quiet" down to -180 dBFS, and
+        # then the room itself would count as sound.
+        room = self._clip((2.0, self.QUIET), (13.0, self.HOT), (5.0, self.QUIET))
+        room[:int(1.9 * flow.SAMPLE_RATE)] = 0
+        self._transcribe(self._engine(self._spoken(2, 15)), room)
+        self.assertEqual(len(self.decoded), 1)
+
+    def test_a_failing_second_decode_keeps_the_first(self):
+        holed = self._spoken(1, 8) + self._spoken(14, 20)
+        self.assertEqual(self._transcribe(self._engine(holed), self.speech), len(holed))
+
+
 if __name__ == "__main__":
     unittest.main()
