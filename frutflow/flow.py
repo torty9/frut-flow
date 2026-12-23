@@ -4550,7 +4550,7 @@ def _get_local_repairer(repo_id: str) -> "_LocalRepairer":
         return _LOCAL_REPAIRER
 
 
-_SPLIT_NUMBER_RE = re.compile(r"\d[.,:]\s+\d")
+_SPLIT_NUMBER_RE = re.compile(r"(?<!\d)(\d+[.,:])\s+(?=(\d+))")
 
 
 def _repair_output_ok(src: str, out: str, known_terms=()) -> bool:
@@ -4562,8 +4562,8 @@ def _repair_output_ok(src: str, out: str, known_terms=()) -> bool:
         return False
     if not _facts_ok(src, out, known_terms)[0]:
         return False             # a number, a negation or a name changed
-    if _SPLIT_NUMBER_RE.search(out) and not _SPLIT_NUMBER_RE.search(src):
-        return False             # "3.5" -> "3. 5": the same digits, not the same number
+    if any(a + b in src and a + b not in out for a, b in _SPLIT_NUMBER_RE.findall(out)):
+        return False             # "3.5" -> "3. 5"; "40 50" -> "40, 50" is a list
     li, lo = len(src), len(out)
     if lo < 0.6 * li or lo > 1.5 * li + 40:
         return False

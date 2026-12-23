@@ -1433,5 +1433,18 @@ class StatusAfterAWarmupTests(IdleWarmupTests):
             self.assertTrue(_wait(lambda: app.statuses[-1:] == ["🎙️"]), app.statuses)
 
 
+class NumberListsTests(unittest.TestCase):
+    def test_a_list_that_gets_its_commas_is_accepted(self):
+        for src, out in (("we sold 40 50 and 60 boxes this week", "We sold 40, 50, and 60 boxes this week."),
+                         ("call me at 9 10 or 11 tomorrow", "Call me at 9, 10, or 11 tomorrow.")):
+            self.assertTrue(flow._repair_output_ok(src, out), out)
+
+    def test_split_numbers_are_still_refused(self):
+        for src, out in (("it weighs 3.5 kilos in total", "It weighs 3. 5 kilos in total."),
+                         ("we sold 1,200 units last week", "We sold 1, 200 units last week."),
+                         ("meet me at 3:30 pm today", "Meet me at 3: 30 pm today.")):
+            self.assertFalse(flow._repair_output_ok(src, out), out)
+
+
 if __name__ == "__main__":
     unittest.main()
