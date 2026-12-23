@@ -253,7 +253,7 @@ CHANNELS = 1
 
 DEFAULT_CONFIG = {
     # --- activation ---
-    "hotkey": "alt_r",           # push-to-talk key. Use Settings > Dictation
+    "hotkey": "alt_r",           # push-to-talk key. Use Settings > General
                                  # > Change and press any single key, or edit
                                  # JSON with a modifier name ("alt", "cmd",
                                  # "ctrl", "shift", "cmd_r") or vk:N.
@@ -429,7 +429,7 @@ DEFAULT_CONFIG = {
 
     # --- per-app profiles ---
     "app_profiles": [],          # settings that switch by themselves with the app you
-                                 # dictate into (Settings ▸ Apps). Each entry names an
+                                 # dictate into (Settings ▸ Writing). Each entry names an
                                  # app and what changes there, e.g.
                                  #   {"app": "Mail", "bundle_id": "com.apple.mail",
                                  #    "style": "email"}
@@ -550,7 +550,7 @@ _PROFILE_OVERRIDE_KEYS = (
 )
 _MAX_APP_PROFILES = 40
 _BUNDLE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-_]{0,159}")
-# How Settings ▸ Apps names an override it has no control for (config.json only).
+# How Settings ▸ Writing names an override it has no control for (config.json only).
 _PROFILE_KEY_LABELS = {
     "cleanup": "cleanup", "insert_method": "insert", "auto_space": "leading space",
     "restore_clipboard": "restore clipboard", "fuzzy_correct": "name repair",
@@ -603,7 +603,8 @@ _VK_LABELS = {
     30: "]", 31: "O", 32: "U", 33: "[", 34: "I", 35: "P", 36: "Return",
     37: "L", 38: "J", 39: "'", 40: "K", 41: ";", 42: "\\", 43: ",",
     44: "/", 45: "N", 46: "M", 47: ".", 48: "Tab", 49: "Space",
-    50: "`", 51: "Delete", 52: "Return", 53: "Escape", 65: ".",
+    50: "`", 51: "Delete", 52: "Return", 53: "Escape", 57: "Caps Lock",
+    63: "Fn", 65: ".",
     67: "*", 69: "+", 71: "Clear", 75: "/", 76: "Enter", 78: "-",
     81: "=", 82: "0", 83: "1", 84: "2", 85: "3", 86: "4", 87: "5",
     88: "6", 89: "7", 91: "8", 92: "9", 96: "F5", 97: "F6",
@@ -2439,6 +2440,40 @@ def update_correction(old_heard: str, heard: str, correct: str, *,
     return True
 
 
+def delete_correction(heard: str) -> "dict | None":
+    """Remove one saved correction and what is kept about it. Returns what was
+    removed, for restore_correction, or None when it isn't saved."""
+    with _PERSONALIZATION_LOCK:
+        corr = _load_corrections_for_update()
+        if heard not in corr:
+            return None
+        gone = {"heard": heard, "correct": corr.pop(heard), "example": None}
+        _write_private_json(CORRECTIONS_PATH, corr, indent=2)
+        raw_ex, ok = _read_json_for_update(CORRECTION_EXAMPLES_PATH, {})
+        if ok:
+            examples = _sanitize_correction_examples(raw_ex)
+            gone["example"] = examples.pop(heard, None)
+            _write_private_json(CORRECTION_EXAMPLES_PATH, examples, indent=2)
+    return gone
+
+
+def restore_correction(gone: dict) -> None:
+    """Undo delete_correction. A correction taught for the same word since then
+    is newer and stays."""
+    heard = gone["heard"]
+    with _PERSONALIZATION_LOCK:
+        corr = _load_corrections_for_update()
+        if any(k.casefold() == heard.casefold() for k in corr):
+            return
+        corr[heard] = gone["correct"]
+        _write_private_json(CORRECTIONS_PATH, corr, indent=2)
+        raw_ex, ok = _read_json_for_update(CORRECTION_EXAMPLES_PATH, {})
+        if ok and gone.get("example"):
+            examples = _sanitize_correction_examples(raw_ex)
+            examples[heard] = gone["example"]
+            _write_private_json(CORRECTION_EXAMPLES_PATH, examples, indent=2)
+
+
 # --- technical literals ------------------------------------------------------
 # URLs, e-mail addresses, paths, identifiers and `code` are copied, not spoken
 # prose: rewriting part of "https://vercel.com/versal" or "user_versal" changes
@@ -3306,7 +3341,7 @@ def effective_config(cfg: dict, app_name: "str | None",
     return {**cfg, **overrides}, prof
 
 
-# The style Settings ▸ Apps pre-selects when you add one of these apps — a
+# The style Settings ▸ Writing pre-selects when you add one of these apps — a
 # starting point you can change, never applied on its own.
 _SUGGESTED_APP_STYLES = {
     "email": ("com.apple.mail", "com.microsoft.outlook", "com.readdle.smartemail",
@@ -10235,86 +10270,65 @@ def _prompt_permission(key):
 
 
 def _settings_controller_class():
-    """Lazily build the Settings window controller: a sidebar (General / Dictation
-    / Model / Apps / Corrections / Privacy / Help) beside a content column whose
-    pane scrolls under a fixed pane title. Native controls (NSSwitch /
-    NSSegmentedControl / NSSlider / NSPopUpButton) sit in grouped containers
-    whose rows are as tall as their content. Deferred AppKit import so CLI paths
-    never load Cocoa. Mirrors the History / Transcribe controller patterns."""
+    """Lazily build the Settings window controller: a native source-list sidebar
+    beside one scrolling pane of grouped rows, laid out top-down like System
+    Settings. A pane is built from the live settings every time it is shown, so
+    it can't disagree with a change made elsewhere (the menu's Writing Style, a
+    word taught from History). Deferred AppKit import so CLI paths never load
+    Cocoa."""
     global _SETTINGS_CTRL_CLASS
     if _SETTINGS_CTRL_CLASS is not None:
         return _SETTINGS_CTRL_CLASS
     import objc
     from Cocoa import (
-        NSObject, NSView, NSWindow, NSScrollView, NSTextField, NSButton,
-        NSSwitch, NSSlider, NSSegmentedControl, NSPopUpButton,
-        NSImageView, NSAlert, NSApplication, NSEvent,
-        NSApplicationActivationPolicyRegular,
+        NSObject, NSView, NSWindow, NSScrollView, NSTextField, NSButton, NSBox,
+        NSSwitch, NSSegmentedControl, NSPopUpButton, NSSearchField, NSColor,
+        NSImage, NSImageView, NSAlert, NSApplication, NSEvent, NSControl,
+        NSTableView, NSTableColumn, NSTableCellView, NSIndexSet,
+        NSSplitViewController, NSSplitViewItem, NSViewController, NSToolbar,
+        NSPopover, NSMenu, NSMenuItem, NSOpenPanel, NSWorkspace, NSUndoManager,
+        NSProgressIndicator, NSApplicationActivationPolicyRegular,
         NSMakeRect, NSMakeSize, NSMakePoint, NSOperationQueue, NSTimer,
-        NSWindowStyleMaskTitled, NSWindowStyleMaskClosable,
-        NSWindowStyleMaskMiniaturizable,
+        NSNotificationCenter, NSRunLoop, NSDefaultRunLoopMode,
+        NSEventTrackingRunLoopMode, NSWindowStyleMaskTitled, NSWindowStyleMaskClosable,
+        NSWindowStyleMaskResizable, NSWindowStyleMaskFullSizeContentView,
         NSBackingStoreBuffered, NSViewWidthSizable, NSViewHeightSizable,
-        NSViewMinYMargin, NSTextAlignmentRight,
+        NSTextAlignmentRight, NSTextAlignmentCenter,
     )
-    # Control-state / segment-tracking constants (raw values are stable if a
-    # given pyobjc build doesn't export the names).
-    try:
-        from Cocoa import (
-            NSControlStateValueOn as _ON, NSControlStateValueOff as _OFF,
-            NSSegmentSwitchTrackingSelectOne as _SELECT_ONE,
-        )
-    except ImportError:  # pragma: no cover
-        _ON, _OFF, _SELECT_ONE = 1, 0, 0
+    # Raw values are stable if a given pyobjc build doesn't export the names.
+    _ON, _OFF, _SELECT_ONE = 1, 0, 0
+    _MINI = 2                            # NSControlSizeMini
+    _TAIL = 4                            # NSLineBreakByTruncatingTail
 
     G = _glass()
 
-    # A flipped document view so panes lay out TOP-DOWN (AppKit's origin is
-    # bottom-left). One tiny subclass, built once and cached on the module.
-    global _SETTINGS_FLIPPED_CLASS
-    try:
-        _flipped_cls = _SETTINGS_FLIPPED_CLASS
-    except NameError:
-        _flipped_cls = None
-    if _flipped_cls is None:
-        class _FlippedPane(NSView):
-            def isFlipped(self):
-                return True
-        _flipped_cls = _FlippedPane
-        _SETTINGS_FLIPPED_CLASS = _FlippedPane
+    class _FlippedPane(NSView):
+        """AppKit's origin is bottom-left; panes and cards lay out TOP-DOWN."""
+        def isFlipped(self):
+            return True
 
-    # --- palette: the shared tokens. All dynamic, so every pane re-themes live:
-    # text colours adapt at their setTextColor_ sites, layer colours go through
-    # _paint (inside G.fill / G.card) and re-resolve on a theme switch. -----------
-    ACCENT_TXT = G.ACCENT_TXT            # lime as TEXT/glyph (darkens on light)
-    TITLE_COL = G.TEXT_1
-    SUB_COL = G.TEXT_2
-    SECTION_COL = G.white(0.40)
-
-    WIN_W, WIN_H = 600.0, 500.0
-    SIDEBAR_W = 184.0
-    PANE_W = WIN_W - SIDEBAR_W           # the content column
-    PAD = 20.0
-    CONTENT_W = PANE_W - PAD * 2
-    TOP = 44.0                           # clears the traffic lights
-    HEADER_H = 66.0                      # fixed pane title; panes scroll beneath it
-    PANE_TOP = 13.0                      # so a pane's first card is 20pt under it
-    PANE_BOTTOM = 16.0                   # below a pane's last card
-    ROW_PAD_X, ROW_PAD_Y = 14.0, 11.0    # a card's inner padding
+    WIN_W, WIN_H = 700.0, 560.0
+    SIDEBAR_W = 190.0
+    PAD = 20.0                           # around the cards
+    PANE_TOP, PANE_BOTTOM = 12.0, 20.0
+    ROW_PAD_X, ROW_PAD_Y = 12.0, 10.0    # a card's inner padding
     SECTION_GAP = 20.0
+    ICON_W = 24.0
     # A frame-placed label draws its text 2pt inside its frame; start those this
     # much early so the glyphs sit on the padding line, flush with the hairlines.
     BEARING = 2.0
-    TABS = ("General", "Dictation", "Model", "Apps", "Corrections", "Privacy", "Help")
-    TAB_SYMBOLS = {
-        "General": "gearshape", "Dictation": "mic", "Model": "brain.head.profile",
-        "Apps": "square.grid.2x2", "Corrections": "graduationcap",
-        "Privacy": "lock", "Help": "doc.text",
+    PANE_NAMES = ("General", "Writing", "Dictionary", "Privacy", "Advanced")
+    PANE_SYMBOLS = {
+        "General": "gearshape", "Writing": "text.badge.checkmark",
+        "Dictionary": "character.book.closed", "Privacy": "hand.raised",
+        "Advanced": "slider.horizontal.3",
     }
-    STYLE_ORDER = ("verbatim", "polish", "email", "message", "notes")
+    SEARCH_FROM = 9                      # words before a search field is worth it
+
     EVENT_MASK_KEY_DOWN = 1 << 10
     EVENT_MASK_FLAGS_CHANGED = 1 << 12
     EVENT_FLAGS_CHANGED = 12             # NSEventTypeFlagsChanged
-    # Hotkey capture: which modifier is down, from an event's modifierFlags.
+    # Key capture: which modifier is down, from an event's modifierFlags.
     # The device-dependent low bits (IOLLEvent.h) tell the two sides apart.
     _FAMILY_BITS = {55: 1 << 20, 54: 1 << 20, 56: 1 << 17, 60: 1 << 17,
                     59: 1 << 18, 62: 1 << 18, 58: 1 << 19, 61: 1 << 19,
@@ -10326,11 +10340,6 @@ def _settings_controller_class():
     # Bound alone, these keys open the mic during everyday shortcuts: ask first.
     CONFIRM_HOTKEYS = frozenset(("cmd_l", "cmd_r", "shift_l", "shift_r",
                                  "ctrl_l", "ctrl_r"))
-    # A language set in config.json beyond the three the segment offers.
-    LANG_NAMES = {"de": "Deutsch", "fr": "Français", "it": "Italiano",
-                  "pt": "Português", "nl": "Nederlands", "pl": "Polski",
-                  "sv": "Svenska", "da": "Dansk", "fi": "Suomi",
-                  "ru": "Русский", "uk": "Українська", "cs": "Čeština"}
 
     def _modifier_is_down(vk, flags):
         """True/False for a modifier key's state in `flags`; None for a key
@@ -10348,97 +10357,294 @@ def _settings_controller_class():
     PK_V2 = "mlx-community/parakeet-tdt-0.6b-v2"
     PK_V3 = "mlx-community/parakeet-tdt-0.6b-v3"
 
-    URL_MIC = ("x-apple.systempreferences:com.apple.preference.security"
-               "?Privacy_Microphone")
-    URL_AX = ("x-apple.systempreferences:com.apple.preference.security"
-              "?Privacy_Accessibility")
-    URL_INPUT = ("x-apple.systempreferences:com.apple.preference.security"
-                 "?Privacy_ListenEvent")
+    _PRIVACY_URL = "x-apple.systempreferences:com.apple.preference.security?"
 
-    # One sidebar row: glyph + label, with a NEUTRAL fill when selected — a
-    # macOS sidebar keeps the accent for rows that are themselves an accent
-    # affordance. A plain NSView subclass retained as a subview, messaging the
-    # controller through a stored selector: no closure target that could be GC'd.
-    class _SidebarRow(NSView):
-        @objc.python_method
-        def configure(self, controller, index, fill, glyph, label):
-            self._ctl = controller
-            self._index = int(index)
-            self._fill, self._glyph, self._label = fill, glyph, label
-            return self
+    # ---- choices: (value saved, what the control shows, what it does). The last
+    # one is the line under the row's title, and follows the current choice. ----
+    MODES = (
+        ("hold", "Hold", "Hold the key while you speak. Let go to insert the text."),
+        ("toggle", "Tap", "Tap the key to start. Tap it again to stop and insert "
+                          "the text."),
+    )
+    # A language set in the settings file beyond the three offered here.
+    LANG_NAMES = {"de": "Deutsch", "fr": "Français", "it": "Italiano",
+                  "pt": "Português", "nl": "Nederlands", "pl": "Polski",
+                  "sv": "Svenska", "da": "Dansk", "fi": "Suomi",
+                  "ru": "Русский", "uk": "Українська", "cs": "Čeština"}
+    LANGUAGES = (
+        ("en", "English", "The most accurate choice if you only speak English."),
+        ("es", "Español", "For dictating in Spanish."),
+        ("auto", "Automatic", "Works out which language you speak each time."),
+    )
+    THEMES = (("system", "Automatic", ""), ("light", "Light", ""),
+              ("dark", "Dark", ""))
+    # Light and Full are both cleanup "local" (the on-device model);
+    # local_repair_strength says how far that model may go.
+    CLEANUPS = (
+        ("none", "Off", "Leaves the text exactly as it was heard."),
+        ("basic", "Basic", "Removes “um” and “uh”, and types the punctuation "
+                           "you say."),
+        ("light", "Light", "Fixes grammar and punctuation, and keeps your wording."),
+        ("full", "Full", "Also smooths phrasing, so it may reword now and then."),
+    )
+    STYLES = tuple((s, STYLE_LABELS[s], what) for s, what in (
+        ("verbatim", "Your words, the way you said them."),
+        ("polish", "Drops false starts and repeated words, and fixes grammar."),
+        ("email", "Laid out as an email: greeting, short paragraphs, sign-off."),
+        ("message", "Like Polish, for chat: no period at the end."),
+        ("notes", "Condenses what you say into bullet points."),
+    ))
+    STYLE_ORDER = tuple(s[0] for s in STYLES)
+    ENGINES = (
+        ("parakeet", "Parakeet", "Fast and accurate. Recommended."),
+        ("local", "Whisper", "Slower. Worth a try if Parakeet mishears you."),
+    )
+    MODELS = (
+        ("v2", "English Only", "Most accurate. Sets Language to English."),
+        ("v3", "25 Languages", "Slightly less exact in English."),
+    )
+    # All three saved values, or a "clipboard" user would see "Pasting"
+    # selected — one click from silently overwriting their setting.
+    INSERTS = (
+        ("paste", "Pasting", "Fast, and right for almost every app."),
+        ("type", "Typing", "Slower. For the few apps that block pasting."),
+        ("clipboard", "Copying Only", "You press ⌘V to put the text in."),
+    )
+    LIMITS = (30, 60, 120, 180, 300, 600)      # seconds
 
-        def tag(self):
-            # Override NSView.tag so sender.tag() works from the action.
-            try:
-                return self._index
-            except AttributeError:
-                return -1
+    # ---- what the ⓘ buttons say: a title, then paragraphs. A (term, text) pair
+    # is a paragraph that starts with the term in bold. ---------------------------
+    INFO = {
+        "key": ("Dictation key", (
+            "Works in every app. Right Option is a good choice because almost "
+            "nothing else uses it.",
+            "Click Change, then press and release one key on its own. Command, "
+            "Shift and Control work too, but they are part of everyday "
+            "shortcuts, so früt Flow asks first.")),
+        "mode": ("Hold or tap", (
+            ("Hold", "is best for a sentence or two."),
+            ("Tap", "is easier for long dictations, because your hand is free."),
+            ("Both", "While holding, press ` to keep recording after you let go. "
+                     "Press ` again to stop."))),
+        "language": ("Language", (
+            "früt Flow has two speech models: one made for English, and one that "
+            "understands about 25 languages. Choosing a language here picks the "
+            "right one for you.",
+            "Switching between them needs a restart.")),
+        "login": ("Open at login", (
+            "früt Flow starts by itself after you log in, so your dictation key "
+            "just works.",
+            "The installer sets this up. It can't be changed here.")),
+        "cleanup": ("Clean up", (
+            ("Off", "keeps the text as it was heard. Words in your Dictionary "
+                    "are still corrected."),
+            ("Basic", "removes fillers, fixes spacing and capitals, and turns "
+                      "spoken punctuation into marks: “new paragraph”, “question "
+                      "mark”, “quote … end quote”."),
+            ("Light", "also fixes grammar, punctuation and sound-alikes such as "
+                      "their and there. It never adds, drops or swaps any other "
+                      "word."),
+            ("Full", "lets the writing model correct more freely, so it rewords "
+                     "a phrase now and then."),
+            "Light and Full use a small writing model that runs on this Mac. It "
+            "is downloaded once, about 0.9 GB.")),
+        "style": ("Writing style", (
+            ("Verbatim", "types your words as spoken."),
+            ("Polish", "drops false starts and repeats: “I'll, I'll send it” "
+                       "becomes “I'll send it”."),
+            ("Email", "lays it out with a greeting, short paragraphs and a "
+                      "sign-off, using only what you said."),
+            ("Message", "is Polish without the closing period."),
+            ("Notes", "condenses what you say into bullets."),
+            "Every rewrite is checked before it is typed. If it answered you, or "
+            "added or dropped a name or a number, you get your exact words "
+            "instead. History keeps the words as you said them.")),
+        "apps": ("Styles for different apps", (
+            "früt Flow switches by itself when you dictate in one of these apps: "
+            "Email in Mail, Message in Slack, Notes in Obsidian.",
+            "An app can also skip History, or insert text its own way. Those "
+            "options live in the settings file; the README explains them.")),
+        "names": ("Match names on screen", (
+            "früt Flow looks at the text field you're typing in and the window's "
+            "title, and spells names the way they appear there. “Versal” becomes "
+            "“Vercel” when Vercel is in the email you're answering.",
+            "Only words that aren't real words are replaced. The text is read for "
+            "that one dictation and never stored.")),
+        "learn": ("Learn from my corrections", (
+            "Fix a word right after früt Flow types it, and it gets that word "
+            "right next time. What it learns is added to the list below and "
+            "stays on this Mac.",)),
+        "words": ("Words", (
+            "früt Flow swaps these every time, in every app.",
+            "The app and the example help the writing model use the word "
+            "correctly.")),
+        "ax": ("Accessibility", (
+            "macOS asks for this before an app may type into other apps. Without "
+            "it, früt Flow copies your text and you press ⌘V.",)),
+        "input": ("Input Monitoring", (
+            "macOS asks for this before an app may notice a key while you work "
+            "in another app. früt Flow uses it for your dictation key.",)),
+        "history": ("Save history", (
+            f"Your last {HISTORY_CAP} dictations stay on this Mac, so you can "
+            "find and copy one again. Turn it off and new ones aren't saved.",
+            "The time you saved is counted either way.")),
+        "engine": ("Speech engine", (
+            "The part that turns speech into text. Both run on this Mac, so your "
+            "voice never leaves it.",
+            ("Parakeet", "uses the graphics chip and is much faster."),
+            ("Whisper", "uses the processor. früt Flow also switches to it by "
+                        "itself if Parakeet can't start."))),
+        "model": ("Speech model", (
+            "Language in General chooses this for you. Change it here only to "
+            "use the 25-language model for English as well.",)),
+        "boost": ("Boost quiet speech", (
+            "Evens out the volume before the speech is recognized, so a whisper "
+            "is heard clearly. Leave it on unless your microphone is already very "
+            "loud.",)),
+        "limit": ("Stop recording after", (
+            "A safety stop, so a stuck key can't record forever. Whatever was "
+            "said up to then is still inserted.",)),
+    }
 
-        @objc.python_method
-        def set_selected(self, on):
-            try:
-                self._fill.setHidden_(not on)
-                self._glyph.setContentTintColor_(G.white(0.85) if on else G.ICON)
-                self._label.setTextColor_(G.TEXT_1 if on else G.white(0.80))
-            except Exception:  # noqa: BLE001
-                pass
+    def _with_current(choices, value, label, what):
+        """`choices`, plus the saved value when it isn't one of them: shown as
+        something else, one click would silently overwrite it."""
+        if any(c[0] == value for c in choices):
+            return choices
+        return choices + ((value, label, what),)
 
-        def mouseDownCanMoveWindow(self):
-            return False        # a click selects; it must not drag the window
+    def _short(text, n):
+        return text if len(text) <= n else text[:n - 1].rstrip() + "…"
 
-        def acceptsFirstMouse_(self, _ev):
-            return True
-
-        def mouseDown_(self, _ev):
-            # Sidebars select on mouse-DOWN, like a source list.
-            try:
-                self._ctl.performSelector_withObject_("sidebarClicked:", self)
-            except Exception:  # noqa: BLE001
-                pass
+    def _duration(sec):
+        m, s = divmod(int(sec), 60)
+        parts = []
+        if m:
+            parts.append("1 minute" if m == 1 else f"{m} minutes")
+        if s:
+            parts.append(f"{s} seconds")
+        return " ".join(parts)
 
     class _Card:
-        """A grouped container being filled top-down. Plain Python bookkeeping:
-        the (flipped) card view, the running y, and how many rows it holds."""
+        """A grouped container being filled top-down. Plain Python bookkeeping."""
 
-        def __init__(self, view):
-            self.view = view
+        def __init__(self, box, view, width):
+            self.box, self.view, self.width = box, view, width
             self.y = 0.0
             self.rows = 0
 
+    class _Row:
+        """What _row placed, for the rows whose explanation changes in place."""
+
+        def __init__(self, mid, x, w, title, sub, info):
+            self.mid, self.x, self.w = mid, x, w
+            self.title, self.sub, self.info = title, sub, info
+
+    class _WordTable(NSTableView):
+        """The word list: Return edits and Delete deletes the selected row."""
+
+        def keyDown_(self, event):
+            key = str(event.charactersIgnoringModifiers() or "")
+            if self.selectedRow() >= 0 and key in ("\r", "\x03"):
+                self.delegate().editWord_(None)
+            elif self.selectedRow() >= 0 and key in ("\x7f", "\uf728"):
+                self.delegate().deleteWord_(None)
+            else:
+                objc.super(_WordTable, self).keyDown_(event)
+
+    class _WordCell(NSTableCellView):
+        """One word: “heard → correct”, a short second line, Edit and Delete."""
+
+        @objc.python_method
+        def fill(self, controller):
+            words = NSTextField.labelWithString_("")
+            note = NSTextField.labelWithString_("")
+            note.setFont_(G.font(G.CAPTION))
+            note.setTextColor_(G.TEXT_2)
+            trash = G.icon_button("trash", "Delete", controller, "deleteWord:")
+            edit = G.icon_button("pencil", "Edit", controller, "editWord:")
+            note.setLineBreakMode_(_TAIL)
+            line = NSBox.alloc().init()
+            line.setBoxType_(2)                  # NSBoxSeparator
+            for v in (words, note, edit, trash, line):
+                self.addSubview_(v)
+            self.setTextField_(words)
+            self._note, self._edit, self._trash = note, edit, trash
+            self._line = line
+            return self
+
+        @objc.python_method
+        def show_word(self, row, text, note, width, first):
+            self.textField().setAttributedStringValue_(text)
+            self._note.setStringValue_(note)
+            self._note.setHidden_(not note)
+            h = 44.0 if note else 36.0
+            line, cap = G.LINE_H[G.BODY], G.LINE_H[G.CAPTION]
+            right = width - 6.0
+            self._trash.setFrameOrigin_(NSMakePoint(right - 24, (h - 24) / 2))
+            self._edit.setFrameOrigin_(NSMakePoint(right - 52, (h - 24) / 2))
+            w = right - 60.0 - ROW_PAD_X + 2 * BEARING
+            y = (h - line - ((cap + 2) if note else 0)) / 2.0
+            self.textField().setFrame_(NSMakeRect(
+                ROW_PAD_X - BEARING, y + ((cap + 2) if note else 0), w, line))
+            self._note.setFrame_(NSMakeRect(ROW_PAD_X - BEARING, y, w, cap))
+            self._line.setFrame_(NSMakeRect(ROW_PAD_X, h - 1, width - 2 * ROW_PAD_X, 1))
+            self._line.setHidden_(first)
+            self.setToolTip_(f"{row['heard']} → {row['correct']}"
+                             + (f"\n{note}" if note else ""))
+            for btn, verb in ((self._edit, "Edit"), (self._trash, "Delete")):
+                btn.setAccessibilityLabel_(f"{verb} {row['heard']}")
+
     class _SettingsController(NSObject):
+        # The panes, in sidebar order; show_pane() takes one of these names.
+        PANES = PANE_NAMES
+
         def initWithApp_(self, app):
             self = objc.super(_SettingsController, self).init()
             if self is None:
                 return None
             self._app = app
-            self._tab = "General"
-            self._panes = {}            # name -> flipped pane view
-            self._switch_meta = {}      # tag -> (cfg_key, apply_name_or_None)
-            self._seg_meta = {}         # tag -> (values, cfg_key_or_None, apply_name_or_None)
-            self._perm_rows = {}        # key -> {"pill":btn, "url":str, "tag":int}
-            self._perm_tag_to_key = {}  # button tag -> perm key
-            self._correction_edit_rows = {}
-            self._profile_rows = {}     # control tag -> index into app_profiles
-            self._addable_apps = []     # [(name, bundle_id)] behind the "Add app" menu
-            self._maxrec_label = None
-            self._maxrec_slider = None
-            self._perm_timer = None
+            self._tab = PANE_NAMES[0]        # stays while the app runs
             self._next_tag = 100
-            self._hotkey_value_label = None
-            self._hotkey_change_button = None
+            self._undo = NSUndoManager.alloc().init()
+            self._perm_timer = None
+            self._perm_state = None
+            self._info_popover = None
             self._hotkey_capture_monitor = None
-            self._pkmodel_seg = None    # the v2/v3 segment; apply_language flips it
-            self._lang_seg = None       # the language segment; apply_pkmodel flips it
-            self._model_note = None     # the Model pane's "takes effect after Restart" line
-            self._config_alert_shown = False   # config.json unreadable: told once
             self._hotkey_pending_vk = None     # a modifier pressed while listening
+            self._config_alert_shown = False   # settings file unreadable: told once
             self._touched = set()              # restart-bound keys changed here
             self._running = self._running_engine()
+            self._login_on = self._agent_loaded()
             self._cleanup_state = None         # (text, failed) while preparing
             self._cleanup_thread = None
-            self._cleanup_views = {}           # pane name -> (label, retry)
+            self._banner = None
+            self._forget_pane()
             self._build()
             return self
+
+        @objc.python_method
+        def _forget_pane(self):
+            """Drop everything that belongs to the pane on screen; the next one
+            starts empty, so these tables never grow."""
+            self._body = _FlippedPane.alloc().initWithFrame_(
+                NSMakeRect(0, 0, WIN_W - SIDEBAR_W, 10))
+            self._y = 0.0
+            self._switch_meta = {}      # tag -> (cfg_key or None, apply_name or None)
+            self._choice_meta = {}      # tag -> (choices, cfg_key, apply_name)
+            self._choice_rows = {}      # tag -> _Row whose line follows the choice
+            self._perm_rows = {}        # key -> {"on", "button", "url"}
+            self._perm_tag_to_key = {}  # button tag -> perm key
+            self._profile_rows = {}     # control tag -> index into app_profiles
+            self._hotkey_row = None
+            self._hotkey_value_label = None
+            self._hotkey_change_button = None
+            self._word_table = None
+            self._word_search = None
+            self._word_note = None
+            self._word_empty = None
+            self._words = []            # the rows the word list shows
+            self._fill = None           # (card, footer) of the word list
 
         # ---- tiny pure-Python helpers ------------------------------------
         @objc.python_method
@@ -10488,9 +10694,9 @@ def _settings_controller_class():
                 json.loads(raw)
             except ValueError as e:
                 line = getattr(e, "lineno", None)
-                where = f" (line {line})" if line else ""
-                return (f"It isn't valid JSON{where} — a hand edit with a "
-                        "stray comma, say.", True)
+                where = f" on line {line}" if line else ""
+                return (f"There is a mistake in {CONFIG_PATH.name}{where}, such as "
+                        "a stray comma from editing it by hand.", True)
             return ("It couldn't be written.", False)
 
         @objc.python_method
@@ -10503,17 +10709,18 @@ def _settings_controller_class():
             reason, can_reset = self._config_problem()
             alert = NSAlert.alloc().init()
             alert.setMessageText_(
-                "config.json can't be read, so changes won't be kept" if can_reset
-                else "config.json can't be saved, so changes won't be kept")
+                "Your settings file can't be read, so changes won't be kept"
+                if can_reset else
+                "Your settings file can't be saved, so changes won't be kept")
             info = (f"{reason} What you change here works until früt Flow "
                     "quits, then goes back.")
             if can_reset:
-                info += (" Reset keeps a copy of the broken file next to it and "
-                         "writes the defaults plus your current settings.")
+                info += (" Reset keeps a copy of the damaged file and writes a new "
+                         "one with your current settings.")
             alert.setInformativeText_(info)
             choices = []
             if can_reset:
-                alert.addButtonWithTitle_("Reset It")
+                alert.addButtonWithTitle_("Reset")
                 choices.append("reset")
             alert.addButtonWithTitle_("Show in Finder")
             choices.append("finder")
@@ -10545,7 +10752,7 @@ def _settings_controller_class():
                                     indent=2)
             except Exception as e:  # noqa: BLE001
                 alert = NSAlert.alloc().init()
-                alert.setMessageText_("Couldn't reset config.json")
+                alert.setMessageText_("Couldn't reset the settings file")
                 alert.setInformativeText_(str(e))
                 alert.addButtonWithTitle_("OK")
                 alert.runModal()
@@ -10555,198 +10762,340 @@ def _settings_controller_class():
             self._config_alert_shown = False
             return True
 
-        # ---- window construction -----------------------------------------
+        @objc.python_method
+        def _announce(self, text):
+            """Have VoiceOver say something that changed away from its cursor."""
+            try:
+                from Cocoa import (NSAccessibilityPostNotificationWithUserInfo,
+                                   NSAccessibilityAnnouncementRequestedNotification,
+                                   NSAccessibilityAnnouncementKey)
+                NSAccessibilityPostNotificationWithUserInfo(
+                    NSApplication.sharedApplication(),
+                    NSAccessibilityAnnouncementRequestedNotification,
+                    {NSAccessibilityAnnouncementKey: text})
+            except Exception:  # noqa: BLE001
+                pass
+
+        # ---- window ------------------------------------------------------
         @objc.python_method
         def _build(self):
+            # Not miniaturizable: macOS dims the yellow and green buttons of a
+            # settings window. Its height can be dragged, for a long word list.
             style = (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
-                     | NSWindowStyleMaskMiniaturizable)
+                     | NSWindowStyleMaskResizable
+                     | NSWindowStyleMaskFullSizeContentView)
             win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
                 NSMakeRect(0, 0, WIN_W, WIN_H), style, NSBackingStoreBuffered, False)
-            win.setTitle_("Settings — früt Flow")
             win.setReleasedWhenClosed_(False)
             win.setDelegate_(self)
-            G.dress_window(win)
-            frame = win.contentView().frame()
-            content = G.backing(frame)
-            win.setContentView_(content)
-            H = frame.size.height
-
-            # ---- sidebar: how macOS ships multi-pane settings. The window no
-            # longer rearranges itself between panes, and the traffic lights sit
-            # over it rather than over a tab strip.
-            side = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, SIDEBAR_W, H))
-            side.setAutoresizingMask_(NSViewHeightSizable)
-            G.fill(side, fill="SIDEBAR_FILL")
-            edge = G.hairline(NSMakeRect(SIDEBAR_W - 1, 0, 1, H))
-            edge.setAutoresizingMask_(NSViewHeightSizable)
-            side.addSubview_(edge)
-            content.addSubview_(side)
-
-            ROW, ROW_GAP, INSET = 28.0, 1.0, 10.0
-            row_w = SIDEBAR_W - 2 * INSET
-            line = G.LINE_H[G.BODY]
-            self._side_rows = []
-            for i, name in enumerate(TABS):
-                row = _SidebarRow.alloc().initWithFrame_(NSMakeRect(
-                    INSET, H - TOP - ROW - i * (ROW + ROW_GAP), row_w, ROW))
-                row.setAutoresizingMask_(NSViewMinYMargin)
-                fill = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, row_w, ROW))
-                G.fill(fill, fill="SELECTED_FILL", radius=G.R_CONTROL)
-                fill.setHidden_(True)
-                row.addSubview_(fill)
-                glyph = NSImageView.alloc().initWithFrame_(
-                    NSMakeRect(8, (ROW - 15) / 2.0, 15, 15))
-                img = _phosphor_sf(TAB_SYMBOLS[name], name, point=15.0)
-                if img is not None:
-                    glyph.setImage_(img)
-                row.addSubview_(glyph)
-                lbl = NSTextField.labelWithString_(name)
-                lbl.setFont_(G.font(G.BODY, G.REGULAR))
-                lbl.setFrame_(NSMakeRect(8 + 15 + 9 - BEARING, (ROW - line) / 2.0,
-                                         row_w - 40, line))
-                row.addSubview_(lbl)
-                row.configure(self, i, fill, glyph, lbl)
-                row.set_selected(False)
-                side.addSubview_(row)
-                self._side_rows.append(row)
-
-            # Sidebar footer: the on-device claim is true of the whole app, so it
-            # lives in persistent chrome — said once, quietly — with the one small
-            # accent glyph that marks it as the trust mark.
-            FOOT_Y, FOOT_H = 12.0, 30.0
-            side.addSubview_(G.hairline(
-                NSMakeRect(INSET, FOOT_Y + FOOT_H, row_w, 1)))
-            shield = NSImageView.alloc().initWithFrame_(
-                NSMakeRect(INSET + 8, FOOT_Y + (FOOT_H - 14) / 2.0, 14, 14))
-            simg = _phosphor_sf("checkmark.shield.fill", "on-device", point=14.0)
-            if simg is not None:
-                shield.setImage_(simg)
-                try:
-                    shield.setContentTintColor_(ACCENT_TXT)
-                except Exception:  # noqa: BLE001
-                    pass
-            side.addSubview_(shield)
-            cap = G.LINE_H[G.CAPTION]
-            trust = NSTextField.labelWithString_("Runs entirely on this Mac")
-            trust.setFont_(G.font(G.CAPTION, G.REGULAR))
-            trust.setTextColor_(G.TEXT_3)
-            text_x = INSET + 8 + 15 + 9          # the row labels' text column
-            trust.setFrame_(NSMakeRect(text_x - BEARING,
-                                       FOOT_Y + (FOOT_H - cap) / 2.0,
-                                       SIDEBAR_W - 2 - (text_x - BEARING), cap))
-            side.addSubview_(trust)
-
-            # ---- content column: a fixed pane title, the pane scrolling under it.
-            title = NSTextField.labelWithString_("")
-            title.setFont_(G.font(G.TITLE, G.SEMIBOLD))
-            title.setTextColor_(TITLE_COL)
-            title.setFrame_(NSMakeRect(SIDEBAR_W + PAD - BEARING,
-                                       H - TOP - G.LINE_H[G.TITLE] + 2,
-                                       CONTENT_W, G.LINE_H[G.TITLE]))
-            title.setAutoresizingMask_(NSViewMinYMargin)
-            content.addSubview_(title)
-            self._pane_title = title
-
-            scroll = NSScrollView.alloc().initWithFrame_(
-                NSMakeRect(SIDEBAR_W, 0, PANE_W, H - HEADER_H))
-            scroll.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
-            scroll.setHasVerticalScroller_(True)
-            scroll.setDrawsBackground_(False)
-            scroll.setBorderType_(0)          # NSNoBorder
-            content.addSubview_(scroll)
-            self._scroll = scroll
-
-            for name in TABS:
-                self._panes[name] = self._build_pane(name)
-            self._show_pane("General")
-
-            win.center()
+            _apply_appearance(win)
             self._win = win
 
-        @objc.python_method
-        def _flipped(self, w, h):
-            return _flipped_cls.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
+            side = NSTableView.alloc().initWithFrame_(
+                NSMakeRect(0, 0, SIDEBAR_W, 10))
+            side.setStyle_(3)                    # NSTableViewStyleSourceList
+            side.setRowSizeStyle_(-1)            # the user's Sidebar Icon Size
+            side.addTableColumn_(
+                NSTableColumn.alloc().initWithIdentifier_("pane"))
+            side.setHeaderView_(None)
+            side.setAllowsEmptySelection_(False)
+            side.setAccessibilityLabel_("Settings sections")
+            self._side = side
+            side.setDataSource_(self)
+            side.setDelegate_(self)
+            side_scroll = NSScrollView.alloc().initWithFrame_(side.frame())
+            side_scroll.setDocumentView_(side)
+            side_scroll.setDrawsBackground_(False)
+            side_scroll.setHasVerticalScroller_(True)
+            side_scroll.setAutohidesScrollers_(True)
 
-        # ---- building blocks. Panes are flipped and laid out top-down with a
-        # running y; so are the cards inside them, which is what lets a row be as
-        # tall as its content instead of sitting on a fixed grid. --------------
-        @objc.python_method
-        def _pane(self):
-            return self._flipped(PANE_W, 10.0)
+            scroll = NSScrollView.alloc().initWithFrame_(
+                NSMakeRect(0, 0, WIN_W - SIDEBAR_W, WIN_H))
+            scroll.setHasVerticalScroller_(True)
+            scroll.setAutohidesScrollers_(True)
+            scroll.setDrawsBackground_(False)
+            self._doc = _FlippedPane.alloc().initWithFrame_(scroll.frame())
+            scroll.setDocumentView_(self._doc)
+            self._scroll = scroll
+            clip = scroll.contentView()
+            clip.setPostsBoundsChangedNotifications_(True)
+            NSNotificationCenter.defaultCenter().addObserver_selector_name_object_(
+                self, "paneScrolled:", "NSViewBoundsDidChangeNotification", clip)
+
+            def holder(view):
+                vc = NSViewController.alloc().init()
+                vc.setView_(view)
+                return vc
+            split = NSSplitViewController.alloc().init()
+            item = NSSplitViewItem.sidebarWithViewController_(holder(side_scroll))
+            item.setMinimumThickness_(SIDEBAR_W)
+            item.setMaximumThickness_(SIDEBAR_W)
+            item.setCanCollapse_(False)
+            split.addSplitViewItem_(item)
+            split.addSplitViewItem_(
+                NSSplitViewItem.splitViewItemWithViewController_(holder(scroll)))
+            win.setContentViewController_(split)
+
+            bar = NSToolbar.alloc().initWithIdentifier_("frut.settings")
+            bar.setAllowsUserCustomization_(False)
+            win.setToolbar_(bar)
+            win.setToolbarStyle_(3)              # NSWindowToolbarStyleUnified
+            win.setContentMinSize_(NSMakeSize(WIN_W, 420))
+            win.setContentMaxSize_(NSMakeSize(WIN_W, 2000))
+            win.setContentSize_(NSMakeSize(WIN_W, WIN_H))
+            win.setCollectionBehavior_(1 << 9)   # …FullScreenNone
+            zoom = win.standardWindowButton_(2)
+            if zoom is not None:
+                zoom.setEnabled_(False)
+            win.setAutorecalculatesKeyViewLoop_(True)
+            win.setInitialFirstResponder_(side)
+            win.contentView().layoutSubtreeIfNeeded()
+
+            self.show_pane(self._tab)
+            win.center()
+
+        # ---- sidebar and word list: one data source for both tables --------
+        def numberOfRowsInTableView_(self, table):
+            return len(PANE_NAMES) if table is self._side else len(self._words)
+
+        def tableView_viewForTableColumn_row_(self, table, _column, i):
+            if table is not self._side:
+                return self._word_cell(table, i)
+            name = PANE_NAMES[i]
+            cell = NSTableCellView.alloc().initWithFrame_(
+                NSMakeRect(0, 0, SIDEBAR_W, 28))
+            icon = NSImageView.imageViewWithImage_(
+                _symbol_image(PANE_SYMBOLS[name], 14.0) or NSImage.alloc().init())
+            label = NSTextField.labelWithString_(name)
+            label.setLineBreakMode_(_TAIL)
+            cell.setImageView_(icon)             # both follow the sidebar's size
+            cell.setTextField_(label)
+            for v in (icon, label):
+                v.setTranslatesAutoresizingMaskIntoConstraints_(False)
+                cell.addSubview_(v)
+                v.centerYAnchor().constraintEqualToAnchor_(
+                    cell.centerYAnchor()).setActive_(True)
+            for a, b, c in ((icon.leadingAnchor(), cell.leadingAnchor(), 2.0),
+                            (label.leadingAnchor(), icon.leadingAnchor(), 28.0),
+                            (label.trailingAnchor(), cell.trailingAnchor(), -2.0)):
+                a.constraintEqualToAnchor_constant_(b, c).setActive_(True)
+            icon.widthAnchor().constraintEqualToConstant_(20.0).setActive_(True)
+            return cell
+
+        def tableView_heightOfRow_(self, table, i):
+            if table is self._side:
+                return table.rowHeight()
+            return 44.0 if self._word_detail(self._words[i]) else 36.0
+
+        def tableView_typeSelectStringForTableColumn_row_(self, table, _column, i):
+            return PANE_NAMES[i] if table is self._side else self._words[i]["heard"]
+
+        def tableViewSelectionDidChange_(self, note):
+            i = int(self._side.selectedRow())
+            if note.object() is self._side and 0 <= i < len(PANE_NAMES):
+                self._load_pane(PANE_NAMES[i])
 
         @objc.python_method
-        def _card(self, pane, y_top):
-            """Begin a grouped container at y_top: card fill, 1px rim, container
-            radius. Append rows top-down, then _close() it."""
-            view = self._flipped(CONTENT_W, 10.0)
-            view.setFrameOrigin_(NSMakePoint(PAD, y_top))
-            G.card(view)
-            pane.addSubview_(view)
-            return _Card(view)
+        def show_pane(self, name):
+            """Show one of PANES, freshly built. Other names are ignored."""
+            if name not in PANE_NAMES:
+                return
+            i = PANE_NAMES.index(name)
+            if int(self._side.selectedRow()) == i:
+                self._load_pane(name)
+            else:                                # …SelectionDidChange_ loads it
+                self._side.selectRowIndexes_byExtendingSelection_(
+                    NSIndexSet.indexSetWithIndex_(i), False)
 
         @objc.python_method
-        def _close(self, card):
-            """Size the card to the rows it was given; returns its height."""
-            card.view.setFrameSize_(NSMakeSize(CONTENT_W, card.y))
-            return card.y
+        def _load_pane(self, name):
+            self._end_hotkey_capture()
+            if self._info_popover is not None:
+                self._info_popover.close()
+            self._body.removeFromSuperview()
+            self._forget_pane()
+            self._doc.addSubview_(self._body)
+            self._tab = name
+            self._win.setTitle_(name)
+            {"General": self._pane_general, "Writing": self._pane_writing,
+             "Dictionary": self._pane_dictionary, "Privacy": self._pane_privacy,
+             "Advanced": self._pane_advanced}[name]()
+            self._place_banner()
+            self._scroll_to(0.0)
+            self._scroll.flashScrollers()        # says so when there is more below
 
         @objc.python_method
-        def _section(self, pane, text, y_top):
-            """A section header above a group; returns the height it consumed."""
-            lbl = NSTextField.labelWithString_("")
-            G.text(lbl, text.upper(), G.font(G.CAPTION, G.MEDIUM), SECTION_COL,
-                   tracking=0.05)
-            cap = G.LINE_H[G.CAPTION]
-            lbl.setFrame_(NSMakeRect(PAD - BEARING, y_top, CONTENT_W, cap))
-            pane.addSubview_(lbl)
-            return cap + 7.0        # the caption's box + gap = 8pt to the group
+        def _refresh(self):
+            """Rebuild the visible pane, keeping its scroll position and the
+            keyboard focus (controls carry their row's name as identifier)."""
+            y = self._scroll.contentView().bounds().origin.y \
+                + self._scroll.contentInsets().top
+            focus = self._win.firstResponder()
+            name = (focus.identifier() if isinstance(focus, NSView)
+                    and focus.isDescendantOf_(self._doc) else None)
+            self._load_pane(self._tab)
+            self._scroll_to(y)
+
+            def find(view):
+                if view.identifier() == name:
+                    return view
+                return next((v for v in map(find, view.subviews()) if v), None)
+            target = find(self._doc) if name else None
+            if target is not None:
+                self._win.makeFirstResponder_(target)
 
         @objc.python_method
-        def _note(self, pane, text, y_top, size=None, color=None):
-            """A wrapping paragraph outside the cards (pane intros, footnotes).
-            Returns (label, height)."""
-            note = NSTextField.wrappingLabelWithString_(text)
-            note.setFont_(G.font(size or G.SECONDARY, G.REGULAR))
-            note.setTextColor_(color or SUB_COL)
-            w = CONTENT_W + 2 * BEARING      # so the TEXT spans the cards' width
-            h = self._wrap_height(note, w)
-            note.setFrame_(NSMakeRect(PAD - BEARING, y_top, w, h))
-            pane.addSubview_(note)
-            return note, h
+        def _scroll_to(self, y):
+            clip = self._scroll.contentView()
+            clip.scrollToPoint_(NSMakePoint(0, y - self._scroll.contentInsets().top))
+            self._scroll.reflectScrolledClipView_(clip)
+            self.paneScrolled_(None)             # not posted when nothing moved
 
         @objc.python_method
-        def _caption_height(self, text, width):
-            """Height of `text` wrapped at caption size into a text area `width`
-            wide (the label's frame is a bearing wider each side)."""
+        def _fit(self):
+            """Size the document to its pane, at least as tall as the window. The
+            word list is as tall as its words, up to the height that is left."""
+            insets = self._scroll.contentInsets()
+            seen = self._scroll.contentSize().height - insets.top - insets.bottom
+            top = self._body.frame().origin.y
+            w = self._scroll.contentSize().width
+            if self._fill is not None:
+                box, foot = self._fill
+                f = box.frame()
+                room = max(200.0, seen - top - f.origin.y - self._FOOT_H)
+                rows = sum(self.tableView_heightOfRow_(self._word_table, i)
+                           for i in range(len(self._words)))
+                box.setFrameSize_(NSMakeSize(
+                    f.size.width, min(room, max(rows + 2.0, 88.0))))
+                w_, h_ = f.size.width - 2 * PAD, box.frame().size.height
+                text_h = self._height(self._word_empty, w_)
+                self._word_empty.setFrame_(
+                    NSMakeRect(PAD, (h_ - text_h) / 2.0, w_, text_h))
+                y = f.origin.y + h_
+                foot.setFrameOrigin_(NSMakePoint(foot.frame().origin.x, y + 8.0))
+                self._y = y + self._FOOT_H
+            self._body.setFrameSize_(NSMakeSize(w, self._y))
+            self._doc.setFrameSize_(NSMakeSize(w, max(top + self._y, seen)))
+
+        _FOOT_H = 8.0 + 14.0 + 14.0
+
+        def paneScrolled_(self, _note):
+            # As in System Settings: the toolbar is part of the pane until rows
+            # slide under it. (AppKit does this by itself only for apps built with
+            # the macOS 26 SDK, which this Python is not.)
+            clip = self._scroll.contentView()
+            at_top = (clip.bounds().origin.y
+                      <= 1.0 - self._scroll.contentInsets().top)
+            if bool(self._win.titlebarAppearsTransparent()) != at_top:
+                self._win.setTitlebarAppearsTransparent_(at_top)
+
+        def windowDidResize_(self, _note):
+            self._fit()
+
+        # ---- building blocks. A pane is laid out top-down with a running y; so
+        # are the cards inside it, which is what lets a row be as tall as its
+        # content instead of sitting on a fixed grid. -------------------------
+        @objc.python_method
+        def _width(self):
+            # The same with and without a scroll bar beside it: a permanent one
+            # fits in the margin.
+            return self._scroll.frame().size.width - 2 * PAD
+
+        @objc.python_method
+        def _card(self, parent=None, y=None, tint=None):
+            """Begin a grouped container; append rows, then _close() it."""
+            w = self._width()
+            box = NSBox.alloc().initWithFrame_(NSMakeRect(
+                PAD, self._y if y is None else y, w, 10))
+            box.setBoxType_(4)                   # NSBoxCustom
+            box.setTitlePosition_(0)
+            box.setContentViewMargins_(NSMakeSize(0, 0))
+            box.setCornerRadius_(G.R_CONTAINER)
+            box.setBorderWidth_(0.5)
+            box.setFillColor_(tint.colorWithAlphaComponent_(0.12) if tint
+                              else G.CARD_FILL)
+            box.setBorderColor_(tint.colorWithAlphaComponent_(0.35) if tint
+                                else G.RIM)
+            view = _FlippedPane.alloc().initWithFrame_(NSMakeRect(0, 0, w, 10))
+            box.setContentView_(view)
+            (self._body if parent is None else parent).addSubview_(box)
+            return _Card(box, view, w)
+
+        @objc.python_method
+        def _close(self, card, gap=SECTION_GAP):
+            """Size the card to its rows and move the pane's y below it."""
+            card.box.setFrameSize_(NSMakeSize(card.width, card.y))
+            self._y += card.y + gap
+
+        @objc.python_method
+        def _label(self, text, size=G.BODY, weight=G.REGULAR, color=None, wrap=False):
+            lbl = (NSTextField.wrappingLabelWithString_(text) if wrap
+                   else NSTextField.labelWithString_(text))
+            lbl.setFont_(G.font(size, weight))
+            lbl.setTextColor_(color or G.TEXT_1)
+            if wrap:
+                lbl.setSelectable_(False)
+            else:
+                lbl.setLineBreakMode_(_TAIL)
+                lbl.setAllowsExpansionToolTips_(True)
+            return lbl
+
+        @objc.python_method
+        def _height(self, label, width):
+            """Height of a wrapping label in a frame `width` wide."""
             import math
-            try:
-                from Cocoa import (NSAttributedString, NSFontAttributeName,
-                                   NSStringDrawingUsesLineFragmentOrigin as _LFO)
-                s = NSAttributedString.alloc().initWithString_attributes_(
-                    text, {NSFontAttributeName: G.font(G.CAPTION, G.REGULAR)})
-                rect = s.boundingRectWithSize_options_(
-                    NSMakeSize(width, 100000.0), _LFO)
-                lines = max(1, int(math.ceil(rect.size.height / 13.0 - 0.2)))
-            except Exception:  # noqa: BLE001
-                lines = max(1, int(math.ceil(len(text) * 6.0 / max(width, 1.0))))
-            # A wrapping label silently drops a last line that does not fit
-            # whole, so anything past one line gets a little slack.
-            return G.LINE_H[G.CAPTION] if lines == 1 else lines * 13.0 + 3.0
+            return math.ceil(label.cell().cellSizeForBounds_(
+                NSMakeRect(0, 0, width, 100000.0)).height)
 
         @objc.python_method
-        def _row(self, card, title, subtitle=None, control=None, glyph=None,
-                 wrap=True, pad_y=ROW_PAD_Y, sub_break=5):
-            """Append one row: a title, a caption line ONLY where it says something
-            the title does not, and a right-aligned control. The row is as tall
-            as its content plus `pad_y` above and below; a hairline inset to the
-            text separates it from the row above. An unwrapped caption truncates
-            per `sub_break` (5 middle, 4 tail)."""
-            view = card.view
-            W = view.frame().size.width
-            top = card.y
+        def _section(self, text, info=None, *trailing):
+            """A header above a group, with optional controls at its right edge."""
+            lbl = self._label(text, weight=G.SEMIBOLD)
+            lbl.setAccessibilityRole_("AXHeading")
+            lbl.sizeToFit()
+            h = max([24.0 if trailing else 18.0]
+                    + [self._visible_rect(v).size.height for v in trailing])
+            x = PAD + ROW_PAD_X
+            lbl.setFrameOrigin_(NSMakePoint(
+                x - BEARING, self._y + (h - lbl.frame().size.height) / 2.0))
+            self._body.addSubview_(lbl)
+            if info:
+                self._info_button(self._body, info, text,
+                                  x + lbl.frame().size.width - BEARING - 2.0,
+                                  self._y + h / 2.0)
+            right = PAD + self._width()
+            for v in reversed(trailing):
+                r = self._visible_rect(v)
+                v.setFrameOrigin_(NSMakePoint(
+                    right - r.size.width - r.origin.x,
+                    self._y + h / 2.0 - (r.origin.y + r.size.height / 2.0)))
+                self._body.addSubview_(v)
+                right -= r.size.width + 8.0
+            self._y += h + 8.0
+
+        @objc.python_method
+        def _info_button(self, view, key, about, x, mid):
+            btn = G.icon_button("info.circle", f"About {about}", self, "showInfo:",
+                                point=12.0)
+            btn.setIdentifier_("info." + key)
+            btn.setFrame_(NSMakeRect(x, mid - 12.0, 24, 24))
+            view.addSubview_(btn)
+            return btn
+
+        @objc.python_method
+        def _row(self, card, title, sub=None, control=None, icon=None, info=None,
+                 subs=()):
+            """Append one row: a title, a line under it that explains the setting,
+            and a right-aligned control. The row is as tall as its content; with
+            `subs` (every text that line can show) it fits the longest of them,
+            so changing the text in place never moves the rows below."""
+            view, W, top = card.view, card.width, card.y
+            text_x = ROW_PAD_X + ((ICON_W + 10.0) if icon is not None else 0.0)
             if card.rows:
-                view.addSubview_(G.hairline(
-                    NSMakeRect(ROW_PAD_X, top, W - ROW_PAD_X, 1)))
+                line = NSBox.alloc().initWithFrame_(
+                    NSMakeRect(text_x, top, W - text_x - ROW_PAD_X, 1))
+                line.setBoxType_(2)              # NSBoxSeparator
+                view.addSubview_(line)
 
             # Size and place a control by what it LOOKS like: a native control's
             # frame is larger than the control drawn inside it.
@@ -10754,57 +11103,79 @@ def _settings_controller_class():
             if control is not None:
                 vis = self._visible_rect(control)
                 cw, ch = vis.size.width, vis.size.height
-            text_x = ROW_PAD_X + ((15.0 + 10.0) if glyph else 0.0)
-            text_w = W - text_x - ROW_PAD_X - ((cw + 12.0) if control is not None
-                                               else 0.0)
-            line = G.LINE_H[G.BODY]
-            sub_h = 0.0
-            if subtitle:
-                sub_h = (self._caption_height(subtitle, text_w) if wrap
-                         else G.LINE_H[G.CAPTION])
-            text_h = line + ((2.0 + sub_h) if subtitle else 0.0)
-            content_h = max(text_h, ch)
-            mid = top + pad_y + content_h / 2.0
-
-            if glyph:
-                iv = NSImageView.alloc().initWithFrame_(
-                    NSMakeRect(ROW_PAD_X, mid - 7.5, 15, 15))
-                img = _phosphor_sf(glyph, title, point=15.0)
-                if img is not None:
-                    iv.setImage_(img)
-                    try:
-                        iv.setContentTintColor_(G.ICON)
-                    except Exception:  # noqa: BLE001
-                        pass
-                view.addSubview_(iv)
-
-            t = NSTextField.labelWithString_(title)
-            t.setFont_(G.font(G.BODY, G.REGULAR))
-            t.setTextColor_(TITLE_COL)
-            t.setLineBreakMode_(5)           # NSLineBreakByTruncatingMiddle
-            t.setFrame_(NSMakeRect(text_x - BEARING, mid - text_h / 2.0,
-                                   text_w + 2 * BEARING, line))
+            text_w = W - text_x - ROW_PAD_X - ((cw + 16.0) if cw else 0.0)
+            t = self._label(title)
+            t.sizeToFit()
+            t.setFrameSize_(NSMakeSize(
+                min(t.frame().size.width,
+                    text_w + 2 * BEARING - (22.0 if info else 0.0)),
+                G.LINE_H[G.BODY]))
             view.addSubview_(t)
-            if subtitle:
-                s = (NSTextField.wrappingLabelWithString_(subtitle) if wrap
-                     else NSTextField.labelWithString_(subtitle))
-                s.setFont_(G.font(G.CAPTION, G.REGULAR))
-                s.setTextColor_(SUB_COL)
-                s.setSelectable_(False)
-                if not wrap:
-                    s.setLineBreakMode_(sub_break)
-                s.setFrame_(NSMakeRect(text_x - BEARING,
-                                       mid - text_h / 2.0 + line + 2.0,
-                                       text_w + 2 * BEARING, sub_h))
+            s = None
+            sub_h = 0.0
+            if sub or subs:
+                s = self._label("", G.CAPTION, color=G.TEXT_2, wrap=True)
+                for text in {sub or "", *subs}:
+                    s.setStringValue_(text)
+                    sub_h = max(sub_h, self._height(s, text_w + 2 * BEARING))
                 view.addSubview_(s)
+            text_h = G.LINE_H[G.BODY] + ((2.0 + sub_h) if s is not None else 0.0)
+            content_h = max(text_h, ch, ICON_W if icon is not None else 0.0)
+            mid = top + ROW_PAD_Y + content_h / 2.0
+            btn = (self._info_button(view, info, title, 0, 0) if info else None)
+            row = _Row(mid, text_x, text_w, t, s, btn)
+            self._set_sub(row, sub or "")
+
+            if icon is not None:
+                iv = NSImageView.alloc().initWithFrame_(
+                    NSMakeRect(ROW_PAD_X, mid - ICON_W / 2.0, ICON_W, ICON_W))
+                iv.setImage_(icon)
+                iv.setImageScaling_(0 if icon.isTemplate() else 3)
+                iv.setContentTintColor_(G.TEXT_2)
+                iv.setAccessibilityElement_(False)      # the title says it
+                view.addSubview_(iv)
             if control is not None:
                 control.setFrameOrigin_(NSMakePoint(
                     W - ROW_PAD_X - (vis.origin.x + cw),
                     mid - (vis.origin.y + ch / 2.0)))
+                self._name_controls(control, title)
                 view.addSubview_(control)
-
-            card.y = top + pad_y * 2 + content_h
+            card.y = top + ROW_PAD_Y * 2 + content_h
             card.rows += 1
+            return row
+
+        @objc.python_method
+        def _name_controls(self, view, title):
+            """VoiceOver reads a control on its own, so it carries its row's title;
+            the identifier lets _refresh find it again."""
+            for v in ([view] if isinstance(view, NSControl) else view.subviews()):
+                if (not isinstance(v, NSControl) or isinstance(v, NSTextField)
+                        or v.identifier()):
+                    continue
+                own = str(v.title()) if (isinstance(v, NSButton) and not
+                                         isinstance(v, NSPopUpButton)) else ""
+                v.setAccessibilityLabel_(f"{own} {title}".strip())
+                v.setIdentifier_(f"{title}.{own}")
+
+        @objc.python_method
+        def _set_sub(self, row, text):
+            """(Re)write a row's explanation, keeping title and text centred."""
+            sub_h = 0.0
+            if row.sub is not None and text:
+                row.sub.setStringValue_(text)
+                sub_h = self._height(row.sub, row.w + 2 * BEARING)
+            if row.sub is not None:
+                row.sub.setHidden_(not text)
+            line = G.LINE_H[G.BODY]
+            y = row.mid - (line + ((2.0 + sub_h) if sub_h else 0.0)) / 2.0
+            x = row.x - BEARING
+            row.title.setFrameOrigin_(NSMakePoint(x, y))
+            if row.info is not None:
+                row.info.setFrameOrigin_(NSMakePoint(
+                    x + row.title.frame().size.width - 2.0, y + line / 2.0 - 12.0))
+            if sub_h:
+                row.sub.setFrame_(NSMakeRect(x, y + line + 2.0,
+                                             row.w + 2 * BEARING, sub_h))
 
         @objc.python_method
         def _visible_rect(self, view):
@@ -10812,19 +11183,20 @@ def _settings_controller_class():
             relative to the frame's). Controls report it as their alignment
             rect; a label's text stops one bearing short of its frame."""
             f = view.frame().size
-            if isinstance(view, NSTextField):
+            if isinstance(view, NSTextField) and not view.isEditable():
                 return NSMakeRect(BEARING, 0, f.width - 2 * BEARING, f.height)
-            try:
-                return view.alignmentRectForFrame_(
-                    NSMakeRect(0, 0, f.width, f.height))
-            except Exception:  # noqa: BLE001
-                return NSMakeRect(0, 0, f.width, f.height)
+            r = view.alignmentRectForFrame_(NSMakeRect(0, 0, f.width, f.height))
+            # It counts from the bottom; everything here is laid out from the top.
+            r.origin.y = f.height - r.origin.y - r.size.height
+            return r
 
         # ---- controls (each returns a sized view for _row's `control`) --------
         @objc.python_method
         def _switch(self, cfg_key, cur_on, apply_name=None):
-            # Native geometry, native drawing: the fill when on is the system's.
-            sw = NSSwitch.alloc().initWithFrame_(NSMakeRect(0, 0, 42, 25))
+            """A switch for a config key, for an apply_* method, or for both."""
+            sw = NSSwitch.alloc().init()
+            sw.setControlSize_(_MINI)
+            self._body.addSubview_(sw)   # outside a window it measures as regular
             sw.sizeToFit()
             sw.setState_(_ON if cur_on else _OFF)
             tag = self._tag()
@@ -10835,46 +11207,47 @@ def _settings_controller_class():
             return sw
 
         @objc.python_method
-        def _segment(self, labels, values, cur_value, cfg_key=None,
-                     apply_name=None):
-            seg = NSSegmentedControl.alloc().initWithFrame_(NSMakeRect(0, 0, 60, 24))
-            seg.setSegmentCount_(len(labels))
-            for i, lb in enumerate(labels):
-                seg.setLabel_forSegment_(lb, i)
-            try:
-                seg.setSegmentStyle_(1)   # NSSegmentStyleRounded
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                seg.setTrackingMode_(_SELECT_ONE)
-            except Exception:  # noqa: BLE001
-                pass
-            seg.setFont_(G.font(G.SECONDARY, G.REGULAR))
-            sel = 0
-            for i, v in enumerate(values):
-                if v == cur_value:
-                    sel = i
-                    break
-            seg.setSelectedSegment_(sel)
-            tag = self._tag()
-            seg.setTag_(tag)
-            seg.setTarget_(self)
-            seg.setAction_("segmentChanged:")
-            self._seg_meta[tag] = (tuple(values), cfg_key, apply_name)
-            seg.sizeToFit()               # each segment hugs its label, natively
-            return seg
+        def _popup(self, titles, selected, action, pulls_down=False):
+            pop = NSPopUpButton.alloc().initWithFrame_pullsDown_(
+                NSMakeRect(0, 0, 100, 25), pulls_down)
+            pop.addItemsWithTitles_(titles)
+            pop.selectItemAtIndex_(selected)
+            pop.setTarget_(self)
+            pop.setAction_(action)
+            # sizeToFit makes a pop-up far wider than its titles on macOS 27.
+            size = pop.intrinsicContentSize()
+            pop.setFrame_(pop.frameForAlignmentRect_(
+                NSMakeRect(0, 0, size.width, size.height)))
+            return pop
 
         @objc.python_method
-        def _push_button(self, title, action, tag=None, tooltip=None):
-            btn = NSButton.buttonWithTitle_target_action_(title, self, action)
-            btn.setBezelStyle_(1)         # NSBezelStyleRounded
-            btn.setFont_(G.font(G.BODY, G.REGULAR))
-            if tag is not None:
-                btn.setTag_(tag)
-            if tooltip:
-                btn.setToolTip_(tooltip)
-            btn.sizeToFit()
-            return btn
+        def _choice(self, card, title, choices, current, cfg_key=None,
+                    apply_name=None, segmented=False, info=None, note=None,
+                    enabled=True):
+            """A row for a setting with a few named values. The line under its
+            title explains the current one (`note` replaces it until a change)."""
+            values = [c[0] for c in choices]
+            i = values.index(current) if current in values else 0
+            if segmented:
+                ctl = NSSegmentedControl.\
+                    segmentedControlWithLabels_trackingMode_target_action_(
+                        [c[1] for c in choices], _SELECT_ONE, self, "choiceChanged:")
+                ctl.setSelectedSegment_(i)
+                ctl.sizeToFit()
+            else:
+                ctl = self._popup([c[1] for c in choices], i, "choiceChanged:")
+            ctl.setEnabled_(enabled)
+            tag = self._tag()
+            ctl.setTag_(tag)
+            self._choice_meta[tag] = (choices, cfg_key, apply_name)
+            self._choice_rows[tag] = self._row(
+                card, title, note or choices[i][2], ctl, info=info,
+                subs=[c[2] for c in choices if c[2]])
+            return ctl
+
+        @objc.python_method
+        def _button(self, title, action, destructive=False):
+            return G.button(title, self, action, destructive=destructive)
 
         @objc.python_method
         def _group(self, *views, gap=8.0):
@@ -10883,7 +11256,7 @@ def _settings_controller_class():
             rects = [self._visible_rect(v) for v in views]
             w = sum(r.size.width for r in rects) + gap * (len(views) - 1)
             h = max(r.size.height for r in rects)
-            box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
+            box = _FlippedPane.alloc().initWithFrame_(NSMakeRect(0, 0, w, h))
             x = 0.0
             for v, r in zip(views, rects):
                 v.setFrameOrigin_(NSMakePoint(
@@ -10894,227 +11267,393 @@ def _settings_controller_class():
 
         @objc.python_method
         def _value_label(self, text, width=None):
-            """A right-aligned secondary-size value beside a control."""
-            lbl = NSTextField.labelWithString_(text)
-            lbl.setFont_(G.font(G.SECONDARY, G.REGULAR))
-            lbl.setTextColor_(SUB_COL)
+            """A right-aligned value beside a control, or instead of one."""
+            lbl = self._label(text, color=G.TEXT_2)
             lbl.setAlignment_(NSTextAlignmentRight)
-            lbl.setLineBreakMode_(5)      # NSLineBreakByTruncatingMiddle
-            if width is None:
-                lbl.sizeToFit()
-            else:
-                lbl.setFrameSize_(NSMakeSize(width, G.LINE_H[G.SECONDARY]))
+            lbl.sizeToFit()
+            if width is not None:
+                lbl.setFrameSize_(NSMakeSize(width, lbl.frame().size.height))
             return lbl
 
+        # ---- the ⓘ popover -------------------------------------------------
         @objc.python_method
-        def _hotkey_control(self):
-            lbl = self._value_label(self._hotkey_display(), width=130.0)
-            self._hotkey_value_label = lbl
-            btn = self._push_button("Change", "changeHotkey:")
-            self._hotkey_change_button = btn
-            return self._group(lbl, btn)
+        def _info_view(self, key):
+            """A title and short paragraphs, sized to fit: the popover's content."""
+            from Cocoa import (NSMutableAttributedString, NSAttributedString,
+                               NSFontAttributeName, NSForegroundColorAttributeName,
+                               NSMutableParagraphStyle, NSParagraphStyleAttributeName)
+            title, paragraphs = INFO[key]
+            para = NSMutableParagraphStyle.alloc().init()
+            para.setParagraphSpacing_(6.0)
+            text = NSMutableAttributedString.alloc().init()
 
-        @objc.python_method
-        def _fmt_maxrec(self, v):
-            # Compact label for the max-record slider: 45->'45s', 120->'2m',
-            # 300->'5m', 600->'10m', 90->'1m30s'. All fit the 44pt label.
-            return f"{v}s" if v < 60 else (f"{v//60}m" if v % 60 == 0
-                                           else f"{v//60}m{v%60:02d}s")
+            def add(s, weight, color):
+                text.appendAttributedString_(
+                    NSAttributedString.alloc().initWithString_attributes_(s, {
+                        NSFontAttributeName: G.font(G.SECONDARY, weight),
+                        NSForegroundColorAttributeName: color,
+                        NSParagraphStyleAttributeName: para}))
+            for i, p in enumerate(paragraphs):
+                term, body = p if isinstance(p, tuple) else ("", p)
+                if i:
+                    add("\n", G.REGULAR, G.TEXT_1)
+                if term:
+                    add(term + " ", G.SEMIBOLD, G.TEXT_1)
+                add(body, G.REGULAR, G.TEXT_1)
+            MARGIN, W = 16.0, 300.0
+            head = self._label(title, weight=G.SEMIBOLD)
+            body = self._label("", G.SECONDARY, wrap=True)
+            body.setAttributedStringValue_(text)
+            w = W - 2 * MARGIN + 2 * BEARING
+            h = self._height(body, w)
+            view = _FlippedPane.alloc().initWithFrame_(
+                NSMakeRect(0, 0, W, MARGIN + 16 + 6 + h + MARGIN))
+            head.setFrame_(NSMakeRect(MARGIN - BEARING, MARGIN, w, 16))
+            body.setFrame_(NSMakeRect(MARGIN - BEARING, MARGIN + 22, w, h))
+            view.addSubview_(head)
+            view.addSubview_(body)
+            return view
 
-        @objc.python_method
-        def _maxrec_control(self):
-            cur = int(self._cfg("max_record_seconds", 120) or 120)
-            cur = max(30, min(600, cur))
-            # No tick marks: the 58 ten-second stops would be drawn 2pt apart,
-            # which fuses them into one solid bar. maxRecChanged_ snaps to them.
-            sl = NSSlider.alloc().initWithFrame_(NSMakeRect(0, 0, 124, 20))
-            sl.setMinValue_(30.0)
-            sl.setMaxValue_(600.0)
-            sl.setDoubleValue_(float(cur))
-            sl.setTarget_(self)
-            sl.setAction_("maxRecChanged:")
-            self._maxrec_slider = sl
-            lbl = self._value_label(self._fmt_maxrec(cur), width=44.0)
-            self._maxrec_label = lbl
-            return self._group(sl, lbl, gap=4.0)
+        def showInfo_(self, sender):
+            key = str(sender.identifier() or "").partition(".")[2]
+            if key not in INFO:
+                return
+            vc = NSViewController.alloc().init()
+            vc.setView_(self._info_view(key))
+            pop = NSPopover.alloc().init()
+            pop.setBehavior_(1)                  # transient: Esc or a click closes it
+            pop.setContentViewController_(vc)
+            pop.setContentSize_(vc.view().frame().size)
+            self._info_popover = pop
+            pop.showRelativeToRect_ofView_preferredEdge_(sender.bounds(), sender, 1)
 
         # ---- panes --------------------------------------------------------
         @objc.python_method
-        def _build_pane(self, name):
-            return {
-                "General": self._pane_general,
-                "Dictation": self._pane_dictation,
-                "Model": self._pane_model,
-                "Apps": self._pane_apps,
-                "Corrections": self._pane_corrections,
-                "Privacy": self._pane_privacy,
-                "Help": self._pane_help,
-            }[name]()
-
-        @objc.python_method
         def _pane_general(self):
-            pane = self._pane()
-            y = PANE_TOP
-            card = self._card(pane, y)
-            # Read-only: the login item is the installer's LaunchAgent, which this
-            # window only reflects — so plain text, not a control-shaped pill.
-            self._row(card, "Launch at login", control=self._value_label(
-                "On" if self._agent_loaded() else "Off"))
+            card = self._card()
+            self._hotkey_row = self._row(
+                card, "Dictation key", self.KEY_HINT, self._hotkey_control(),
+                info="key", subs=self.KEY_HINTS)
+            self._choice(card, "Hold or tap", MODES, self._cfg("mode", "hold"),
+                         cfg_key="mode", segmented=True, info="mode")
+            lang = str(self._cfg("language", "en") or "en").lower()
+            name = LANG_NAMES.get(lang, lang.upper())
+            self._choice(card, "Language",
+                         _with_current(LANGUAGES, lang, name,
+                                       f"For dictating in {name}."),
+                         lang, apply_name="apply_language", info="language")
+            self._close(card)
+
+            card = self._card()
+            self._row(card, "Show recording indicator",
+                      "A small waveform at the bottom of the screen while you speak.",
+                      self._switch("show_hud", bool(self._cfg("show_hud", False))))
             self._row(card, "Play sounds",
-                      "A soft chime when recording starts and stops",
+                      "A soft chime when recording starts and stops.",
                       self._switch("play_sounds",
                                    bool(self._cfg("play_sounds", True))))
-            self._row(card, "Show recording HUD",
-                      "Floating waveform pill while you talk",
-                      self._switch("show_hud", bool(self._cfg("show_hud", False))))
-            y += self._close(card) + SECTION_GAP
-            y += self._section(pane, "Appearance", y)
-            card = self._card(pane, y)
-            self._row(card, "Theme", control=self._segment(
-                ("System", "Light", "Dark"), ("system", "light", "dark"),
-                self._cfg("appearance", "system"),
-                apply_name="apply_appearance"))
-            y += self._close(card) + PANE_BOTTOM
-            self._finish_pane(pane, y)
-            return pane
+            self._close(card)
+
+            card = self._card()
+            # Read-only: the login item is the installer's LaunchAgent, which this
+            # window only reflects — so plain text, not a control-shaped pill.
+            self._row(card, "Open at login", control=self._value_label(
+                "On" if self._login_on else "Off"), info="login")
+            self._choice(card, "Appearance", THEMES,
+                         self._cfg("appearance", "system"),
+                         apply_name="apply_appearance", segmented=True)
+            self._close(card, PANE_BOTTOM)
 
         @objc.python_method
-        def _pane_dictation(self):
-            pane = self._pane()
-            y = PANE_TOP
-            card = self._card(pane, y)
-            self._row(card, "Push-to-talk key", control=self._hotkey_control())
-            self._row(card, "Activation",
-                      "Hold to talk, or tap to start and stop",
-                      self._segment(("Hold", "Toggle"), ("hold", "toggle"),
-                                    self._cfg("mode", "hold"), cfg_key="mode"))
-            # All three config values, or a "clipboard" user would see "Paste"
-            # selected — one click from silently overwriting their setting.
-            self._row(card, "Insert method",
-                      "Copy needs no Accessibility access",
-                      self._segment(("Paste", "Type", "Copy"),
-                                    ("paste", "type", "clipboard"),
-                                    self._cfg("insert_method", "paste"),
-                                    cfg_key="insert_method"))
-            self._row(card, "Max recording length",
-                      "Auto-stops a runaway capture", self._maxrec_control())
-            y += self._close(card) + PANE_BOTTOM
-            self._finish_pane(pane, y)
-            return pane
+        def _pane_writing(self):
+            cleanup = str(self._cfg("cleanup", "basic"))
+            if cleanup == "local":
+                cleanup = ("light" if self._cfg("local_repair_strength", "full")
+                           == "light" else "full")
+            card = self._card()
+            self._choice(card, "Clean up", CLEANUPS, cleanup,
+                         apply_name="apply_cleanup", info="cleanup")
+            self._choice(card, "Writing style", STYLES,
+                         str(self._cfg("style", "verbatim")),
+                         apply_name="apply_style", info="style")
+            if self._cleanup_state is not None:
+                self._model_row(card)
+            self._row(card, "Match names on screen",
+                      "Spells names the way they appear where you're typing.",
+                      self._switch("context_awareness",
+                                   bool(self._cfg("context_awareness", True))),
+                      info="names")
+            self._close(card)
+
+            profiles = self._profiles()
+            add = self._popup(["Add App"], 0, None, pulls_down=True)
+            add.menu().setDelegate_(self)        # filled each time it opens
+            add.setEnabled_(len(profiles) < _MAX_APP_PROFILES)
+            add.setIdentifier_("add app")
+            self._section("Different styles for different apps", "apps", add)
+            card = self._card()
+            if not profiles:
+                self._row(card, "No apps added",
+                          "Every app uses the writing style above. Add Mail, for "
+                          "example, to write emails there.")
+            for i, prof in enumerate(profiles):
+                self._profile_row(card, i, prof)
+            self._close(card, PANE_BOTTOM)
 
         @objc.python_method
-        def _pane_model(self):
-            pane = self._pane()
-            y = PANE_TOP
-            card = self._card(pane, y)
+        def _pane_dictionary(self):
+            card = self._card()
+            self._row(card, "Learn from my corrections",
+                      "When you fix a word früt Flow got wrong, it remembers.",
+                      self._switch("learn_from_edits",
+                                   bool(self._cfg("learn_from_edits", True))),
+                      info="learn")
+            self._close(card)
+
+            # The way to add a word sits above the list, and the list scrolls on
+            # its own: learned words can grow it to hundreds of rows, and the
+            # button must never scroll away.
+            search = NSSearchField.alloc().initWithFrame_(NSMakeRect(0, 0, 150, 24))
+            search.setPlaceholderString_("Search")
+            search.setAccessibilityLabel_("Search words")
+            search.setTarget_(self)
+            search.setAction_("searchWords:")
+            search.setIdentifier_("search")
+            self._word_search = search
+            self._section("Words", "words", search,
+                          self._button("Add Word…", "addWord:"))
+
+            card = self._card()
+            card.y = 200.0                       # _fit gives it what is left
+            table = _WordTable.alloc().initWithFrame_(
+                NSMakeRect(0, 0, card.width - 2, 100))
+            table.setStyle_(4)                   # NSTableViewStylePlain
+            table.setBackgroundColor_(NSColor.clearColor())
+            table.setHeaderView_(None)
+            table.setIntercellSpacing_(NSMakeSize(0, 0))
+            column = NSTableColumn.alloc().initWithIdentifier_("word")
+            column.setWidth_(card.width - 2)
+            table.addTableColumn_(column)
+            table.setAccessibilityLabel_("Words")
+            table.setIdentifier_("words")
+            table.setTarget_(self)
+            table.setDoubleAction_("editWord:")
+            menu = NSMenu.alloc().init()
+            for title, action in (("Edit…", "editWord:"), ("Delete", "deleteWord:")):
+                menu.addItemWithTitle_action_keyEquivalent_(
+                    title, action, "").setTarget_(self)
+            table.setMenu_(menu)
+            self._word_table = table
+            table.setDataSource_(self)
+            table.setDelegate_(self)
+            scroll = NSScrollView.alloc().initWithFrame_(
+                NSMakeRect(0, 0, card.width, 200))
+            scroll.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
+            scroll.setAutomaticallyAdjustsContentInsets_(False)
+            scroll.setHasVerticalScroller_(True)
+            scroll.setAutohidesScrollers_(True)
+            scroll.setDrawsBackground_(False)
+            scroll.setDocumentView_(table)
+            card.view.setFrameSize_(NSMakeSize(card.width, 200))
+            G.round_layer(card.view, G.R_CONTAINER - 1.0)    # clips the selection
+            card.view.addSubview_(scroll)
+
+            empty = self._label("", color=G.TEXT_2, wrap=True)
+            empty.setAlignment_(NSTextAlignmentCenter)
+            card.view.addSubview_(empty)
+            self._word_empty = empty
+            self._close(card, 0.0)
+            self._word_note = self._label("", G.CAPTION, color=G.TEXT_2)
+            self._word_note.setFrame_(NSMakeRect(
+                PAD + ROW_PAD_X - BEARING, 0, card.width - 2 * ROW_PAD_X, 14))
+            self._body.addSubview_(self._word_note)
+            self._fill = (card.box, self._word_note)
+            self._load_words()
+
+        @objc.python_method
+        def _pane_privacy(self):
+            card = self._card()
+            self._row(card, "Your voice and text stay on this Mac",
+                      "There is no account and no cloud. früt Flow goes online only "
+                      "to download its speech and writing models.",
+                      icon=_symbol_image("lock.shield", 18.0))
+            self._close(card)
+
+            self._section("Permissions")
+            card = self._card()
+            self._perm_row(card, "mic", "Microphone", "To hear you while you dictate.",
+                           "mic", "Privacy_Microphone")
+            self._perm_row(card, "ax", "Accessibility",
+                           "To put the text into the app you're using.",
+                           "accessibility", "Privacy_Accessibility")
+            self._perm_row(card, "input", "Input Monitoring",
+                           "To notice your dictation key in any app.",
+                           "keyboard", "Privacy_ListenEvent")
+            self._close(card)
+
+            self._section("History")
+            card = self._card()
+            self._row(card, "Save history",
+                      f"Keeps your last {HISTORY_CAP} dictations on this Mac.",
+                      self._switch("history_enabled",
+                                   bool(self._cfg("history_enabled", True))),
+                      info="history")
+            # Destructive and rare: it lives here, behind a confirmation, rather
+            # than as a bare button beside the History search field.
+            n = len(load_history())
+            clear = self._button("Clear History…", "clearHistory:", destructive=True)
+            clear.setEnabled_(n > 0)
+            self._row(card, "Saved dictations",
+                      "None" if not n else
+                      "1 dictation" if n == 1 else f"{n} dictations", clear)
+            self._close(card, PANE_BOTTOM)
+            self._perm_state = None              # the rows are new: fill them in
+            self._refresh_permissions()
+
+        @objc.python_method
+        def _pane_advanced(self):
+            self._section("Speech recognition")
+            card = self._card()
             # The engine the app is RUNNING: when Parakeet fails to load, the
             # app falls back to Whisper while config.json still says Parakeet.
-            cfg_engine = self._cfg("transcribe_backend", "parakeet")
-            engine = (self._running or {}).get("transcribe_backend") or cfg_engine
-            self._row(card, "Transcription engine",
-                      "Parakeet couldn't start, so Whisper is running"
-                      if engine == "local" and cfg_engine != "local"
-                      else "Parakeet runs on the Apple-Silicon GPU",
-                      self._segment(("Parakeet", "Whisper"), ("parakeet", "local"),
-                                    engine, apply_name="apply_backend"))
-            cur_lang = str(self._cfg("language", "en") or "en").lower()
-            labels, values = ["Auto", "English", "Español"], ["auto", "en", "es"]
-            if cur_lang not in values:
-                # A language set in config.json (de, fr…) gets its own segment:
-                # shown as Auto, one click on Auto used to overwrite it.
-                labels.append(LANG_NAMES.get(cur_lang, cur_lang.upper()))
-                values.append(cur_lang)
-            self._lang_seg = self._segment(
-                tuple(labels), tuple(values), cur_lang,
-                apply_name="apply_language")
-            self._row(card, "Spoken language", "Auto detects per dictation",
-                      self._lang_seg)
-            cur_pk = "v3" if str(self._cfg("parakeet_model", PK_V2)).endswith(
-                "v3") else "v2"
-            self._pkmodel_seg = self._segment(
-                ("English", "Multilingual"), ("v2", "v3"), cur_pk,
-                apply_name="apply_pkmodel")
-            self._row(card, "Language model",
-                      "v2 English, or v3 for 25 languages", self._pkmodel_seg)
-            # Light and Full are both cleanup "local" (the on-device model);
-            # local_repair_strength says how far that model may go.
-            cur_cleanup = str(self._cfg("cleanup", "basic"))
-            if cur_cleanup == "local":
-                cur_cleanup = ("light" if self._cfg("local_repair_strength", "full")
-                               == "light" else "full")
-            self._row(card, "Cleanup", "Light keeps every word you say",
-                      self._segment(("None", "Basic", "Light", "Full"),
-                                    ("none", "basic", "light", "full"),
-                                    cur_cleanup, apply_name="apply_cleanup"))
-            self._row(card, "Normalize audio", "Boost quiet or whispered speech",
+            saved = self._cfg("transcribe_backend", "parakeet")
+            engine = saved
+            if "transcribe_backend" not in self._touched and self._running:
+                engine = self._running["transcribe_backend"]
+            self._choice(card, "Speech engine", ENGINES, engine,
+                         apply_name="apply_backend", info="engine",
+                         note="Parakeet couldn't start, so Whisper is running."
+                         if engine == "local" and saved != "local" else None)
+            self._choice(card, "Speech model", MODELS,
+                         "v3" if self._wanted_model() == PK_V3 else "v2",
+                         apply_name="apply_pkmodel", info="model",
+                         enabled=saved != "local",
+                         note="Only for the Parakeet engine."
+                         if saved == "local" else None)
+            self._row(card, "Boost quiet speech", "Helps when you whisper.",
                       self._switch("normalize_audio",
                                    bool(self._cfg("normalize_audio", True)),
-                                   apply_name="apply_normalize"))
-            y += self._close(card) + 10
-            # _flag_restart_needed rewrites this line when a setting needs one.
-            self._model_note, h = self._note(
-                pane, self.MODEL_NOTE_DEFAULT, y, size=G.CAPTION, color=G.TEXT_3)
-            y += h + 8
-            y += self._cleanup_status_slot(pane, "Model", y) + PANE_BOTTOM
-            self._finish_pane(pane, y)
-            return pane
+                                   apply_name="apply_normalize"), info="boost")
+            self._close(card)
 
-        MODEL_NOTE_DEFAULT = ("Engine, language and language-model changes "
-                              "apply after Restart.")
+            self._section("Recording and typing")
+            card = self._card()
+            self._choice(card, "Insert text by", INSERTS,
+                         self._cfg("insert_method", "paste"),
+                         cfg_key="insert_method")
+            limit = int(self._cfg("max_record_seconds", 120) or 120)
+            what = "In case the key gets stuck."
+            limits = tuple((s, _duration(s), what)
+                           for s in sorted({*LIMITS, limit}))
+            self._choice(card, "Stop recording after", limits, limit,
+                         apply_name="apply_limit", info="limit")
+            self._close(card)
 
-        # ---- on-device model: download / load status ----------------------
+            self._section("Troubleshooting")
+            card = self._card()
+            self._row(card, "Setup Assistant",
+                      "Walks you through the permissions and a first dictation.",
+                      self._button("Open", "openSetup:"))
+            self._row(card, "Activity log",
+                      "What früt Flow has been doing, for tracking down a problem.",
+                      self._button("Show", "showLog:"))
+            self._row(card, "Restart früt Flow", "Takes a few seconds.",
+                      self._button("Restart", "restartNow:"))
+            self._close(card, PANE_BOTTOM)
+
+        # ---- restart banner --------------------------------------------------
         @objc.python_method
-        def _cleanup_status_slot(self, pane, name, y_top):
-            """A caption line (+ Retry when it failed) saying what the
-            on-device model is doing. Returns the height it takes."""
-            SLOT_H = 2 * 13.0 + 3.0          # two caption lines
-            retry = self._push_button("Retry", "retryCleanupModel:")
-            rv = self._visible_rect(retry)
-            retry.setFrameOrigin_(NSMakePoint(
-                PAD + CONTENT_W - rv.origin.x - rv.size.width,
-                y_top + (SLOT_H - retry.frame().size.height) / 2.0))
-            pane.addSubview_(retry)
-            lbl = NSTextField.wrappingLabelWithString_("")
-            lbl.setFont_(G.font(G.CAPTION, G.REGULAR))
-            lbl.setTextColor_(SUB_COL)
-            lbl.setSelectable_(False)
-            lbl.setFrame_(NSMakeRect(PAD - BEARING, y_top,
-                                     CONTENT_W - rv.size.width - 8.0
-                                     + 2 * BEARING, SLOT_H))
-            pane.addSubview_(lbl)
-            self._cleanup_views[name] = (lbl, retry)
-            self._paint_cleanup_status()
-            return SLOT_H
+        def _restart_reason(self):
+            """(title, explanation) while the running app is not yet using what is
+            set here, else None."""
+            if self._restart_pending():
+                what = "Takes a few seconds."
+                run = self._running
+                if (run and self._cfg("transcribe_backend", "parakeet") == "parakeet"
+                        and self._wanted_model() != run["parakeet_model"]
+                        and _hf_cached_snapshot(self._wanted_model()) is None):
+                    what = ("It downloads another speech model first, about 2.3 GB. "
+                            "You can't dictate until that is done.")
+                return "Restart früt Flow to finish this change", what
+            if (getattr(self._app, "_tap_ok", True) is False
+                    and self._input_granted()):
+                return ("Restart früt Flow to finish setting up",
+                        "Your dictation key works after the restart.")
+            return None
 
         @objc.python_method
-        def _paint_cleanup_status(self):
-            state = self._cleanup_state
-            for lbl, retry in self._cleanup_views.values():
-                failed = bool(state and state[1])
-                lbl.setStringValue_(state[0] if state else "")
-                retry.setHidden_(not failed)
-                # Full width unless Retry sits beside it.
-                rv = self._visible_rect(retry)
-                lbl.setFrameSize_(NSMakeSize(
-                    CONTENT_W + 2 * BEARING
-                    - ((rv.size.width + 8.0) if failed else 0.0),
-                    lbl.frame().size.height))
+        def _place_banner(self):
+            """Put the restart banner at the top of the visible pane, or take it
+            away. Only moves the pane, so the control being used stays put."""
+            had = self._banner is not None
+            if had:
+                self._banner.removeFromSuperview()
+                self._banner = None
+            y = PANE_TOP
+            reason = self._restart_reason()
+            if reason:
+                orange = NSColor.systemOrangeColor()
+                card = self._card(self._doc, y, tint=orange)
+                self._row(card, reason[0], reason[1],
+                          self._button("Restart Now", "restartNow:"),
+                          icon=_symbol_image("arrow.clockwise.circle.fill", 20.0,
+                                             colors=[NSColor.whiteColor(), orange]))
+                card.box.setFrameSize_(NSMakeSize(card.width, card.y))
+                self._banner = card.box
+                y += card.y + SECTION_GAP
+            self._body.setFrameOrigin_(NSMakePoint(0, y))
+            self._fit()
+            if reason and not had:
+                self._scroll_to(0.0)
+                self._announce(reason[0])
+
+        def restartNow_(self, _sender):
+            self._app._menu_target.restart_(None)
+
+        def showLog_(self, _sender):
+            self._app._menu_target.openLog_(None)
+
+        def openSetup_(self, _sender):
+            self._app._show_onboarding_window()
+
+        # ---- on-device writing model: download / load status ----------------
+        @objc.python_method
+        def _model_row(self, card):
+            text, failed = self._cleanup_state
+            if failed:
+                self._row(card, "Writing model", text,
+                          self._button("Try Again", "retryCleanupModel:"))
+                return
+            spinner = NSProgressIndicator.alloc().initWithFrame_(
+                NSMakeRect(0, 0, 16, 16))
+            spinner.setStyle_(1)                 # a spinner, not a bar
+            spinner.setControlSize_(1)
+            spinner.startAnimation_(None)
+            self._row(card, "Writing model", text, spinner)
 
         @objc.python_method
         def _set_cleanup_state(self, state):
-            had = self._cleanup_state is not None
+            changed = state != self._cleanup_state
             self._cleanup_state = state
-            self._paint_cleanup_status()
-            if self._tab == "Apps" and had != (state is not None):
-                # The Apps pane shows the line only while there is something
-                # to say: rebuild it, keeping its scroll position.
-                y = self._scroll.contentView().bounds().origin.y
-                self._show_pane("Apps")
-                self._panes["Apps"].scrollPoint_(NSMakePoint(0, y))
+            if not changed or self._tab != "Writing":
+                return
+            if NSRunLoop.currentRunLoop().currentMode() == NSEventTrackingRunLoopMode:
+                # A menu is open: replacing its pop-up now would lose the choice
+                # being made. Wait until it closes.
+                self.performSelector_withObject_afterDelay_inModes_(
+                    "modelStateChanged:", None, 0.0, [NSDefaultRunLoopMode])
+            else:
+                self.modelStateChanged_(None)
+
+        def modelStateChanged_(self, _arg):
+            if self._tab == "Writing":
+                self._refresh()
+                if self._cleanup_state:
+                    self._announce(self._cleanup_state[0])
 
         @objc.python_method
         def _prepare_cleanup_model(self):
-            """A setting now needs the on-device model (Light/Full cleanup or a
+            """A setting now needs the on-device model (Light/Full clean up or a
             writing style). Download it OFF the GPU lock, load it, and say so —
             this used to happen silently, and a failed download only reached
             the log."""
@@ -11135,8 +11674,8 @@ def _settings_controller_class():
                 return
             download = _hf_cached_snapshot(repo) is None
             self._set_cleanup_state((
-                "Downloading the on-device model (about 0.9 GB, one time)…"
-                if download else "Loading the on-device model…", False))
+                "Downloading, about 0.9 GB. This happens once."
+                if download else "Getting ready…", False))
             lock = getattr(self._app, "_transcribe_lock", None)
 
             def _work():
@@ -11170,7 +11709,7 @@ def _settings_controller_class():
                         why = why[:89].rstrip() + "…"
                     self._set_cleanup_state((
                         f"Couldn't {'download' if download else 'load'} the "
-                        f"on-device model: {why}", True))
+                        f"writing model: {why}", True))
                 NSOperationQueue.mainQueue().addOperationWithBlock_(_main)
 
             self._cleanup_thread = threading.Thread(
@@ -11187,19 +11726,7 @@ def _settings_controller_class():
         def retryCleanupModel_(self, _sender):
             self._prepare_cleanup_model()
 
-        # ---- Apps pane: the default writing style + per-app profiles ---------
-        @objc.python_method
-        def _style_popup(self, frame, current, action, tag):
-            pop = NSPopUpButton.alloc().initWithFrame_pullsDown_(frame, False)
-            pop.addItemsWithTitles_([STYLE_LABELS[s] for s in STYLE_ORDER])
-            pop.selectItemAtIndex_(
-                STYLE_ORDER.index(current) if current in STYLE_ORDER else 0)
-            pop.setFont_(G.font(G.BODY, G.REGULAR))
-            pop.setTag_(tag)
-            pop.setTarget_(self)
-            pop.setAction_(action)
-            return pop
-
+        # ---- Writing: a style per app -----------------------------------------
         @objc.python_method
         def _profiles(self):
             """A private, mutable copy of the configured profiles."""
@@ -11208,132 +11735,157 @@ def _settings_controller_class():
 
         @objc.python_method
         def _save_profiles(self, profiles):
-            profiles = _clean_app_profiles(profiles)
-            self._save("app_profiles", profiles)
+            self._save("app_profiles", _clean_app_profiles(profiles))
             # A style needs the ~1 GB on-device model: fetch/load it now, in
             # the background, not inside the next dictation.
             self._prepare_cleanup_model()
-            self._show_pane("Apps")
+            if self._tab == "Writing":
+                self._refresh()
 
         @objc.python_method
-        def _running_apps(self, exclude_bundles):
-            """[(name, bundle_id)] of ordinary (Dock) apps running now, A–Z."""
-            out, seen = [], set()
-            try:
-                from AppKit import NSWorkspace
-                for a in NSWorkspace.sharedWorkspace().runningApplications():
-                    if int(a.activationPolicy()) != 0:      # regular apps only
-                        continue
-                    bid = str(a.bundleIdentifier() or "")
-                    name = str(a.localizedName() or "")
-                    if (not name or not bid or bid == APP_BUNDLE_ID
-                            or int(a.processIdentifier()) == os.getpid()
-                            or bid.lower() in exclude_bundles or bid in seen):
-                        continue
-                    seen.add(bid)
-                    out.append((name, bid))
-            except Exception:  # noqa: BLE001
-                pass
+        def _profile_row(self, card, i, prof):
+            name = str(prof.get("app") or "")
+            style = str(prof.get("style") or self._cfg("style", "verbatim"))
+            # No "style" key means the profile inherits the default above.
+            pop = self._popup([s[1] for s in STYLES],
+                              STYLE_ORDER.index(style) if style in STYLE_ORDER else 0,
+                              "profileStyleChanged:")
+            pop.setAccessibilityLabel_(f"Writing style for {name}")
+            pop.setIdentifier_(f"style.{prof.get('bundle_id') or name}")
+            remove = G.icon_button("minus.circle", f"Remove {name} from this list",
+                                   self, "removeAppProfile:")
+            remove.setIdentifier_(f"remove.{prof.get('bundle_id') or name}")
+            for v in (pop, remove):
+                v.setTag_(self._tag())
+                self._profile_rows[int(v.tag())] = i
+            extras = describe_profile_extras(prof).replace(": ", " ")
+            self._row(card, name, ("Also: " + extras) if extras else None,
+                      self._group(pop, remove, gap=6.0),
+                      icon=self._app_icon(name, prof.get("bundle_id")))
+
+        @objc.python_method
+        def _app_icon(self, name, bundle_id):
+            """The app's own icon, or the plain app icon when it isn't installed."""
+            ws = NSWorkspace.sharedWorkspace()
+            url = (ws.URLForApplicationWithBundleIdentifier_(bundle_id)
+                   if bundle_id else None)
+            where = url.path() if url is not None else (
+                ws.fullPathForApplication_(name) if name else None)
+            return (ws.iconForFile_(where) if where else
+                    ws.iconForContentType_(self._app_type()))
+
+        @objc.python_method
+        def _app_type(self):
+            return objc.lookUpClass("UTType").typeWithIdentifier_(
+                "com.apple.application-bundle")
+
+        @objc.python_method
+        def _running_apps(self):
+            """[(name, bundle_id, icon)] of ordinary (Dock) apps running now that
+            have no style of their own yet, A–Z."""
+            seen = {str(p.get("bundle_id") or "").lower() for p in self._profiles()}
+            out = []
+            for a in NSWorkspace.sharedWorkspace().runningApplications():
+                bid = str(a.bundleIdentifier() or "")
+                name = str(a.localizedName() or "")
+                if (int(a.activationPolicy()) != 0 or not name or not bid
+                        or bid == APP_BUNDLE_ID or bid.lower() in seen
+                        or int(a.processIdentifier()) == os.getpid()):
+                    continue
+                seen.add(bid.lower())
+                out.append((name, bid, a.icon()))
             return sorted(out, key=lambda t: t[0].lower())
 
+        def menuNeedsUpdate_(self, menu):
+            """“Add App”: what is running now, then a way to any other app. The
+            first item is the button's own title."""
+            while menu.numberOfItems() > 1:
+                menu.removeItemAtIndex_(1)
+            for name, bid, icon in self._running_apps():
+                item = menu.addItemWithTitle_action_keyEquivalent_(
+                    name, "addRunningApp:", "")
+                item.setTarget_(self)
+                item.setRepresentedObject_(bid)
+                if icon is not None:
+                    icon = icon.copy()
+                    icon.setSize_(NSMakeSize(16, 16))
+                    item.setImage_(icon)
+                    if item.respondsToSelector_("setPreferredImageVisibility:"):
+                        item.setPreferredImageVisibility_(1)    # macOS 27 hides them
+            if menu.numberOfItems() > 1:
+                menu.addItem_(NSMenuItem.separatorItem())
+            menu.addItemWithTitle_action_keyEquivalent_(
+                "Other…", "addOtherApp:", "").setTarget_(self)
+
+        def addRunningApp_(self, item):
+            self._add_app(str(item.title()), str(item.representedObject()))
+
+        def addOtherApp_(self, _sender):
+            from Cocoa import NSURL
+            panel = NSOpenPanel.openPanel()
+            panel.setDirectoryURL_(NSURL.fileURLWithPath_("/Applications"))
+            panel.setAllowedContentTypes_([self._app_type()])
+            panel.setMessage_("Choose an app to give its own writing style.")
+            panel.setPrompt_("Add")
+
+            def done(response):
+                if int(response) == 1:           # NSModalResponseOK
+                    self._add_app_at(str(panel.URL().path()))
+            panel.beginSheetModalForWindow_completionHandler_(self._win, done)
+
         @objc.python_method
-        def _pane_apps(self):
-            self._profile_rows = {}
+        def _add_app_at(self, where):
+            from Cocoa import NSBundle, NSFileManager
+            bundle = NSBundle.bundleWithPath_(where)
+            name = str(NSFileManager.defaultManager().displayNameAtPath_(where))
+            if name.lower().endswith(".app"):
+                name = name[:-4]
+            self._add_app(name, str((bundle and bundle.bundleIdentifier()) or ""))
+
+        @objc.python_method
+        def _add_app(self, name, bundle_id):
+            # _clean_app_profiles keeps the first entry of an app added twice.
+            self._save_profiles(self._profiles() + [
+                {"app": name, "bundle_id": bundle_id,
+                 "style": suggested_style_for_app(bundle_id)}])
+
+        def profileStyleChanged_(self, sender):
+            idx = self._profile_rows.get(int(sender.tag()))
+            i = int(sender.indexOfSelectedItem())
             profiles = self._profiles()
-            pane = self._pane()
-            y = PANE_TOP
-            _intro, ih = self._note(
-                pane, "früt Flow can write differently depending on where you "
-                "dictate — paragraphs in Mail, no closing period in Slack, bullets "
-                "in Notes. Styles run on this Mac; if a rewrite would add, drop or "
-                "answer anything, your exact words are typed instead.", y)
-            y += ih + 14
+            if idx is None or not (0 <= idx < len(profiles)) \
+                    or not (0 <= i < len(STYLE_ORDER)):
+                return
+            profiles[idx]["style"] = STYLE_ORDER[i]
+            self._save_profiles(profiles)
 
-            card = self._card(pane, y)
-            self._row(card, "Writing style",
-                      "Used in every app without a profile below",
-                      self._style_popup(
-                          NSMakeRect(0, 0, 124, 25),
-                          str(self._cfg("style", "verbatim")),
-                          "defaultStyleChanged:", self._tag()))
-            y += self._close(card) + SECTION_GAP
-            self._cleanup_views.pop("Apps", None)
-            if self._cleanup_state is not None:
-                # 8pt under the card, then the usual gap to the next section.
-                y -= SECTION_GAP - 8
-                y += self._cleanup_status_slot(pane, "Apps", y) + SECTION_GAP
+        def removeAppProfile_(self, sender):
+            idx = self._profile_rows.get(int(sender.tag()))
+            profiles = self._profiles()
+            if idx is None or not (0 <= idx < len(profiles)):
+                return
+            self._undo.registerUndoWithTarget_selector_object_(
+                self, "putBackProfiles:", self._profiles())
+            self._undo.setActionName_("Remove App")
+            del profiles[idx]
+            self._save_profiles(profiles)
 
-            y += self._section(
-                pane, "app profile" if len(profiles) == 1 else "app profiles", y)
-            y += self._profile_rows_card(pane, y, profiles) + 12
+        def putBackProfiles_(self, profiles):
+            self.show_pane("Writing")
+            self._save_profiles([dict(p) for p in profiles])
 
-            self._addable_apps = self._running_apps(
-                {str(p.get("bundle_id") or "").lower() for p in profiles})
-            add = NSPopUpButton.alloc().initWithFrame_pullsDown_(
-                NSMakeRect(0, 0, 200, 25), True)
-            add.setFrameOrigin_(NSMakePoint(
-                PAD - self._visible_rect(add).origin.x, y))
-            add.addItemWithTitle_("Add a running app…")
-            add.addItemsWithTitles_([name for name, _bid in self._addable_apps])
-            add.setFont_(G.font(G.BODY, G.REGULAR))
-            add.setTarget_(self)
-            add.setAction_("addAppProfile:")
-            add.setEnabled_(bool(self._addable_apps)
-                            and len(profiles) < _MAX_APP_PROFILES)
-            pane.addSubview_(add)
-            y += 25 + 12
-
-            _note, nh = self._note(
-                pane, "Open the app you want first, then add it here. Every style "
-                "except Verbatim uses the on-device language model (a one-time "
-                "download of about 0.9 GB). Notes condenses what you say — your "
-                "words as spoken stay in History. More per-app options (insert "
-                "method, leading space, keeping an app out of History) live in "
-                "config.json; see the README.", y, size=G.CAPTION, color=G.TEXT_3)
-            y += nh + PANE_BOTTOM
-            self._finish_pane(pane, y)
-            return pane
-
-        @objc.python_method
-        def _profile_rows_card(self, pane, y_top, profiles):
-            card = self._card(pane, y_top)
-            if not profiles:
-                self._row(card, "No app profiles yet",
-                          "Every app uses the writing style above.")
-                return self._close(card)
-
-            for i, prof in enumerate(profiles):
-                extras = describe_profile_extras(prof)
-                detail = ("also sets " + extras) if extras else (
-                    str(prof.get("bundle_id") or "matched by name"))
-                tag = self._tag()
-                self._profile_rows[tag] = i
-                # No "style" key means the profile inherits the default above.
-                popup = self._style_popup(
-                    NSMakeRect(0, 0, 112, 25),
-                    str(prof.get("style") or self._cfg("style", "verbatim")),
-                    "profileStyleChanged:", tag)
-                rm_tag = self._tag()
-                self._profile_rows[rm_tag] = i
-                rm = self._push_button("✕", "removeAppProfile:", tag=rm_tag,
-                                       tooltip="Remove this app profile")
-                self._row(card, str(prof.get("app") or ""), detail,
-                          self._group(popup, rm, gap=4.0), wrap=False)
-            return self._close(card)
-
+        # ---- Dictionary --------------------------------------------------------
         @objc.python_method
         def _correction_rows(self):
-            corrections = load_corrections()
             examples = load_correction_examples()
             rows = []
-            for heard, correct in corrections.items():
+            for heard, correct in load_corrections().items():
                 meta = examples.get(heard) or {}
                 rows.append({
                     "heard": str(heard),
                     "correct": str(correct),
                     "context": str(meta.get("context") or ""),
                     "app": str(meta.get("app") or ""),
-                    "count": int(meta.get("count") or 0),
                     "updated": float(meta.get("updated") or 0.0),
                 })
             rows.sort(key=lambda r: (r["updated"], r["heard"].lower()),
@@ -11341,400 +11893,188 @@ def _settings_controller_class():
             return rows
 
         @objc.python_method
-        def _correction_row_card(self, pane, y_top, rows):
-            card = self._card(pane, y_top)
-            if not rows:
-                self._row(card, "No saved corrections yet",
-                          "Words you teach, and fixes learned from your edits, "
-                          "show up here.")
-                return self._close(card)
-
-            for row in rows:
-                tag = self._tag()
-                self._correction_edit_rows[tag] = row
-                # Short facts first and the free-text context last, so a long
-                # context is what gets cut — at its end, not mid-word.
-                meta = []
-                if row["count"]:
-                    meta.append("used once" if row["count"] == 1
-                                else f"used {row['count']} times")
-                if row["app"]:
-                    meta.append(f"app: {row['app']}")
-                if row["context"]:
-                    meta.append(f"context: {row['context']}")
-                self._row(card, f"{row['heard']} → {row['correct']}",
-                          " · ".join(meta) if meta else "Applies everywhere",
-                          self._push_button("Edit", "editCorrection:", tag=tag),
-                          wrap=False, sub_break=4)
-            return self._close(card)
-
-        @objc.python_method
-        def _pane_corrections(self):
-            self._correction_edit_rows = {}
+        def _load_words(self, note=None):
+            """(Re)read the word list, filtered by the search field. `note` says
+            what just happened, in place of the count under the list."""
+            table = self._word_table
+            if table is None:
+                return
             rows = self._correction_rows()
-            pane = self._pane()
-            y = PANE_TOP
-            _intro, ih = self._note(
-                pane, "Saved corrections früt Flow applies before inserting text. "
-                "Context and app hints are used by on-device cleanup when they "
-                "match.", y)
-            y += ih + 14
-
-            # Above the list, not below it: auto-learned fixes can grow the list
-            # to hundreds of rows, and the way to add one must never scroll away.
-            card = self._card(pane, y)
-            self._row(card, "Teach a word",
-                      "Fix a word früt Flow keeps getting wrong",
-                      self._push_button("Teach…", "teachCorrection:"))
-            y += self._close(card) + SECTION_GAP
-
-            y += self._section(
-                pane,
-                "saved corrections" if len(rows) != 1 else "saved correction",
-                y)
-            y += self._correction_row_card(pane, y, rows) + PANE_BOTTOM
-            self._finish_pane(pane, y)
-            return pane
+            query = str(self._word_search.stringValue()).strip().casefold()
+            self._words = [r for r in rows if query in r["heard"].casefold()
+                           or query in r["correct"].casefold()]
+            self._word_search.setHidden_(len(rows) < SEARCH_FROM and not query)
+            table.reloadData()
+            self._word_empty.setHidden_(bool(self._words))
+            self._word_empty.setStringValue_(
+                f"No words match “{str(self._word_search.stringValue()).strip()}”"
+                if query else
+                "No words yet. Add one früt Flow keeps getting wrong.")
+            n = len(rows)
+            count = "1 word" if n == 1 else f"{n} words"
+            self._word_note.setStringValue_(
+                note or (f"{len(self._words)} of {count}" if query else
+                         count if n else ""))
+            self._fit()
 
         @objc.python_method
-        def _prompt_correction_value(self, title, message, default="",
-                                     required=False, button_title=None):
-            alert = NSAlert.alloc().init()
-            alert.setMessageText_(title)
-            alert.setInformativeText_(message)
-            alert.addButtonWithTitle_(
-                button_title or ("Save" if required else "Next"))
-            alert.addButtonWithTitle_("Cancel")
-            field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 0, 360, 24))
-            field.setStringValue_(str(default or ""))
-            alert.setAccessoryView_(field)
-            try:
-                alert.window().setInitialFirstResponder_(field)
-            except Exception:  # noqa: BLE001
-                pass
-            if alert.runModal() != 1000:
+        def _word_detail(self, row):
+            """Short facts first and the free-text example last, so a long
+            example is what gets cut."""
+            return " · ".join(s for s in (
+                row["app"], f"“{row['context']}”" if row["context"] else "") if s)
+
+        @objc.python_method
+        def _word_cell(self, table, i):
+            from Cocoa import (NSMutableAttributedString, NSFontAttributeName,
+                               NSForegroundColorAttributeName,
+                               NSMutableParagraphStyle, NSParagraphStyleAttributeName)
+            one_line = NSMutableParagraphStyle.alloc().init()
+            one_line.setLineBreakMode_(_TAIL)
+            row = self._words[i]
+            heard, correct = row["heard"], row["correct"]
+            if len(heard) + len(correct) > 48:
+                # What it is changed to matters more: leave it the room.
+                heard = _short(heard, max(20, 48 - len(correct)))
+            cell = table.makeViewWithIdentifier_owner_("wordCell", None)
+            if cell is None:
+                cell = _WordCell.alloc().init().fill(self)
+                cell.setIdentifier_("wordCell")
+            text = NSMutableAttributedString.alloc().initWithString_attributes_(
+                f"{heard} → {correct}",
+                {NSFontAttributeName: G.font(G.BODY),
+                 NSForegroundColorAttributeName: G.TEXT_1,
+                 NSParagraphStyleAttributeName: one_line})
+            # UTF-16 lengths: a word can hold an emoji.
+            head = len(f"{heard} → ".encode("utf-16-le")) // 2
+            text.addAttribute_value_range_(
+                NSForegroundColorAttributeName, G.TEXT_2, (0, head))
+            text.addAttribute_value_range_(
+                NSFontAttributeName, G.font(G.BODY, G.MEDIUM),
+                (head, text.length() - head))
+            cell.show_word(row, text, self._word_detail(row),
+                           table.tableColumns()[0].width(), i == 0)
+            return cell
+
+        @objc.python_method
+        def _word_row(self, sender):
+            """Which word an action is about: a button's own row, the row that was
+            right- or double-clicked, or (sender None) the selected one."""
+            table = self._word_table
+            if table is None:
                 return None
-            value = str(field.stringValue() or "")
-            if required and not _clean_text_value(value, max_chars=160):
-                return None
-            return value
+            i = int(table.selectedRow() if sender is None
+                    else table.rowForView_(sender) if isinstance(sender, NSButton)
+                    else table.clickedRow())
+            return i if 0 <= i < len(self._words) else None
+
+        def searchWords_(self, _sender):
+            self._load_words()
+
+        def addWord_(self, _sender):
+            self._app._show_teach_window(on_done=self._words_changed)
+
+        def editWord_(self, sender):
+            i = self._word_row(sender)
+            if i is not None:
+                self._app._show_teach_window(edit=self._words[i]["heard"],
+                                             on_done=self._words_changed)
 
         @objc.python_method
-        def _correction_edit_error(self, message):
-            alert = NSAlert.alloc().init()
-            alert.setMessageText_("Could not save correction")
-            alert.setInformativeText_(message)
-            alert.addButtonWithTitle_("OK")
-            alert.runModal()
+        def _words_changed(self):
+            self._load_words()
 
-        @objc.python_method
-        def _pane_privacy(self):
-            pane = self._pane()
-            y = PANE_TOP
-            # Not "macOS permissions": section headers are set in capitals, and
-            # "MACOS" is how the name must never be written.
-            y += self._section(pane, "Permissions", y)
-            card = self._card(pane, y)
-            self._perm_row(card, "mic", "Microphone", URL_MIC)
-            self._perm_row(card, "ax", "Accessibility", URL_AX)
-            self._perm_row(card, "input", "Input Monitoring", URL_INPUT)
-            y += self._close(card) + SECTION_GAP
-            y += self._section(pane, "On this Mac", y)
-            card = self._card(pane, y)
-            self._row(card, "Learn from my edits",
-                      "Auto-correct names you fix after pasting",
-                      self._switch("learn_from_edits",
-                                   bool(self._cfg("learn_from_edits", True))))
-            self._row(card, "Use names on screen",
-                      "Spell names like the text you're replying to",
-                      self._switch("context_awareness",
-                                   bool(self._cfg("context_awareness", True))))
-            self._row(card, "Dictation history",
-                      f"Keep the last {HISTORY_CAP} dictations on this Mac",
-                      self._switch("history_enabled",
-                                   bool(self._cfg("history_enabled", True))))
-            # Destructive and rare: it lives here, behind a confirmation, rather
-            # than as a bare button beside the History search field.
-            self._row(card, "Clear history",
-                      "Removes every saved dictation from this Mac",
-                      self._push_button("Clear…", "clearHistory:"))
-            y += self._close(card) + PANE_BOTTOM
-            self._finish_pane(pane, y)
-            self._refresh_permissions()
-            return pane
-
-        # ---- Help pane ----------------------------------------------------
-        # Plain-language explanation of every setting, grouped to mirror the
-        # other panes so a reader can map each entry back to the control that
-        # changes it. Descriptions wrap, so each card is laid out at a measured
-        # height (see _help_card).
-        HELP_GROUPS = (
-            ("General", (
-                ("Launch at login",
-                 "Registers a small background helper so früt Flow starts "
-                 "automatically after you sign in to your Mac. When it's on you "
-                 "never have to open the app yourself — the hotkey just works."),
-                ("Play sounds",
-                 "Plays a soft chime when a recording starts and another when it "
-                 "stops, so you get an audio cue without having to watch the "
-                 "screen. Turn it off for silent dictation."),
-                ("Show recording HUD",
-                 "Shows a small floating pill with a live waveform while you talk, "
-                 "so you can see it's listening. The pill never takes keyboard "
-                 "focus, so it won't interrupt whatever you're typing into."),
-                ("Theme",
-                 "Switches früt Flow's own windows between light and dark. "
-                 "“System” follows your macOS appearance automatically."),
-            )),
-            ("Dictation", (
-                ("Push-to-talk key",
-                 "The key you press to dictate. It works in any app, anywhere. "
-                 "The right Option key is the default because it's rarely used "
-                 "for anything else. Click Change, then press and release the "
-                 "key on its own. Command, Shift and Control work too, but "
-                 "they're part of everyday shortcuts, so früt Flow asks first."),
-                ("Activation",
-                 "“Hold” records only while the key is held down — let go "
-                 "and the text is inserted. “Toggle” starts on one press "
-                 "and stops on the next, so you don't have to keep holding for a "
-                 "long dictation."),
-                ("Insert method",
-                 "“Paste” drops the whole transcript in at once — fast, "
-                 "and what you'll usually want. “Type” simulates "
-                 "keystrokes one character at a time; it's slower but works in the "
-                 "few apps that block pasting. “Copy” only puts the text on "
-                 "the clipboard — you press Cmd-V yourself, and no Accessibility "
-                 "permission is needed."),
-                ("Max recording length",
-                 "A safety cap. If a recording ever runs this long without "
-                 "stopping, früt Flow ends it automatically so a stuck key can't "
-                 "record forever. It doesn't shorten normal dictations."),
-            )),
-            ("Model", (
-                ("Transcription engine",
-                 "The engine that turns speech into text. “Parakeet” "
-                 "runs on your Apple-Silicon GPU — fast, private, and "
-                 "recommended. “Whisper” is an alternative on-device "
-                 "model. Both run entirely on your Mac — your voice never "
-                 "leaves the device, and neither engine needs an account or "
-                 "API key."),
-                ("Spoken language",
-                 "The language you dictate in. “Auto” lets the engine "
-                 "detect it per dictation — great if you mix languages. "
-                 "“English”/“Español” lock it in, which is a bit "
-                 "more accurate if you only ever use one. Anything except "
-                 "English needs the Multilingual model, so picking Auto or "
-                 "Español switches it for you. Takes effect after Restart."),
-                ("Language model",
-                 "Which Parakeet model to load. “English” is tuned for "
-                 "English only; “Multilingual” understands about 25 "
-                 "languages, Spanish included, and detects which one you're "
-                 "speaking. This one takes effect after you Restart the app."),
-                ("Cleanup",
-                 "How much früt Flow tidies the raw transcript before inserting "
-                 "it. “None” keeps the engine's words as-is (your taught "
-                 "corrections still apply). “Basic” also fixes fillers, "
-                 "spacing, and capitalization, and converts spoken punctuation "
-                 "— “quote … end quote” becomes real quotation marks, "
-                 "“new paragraph” a blank line, “question mark” a ?, "
-                 "and in Spanish “abrir comillas”, “punto y aparte”, "
-                 "“signo de interrogación” and friends. "
-                 "“Light” and “Full” add a model that runs on this Mac — "
-                 "no cloud, no API key, still private. “Light” fixes "
-                 "grammar, punctuation and sound-alike words (their/there, "
-                 "“should of” → “should have”) and never changes, adds "
-                 "or drops any other word you said. “Full” lets the model "
-                 "correct more freely, so now and then it rewords a phrase."),
-                ("Normalize audio",
-                 "Boosts quiet or whispered speech before transcription so soft "
-                 "talking is still picked up clearly. Leave it on unless your "
-                 "microphone already runs hot."),
-            )),
-            ("Apps", (
-                ("Writing style",
-                 "How your dictation is written down. “Verbatim” types your "
-                 "words as spoken. “Polish” also drops false starts and "
-                 "repeated words (“I'll, I'll send it” becomes “I'll send "
-                 "it”) and fixes grammar slips. “Email” adds an email's "
-                 "layout — greeting, short paragraphs, sign-off — using only "
-                 "what you actually said. “Message” is Polish for chat, "
-                 "with no closing period. “Notes” condenses what you say into "
-                 "“- ” bullets. All of it runs on this Mac with the same "
-                 "on-device model as Light and Full cleanup — no cloud, no API "
-                 "key."),
-                ("If a rewrite goes wrong",
-                 "Every rewrite is checked before it is typed. If the model "
-                 "answered your question instead of writing it down, added or "
-                 "dropped a name or a number, or lost too many of your words, "
-                 "früt Flow types your exact words instead. When a style did "
-                 "change the text, History keeps the words as you spoke them."),
-                ("App profiles",
-                 "Pick a writing style per app, and früt Flow switches by itself "
-                 "when you dictate there — Email in Mail, Message in Slack, "
-                 "Notes in Obsidian. Open the app, then choose it under “Add a "
-                 "running app”. Apps without a profile use the writing style at "
-                 "the top of the pane."),
-            )),
-            ("Privacy", (
-                ("macOS permissions",
-                 "The three system permissions früt Flow needs. Microphone lets "
-                 "it hear your dictation, Accessibility lets it paste into other "
-                 "apps, and Input Monitoring lets it detect your global hotkey. "
-                 "Grant them from the Privacy pane — you're only asked once."),
-                ("Learn from my edits",
-                 "When on, if you correct a word right after früt Flow pastes it "
-                 "(a name it misheard, say), it remembers the fix and applies it "
-                 "next time. Everything it learns is stored on this Mac only."),
-                ("Use names on screen",
-                 "When on, früt Flow glances at the text field you're typing in "
-                 "and the window's title, and spells names the way they already "
-                 "appear there — “Versal” becomes “Vercel” when Vercel "
-                 "is in the email you're answering. It uses the Accessibility "
-                 "permission you already granted, only replaces words that aren't "
-                 "real words, and keeps nothing: the text is read for that one "
-                 "dictation and never stored or logged."),
-                ("Dictation history",
-                 f"Keeps your last {HISTORY_CAP} dictations on this Mac so you can "
-                 "find and copy one again in the History window. Turn it off and "
-                 "new dictations aren't saved; “Clear history” removes the ones "
-                 "already there. The time-saved count is kept either way."),
-            )),
-        )
-
-        @objc.python_method
-        def _pane_help(self):
-            pane = self._pane()
-            y = PANE_TOP
-            _intro, ih = self._note(
-                pane, "What each setting does. Everything below runs entirely on "
-                "your Mac — there's no account and nothing to configure online.", y)
-            y += ih + 14
-            for title, entries in self.HELP_GROUPS:
-                y += self._section(pane, title, y)
-                y += self._help_card(pane, y, entries) + SECTION_GAP
-            y += PANE_BOTTOM - SECTION_GAP
-            self._finish_pane(pane, y)
-            return pane
-
-        @objc.python_method
-        def _wrap_height(self, label, width):
-            """Height a wrapping label needs in a frame `width` wide. Measures the
-            text's word-wrapped bounding rect (deterministic across macOS
-            versions) at the width the label really wraps at — its frame less a
-            2pt bearing each side; measuring at the full frame width can come up a
-            line short, and a wrapping label silently drops a line that does not
-            fit. Falls back to a crude char-count estimate so a pyobjc quirk can
-            never zero-height a card and clip the text."""
-            import math
-            label.setPreferredMaxLayoutWidth_(width)
-            h = 0.0
+        def deleteWord_(self, sender):
+            i = self._word_row(sender)
+            if i is None:
+                return
+            heard = self._words[i]["heard"]
             try:
-                from Cocoa import (NSAttributedString, NSFontAttributeName,
-                                   NSStringDrawingUsesLineFragmentOrigin as _LFO)
-                s = NSAttributedString.alloc().initWithString_attributes_(
-                    str(label.stringValue()), {NSFontAttributeName: label.font()})
-                rect = s.boundingRectWithSize_options_(
-                    NSMakeSize(width - 2 * BEARING, 100000.0), _LFO)
-                h = math.ceil(rect.size.height) + 3.0
-            except Exception:  # noqa: BLE001
-                h = 0.0
-            if h < 15.0:
-                txt = str(label.stringValue())
-                cpl = max(1, int(width / 6.6))
-                lines = 0
-                for para in (txt.split("\n") or [txt]):
-                    lines += max(1, math.ceil(len(para) / cpl))
-                h = 16.0 * lines
-            return h
+                gone = delete_correction(heard)
+            except Exception as e:  # noqa: BLE001  disk full / damaged file
+                alert = NSAlert.alloc().init()
+                alert.setMessageText_("Couldn't delete the word")
+                alert.setInformativeText_(str(e))
+                alert.addButtonWithTitle_("OK")
+                alert.runModal()
+                return
+            note = None
+            if gone:
+                self._undo.registerUndoWithTarget_selector_object_(
+                    self, "putBackWord:", gone)
+                self._undo.setActionName_("Delete Word")
+                note = f"Deleted “{heard}”. Press ⌘Z to undo."
+                self._announce(note)
+            self._load_words(note)
+            if self._words:                      # keep going from the same place
+                self._select_word(min(i, len(self._words) - 1))
+
+        def putBackWord_(self, gone):
+            restore_correction(gone)
+            self.show_pane("Dictionary")
+            self._select_word(next((i for i, r in enumerate(self._words)
+                                    if r["heard"] == gone["heard"]), None))
 
         @objc.python_method
-        def _help_card(self, pane, y_top, entries):
-            """One card whose rows are (title, wrapping description), each as tall
-            as its text. Returns the card's height so the caller can advance."""
-            label_w = CONTENT_W - 2 * ROW_PAD_X + 2 * BEARING   # text: pad to pad
-            title_font = G.font(G.BODY, G.MEDIUM)
-            body_font = G.font(G.SECONDARY, G.REGULAR)
-            line = G.LINE_H[G.BODY]
-            GAP = 16.0           # vertical space between entries (divider centered)
-            TBG = 4.0            # gap between an entry's title and its body
+        def _select_word(self, i):
+            if i is not None:
+                self._word_table.selectRowIndexes_byExtendingSelection_(
+                    NSIndexSet.indexSetWithIndex_(i), False)
+                self._word_table.scrollRowToVisible_(i)
 
-            card = self._card(pane, y_top)
-            view = card.view
-            y = ROW_PAD_Y
-            for i, (title, body) in enumerate(entries):
-                if i > 0:
-                    view.addSubview_(G.hairline(NSMakeRect(
-                        ROW_PAD_X, y - GAP / 2.0, CONTENT_W - ROW_PAD_X, 1)))
-                t = NSTextField.labelWithString_(title)
-                t.setFont_(title_font)
-                t.setTextColor_(TITLE_COL)
-                t.setFrame_(NSMakeRect(ROW_PAD_X - BEARING, y, label_w, line))
-                view.addSubview_(t)
-                b = NSTextField.wrappingLabelWithString_(body)
-                b.setFont_(body_font)
-                b.setTextColor_(SUB_COL)
-                b.setSelectable_(False)
-                bh = self._wrap_height(b, label_w)
-                b.setFrame_(NSMakeRect(ROW_PAD_X - BEARING, y + line + TBG,
-                                       label_w, bh))
-                view.addSubview_(b)
-                y += line + TBG + bh + (GAP if i < len(entries) - 1 else 0.0)
-            card.y = y + ROW_PAD_Y
-            return self._close(card)
+        # ---- the main menu, which reaches this window's delegate --------------
+        def windowWillReturnUndoManager_(self, _win):
+            return self._undo
 
+        def findInWindow_(self, _sender):
+            self._win.makeFirstResponder_(self._word_search)
+
+        def delete_(self, _sender):
+            self.deleteWord_(None)
+
+        def validateMenuItem_(self, item):
+            action = str(item.action())
+            if action == "findInWindow:":
+                return bool(self._word_search and not self._word_search.isHidden())
+            if action == "delete:":
+                return bool(self._word_table is not None
+                            and self._win.firstResponder() is self._word_table
+                            and self._word_table.selectedRow() >= 0)
+            if action in ("editWord:", "deleteWord:"):
+                return self._word_row(item) is not None
+            return True
+
+        # ---- Privacy: permissions ------------------------------------------------
         @objc.python_method
-        def _finish_pane(self, pane, total_h):
-            f = pane.frame()
-            pane.setFrameSize_(NSMakeSize(f.size.width, max(total_h, 10)))
-
-        @objc.python_method
-        def _perm_row(self, card, key, title, url):
-            """A permission: monochrome glyph, title, and its state. Granted needs
-            no ornament — plain text. Only a permission that still needs action
-            gets a control, and that control gets the accent."""
-            sym = {"mic": "mic.fill", "ax": "cursorarrow.click",
-                   "input": "keyboard"}.get(key, "lock")
+        def _perm_row(self, card, key, title, why, symbol, anchor):
+            """A permission and its state: a green check, or the way to turn it on."""
+            on = self._value_label("On")
+            check = NSImageView.imageViewWithImage_(_symbol_image(
+                "checkmark.circle.fill", 14.0,
+                colors=[NSColor.whiteColor(), NSColor.systemGreenColor()]))
+            check.setFrameSize_(NSMakeSize(16, 16))
+            check.setAccessibilityElement_(False)
+            state = self._group(check, on, gap=4.0)
+            btn = self._button("Turn On…", "permClicked:")
             tag = self._tag()
-            font = G.font(G.BODY, G.MEDIUM)
-            w = G.title_width("Grant", font) + 24.0
-            box = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, max(w, 60.0), 22))
-            bw = box.frame().size.width
-            granted = self._value_label("Granted", width=bw)
-            granted.setFrameOrigin_(NSMakePoint(BEARING, 3))   # text flush right
-            granted.setHidden_(True)
-            box.addSubview_(granted)
-            grant = G.accent_button("Grant", self, "permClicked:")
-            grant.setTag_(tag)
-            grant.setFrame_(NSMakeRect(bw - w, 0, w, 22))
-            grant.setHidden_(True)
-            box.addSubview_(grant)
-            self._row(card, title, control=box, glyph=sym, pad_y=10.0)
-            self._perm_rows[key] = {"granted": granted, "button": grant,
-                                    "url": url, "tag": tag}
+            btn.setTag_(tag)
+            vis = self._visible_rect(btn).size
+            box = _FlippedPane.alloc().initWithFrame_(
+                NSMakeRect(0, 0, vis.width, vis.height))
+            for v in (state, btn):
+                r = self._visible_rect(v)
+                v.setFrameOrigin_(NSMakePoint(
+                    vis.width - r.size.width - r.origin.x,
+                    vis.height / 2.0 - (r.origin.y + r.size.height / 2.0)))
+                v.setHidden_(True)
+                box.addSubview_(v)
+            self._row(card, title, why, box, icon=_symbol_image(symbol, 16.0),
+                      info=key if key in INFO else None)
+            btn.setAccessibilityLabel_(f"Turn On {title}…")
+            self._perm_rows[key] = {"on": state, "button": btn,
+                                    "url": _PRIVACY_URL + anchor}
             self._perm_tag_to_key[tag] = key
 
-        # ---- hotkey display ----------------------------------------------
-        @objc.python_method
-        def _hotkey_display(self):
-            name = str(getattr(self._app, "hotkey_name", "") or
-                       self._cfg("hotkey", "alt_r"))
-            return _hotkey_display_name(name)
-
-        # ---- launchd agent reflection (read-only) ------------------------
-        @objc.python_method
-        def _agent_loaded(self):
-            import subprocess
-            import os
-            try:
-                r = subprocess.run(
-                    [LAUNCHCTL, "print",
-                     f"gui/{os.getuid()}/{AGENT_LABEL}"],
-                    capture_output=True, timeout=3)
-                return r.returncode == 0
-            except Exception:  # noqa: BLE001
-                return False
-
-        # ---- permission status -------------------------------------------
         @objc.python_method
         def _mic_granted(self):
             try:
@@ -11763,67 +12103,86 @@ def _settings_controller_class():
 
         @objc.python_method
         def _refresh_permissions(self):
+            """Runs once a second while the window is open, so a permission turned
+            on in System Settings shows here by itself."""
             state = (("mic", self._mic_granted()),
                      ("ax", self._ax_granted()),
                      ("input", self._input_granted()))
-            # Runs at 1 Hz while the window is open: skip the relayout unless a
-            # permission actually changed.
-            if state == getattr(self, "_perm_state", None):
+            if state == self._perm_state:
                 return
+            first = self._perm_state is None
             self._perm_state = state
             for key, granted in state:
                 row = self._perm_rows.get(key)
-                if not row:
-                    continue
-                row["granted"].setHidden_(granted is not True)
-                row["button"].setHidden_(granted is True)
-                if granted is not True:
+                if row:
                     # None: the status API was unavailable — System Settings is
                     # still where to look, so keep the way there.
-                    G.set_button_title(
-                        row["button"], "Grant" if granted is False else "Check",
-                        G.INK)
+                    row["on"].setHidden_(granted is not True)
+                    row["button"].setHidden_(granted is True)
+            if not first:
+                self._place_banner()             # it may take a restart to count
 
-        # ---- pane swap ----------------------------------------------------
-        @objc.python_method
-        def _show_pane(self, name):
-            if name == "Corrections":
-                self._panes[name] = self._pane_corrections()
-            elif name == "Apps":
-                # Rebuilt on every visit: its rows ARE the profile list, and the
-                # "Add app" menu lists whatever is running right now.
-                self._panes[name] = self._pane_apps()
-            pane = self._panes.get(name)
-            if pane is None:
+        def permClicked_(self, sender):
+            key = self._perm_tag_to_key.get(int(sender.tag()))
+            row = self._perm_rows.get(key) if key else None
+            if not row:
                 return
-            self._tab = name
-            self._pane_title.setStringValue_(name)
-            for i, row in enumerate(self._side_rows):
-                row.set_selected(TABS[i] == name)
-            self._scroll.setDocumentView_(pane)
-            vh = self._scroll.contentSize().height
-            if pane.frame().size.height < vh:
-                pane.setFrameSize_(NSMakeSize(pane.frame().size.width, vh))
-            # Flipped doc: top is origin (0,0).
-            pane.scrollPoint_(NSMakePoint(0, 0))
+            _prompt_permission(key)     # puts früt Flow on the pane's list
+            try:
+                subprocess.Popen([OPEN, row["url"]])
+            except Exception:  # noqa: BLE001
+                pass
+
+        def clearHistory_(self, _sender):
+            alert = NSAlert.alloc().init()
+            alert.setMessageText_("Clear your dictation history?")
+            alert.setInformativeText_(
+                "This permanently removes every saved dictation. Text you've "
+                "already typed stays where it is.")
+            alert.addButtonWithTitle_("Clear History")   # first button -> 1000
+            alert.addButtonWithTitle_("Cancel")
+            if alert.runModal() != 1000:            # NSAlertFirstButtonReturn
+                return
+            clear_history()
+            # An open History window is showing the list that was just removed.
+            hist = getattr(self._app, "_history_ctrl", None)
+            if hist is not None:
+                try:
+                    hist._reload()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._refresh()
+
+        # ---- launchd agent reflection (read-only) ------------------------
+        @objc.python_method
+        def _agent_loaded(self):
+            try:
+                r = subprocess.run(
+                    [LAUNCHCTL, "print",
+                     f"gui/{os.getuid()}/{AGENT_LABEL}"],
+                    capture_output=True, timeout=3)
+                return r.returncode == 0
+            except Exception:  # noqa: BLE001
+                return False
 
         # ---- show / activation policy ------------------------------------
         @objc.python_method
-        def show(self):
+        def show(self, pane=None):
+            """Open (or re-focus) the window, on `pane` or where it was left."""
             app = NSApplication.sharedApplication()
             app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
             app.activateIgnoringOtherApps_(True)
-            self._config_alert_shown = False   # warn again, once per opening
-            self._refresh_permissions()
-            # The Corrections list is rebuilt from disk on each visit; a window
-            # reopened on that tab after a "Teach a Word" must not show the old list.
-            if getattr(self, "_tab", None) == "Corrections":
-                try:
-                    self._show_pane("Corrections")
-                except Exception:  # noqa: BLE001
-                    pass
+            self._open_at(pane)
             self._win.makeKeyAndOrderFront_(None)
             self._ensure_perm_timer()
+
+        @objc.python_method
+        def _open_at(self, pane):
+            self._config_alert_shown = False   # warn again, once per opening
+            if pane in PANE_NAMES and pane != self._tab:
+                self.show_pane(pane)
+            else:
+                self._refresh()                # it may have changed elsewhere
 
         @objc.python_method
         def _ensure_perm_timer(self):
@@ -11855,31 +12214,44 @@ def _settings_controller_class():
             NSOperationQueue.mainQueue().addOperationWithBlock_(
                 lambda: _sync_activation_policy())
 
+        # ---- the dictation key --------------------------------------------
+        KEY_HINT = "Works in every app."
+        KEY_LISTENING = "Press one key by itself. Esc cancels."
+        KEY_SHORTCUT = "That was a shortcut. Not changed."
+        KEY_TYPING = "You type with that key. Try ⌥ or Fn."
+        KEY_HINTS = (KEY_HINT, KEY_LISTENING, KEY_SHORTCUT, KEY_TYPING)
+
         @objc.python_method
-        def _update_hotkey_display(self):
-            if self._hotkey_value_label is not None:
-                self._hotkey_value_label.setStringValue_(self._hotkey_display())
-                self._hotkey_value_label.setToolTip_(None)   # drop a capture hint
-            if self._hotkey_change_button is not None:
-                self._hotkey_change_button.setTitle_("Change")
-                self._hotkey_change_button.setEnabled_(True)
+        def _hotkey_display(self):
+            name = str(getattr(self._app, "hotkey_name", "") or
+                       self._cfg("hotkey", "alt_r"))
+            shown, glyph = _hotkey_display_name(name), _hotkey_glyph(name)
+            return shown if glyph == shown else f"{glyph} {shown}"
+
+        @objc.python_method
+        def _hotkey_control(self):
+            lbl = self._value_label(self._hotkey_display(), width=130.0)
+            btn = self._button("Change…", "changeHotkey:")
+            self._hotkey_value_label = lbl
+            self._hotkey_change_button = btn
+            return self._group(lbl, btn)
+
+        @objc.python_method
+        def _show_hotkey(self, value=None, hint=KEY_HINT, button="Change…"):
+            if self._hotkey_row is None:         # another pane is showing
+                return
+            self._hotkey_value_label.setStringValue_(value or self._hotkey_display())
+            self._hotkey_change_button.setTitle_(button)
+            self._set_sub(self._hotkey_row, hint)
+            if hint != self.KEY_HINT:
+                self._announce(hint)
 
         @objc.python_method
         def _start_hotkey_capture(self):
             if self._hotkey_capture_monitor is not None:
                 return
             self._hotkey_pending_vk = None
-            if self._hotkey_change_button is not None:
-                self._hotkey_change_button.setTitle_("Press key")
-            if self._hotkey_value_label is not None:
-                self._hotkey_value_label.setStringValue_("Listening…")
-                self._hotkey_value_label.setToolTip_(
-                    "Press and release the key you want to hold for dictation, "
-                    "on its own. Shortcuts such as ⌘W are ignored; Esc cancels.")
-            try:
-                self._win.makeFirstResponder_(self._win.contentView())
-            except Exception:  # noqa: BLE001
-                pass
+            self._show_hotkey("Press a key…", self.KEY_LISTENING, "Cancel")
             mask = EVENT_MASK_KEY_DOWN | EVENT_MASK_FLAGS_CHANGED
             self._hotkey_capture_monitor = (
                 NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
@@ -11895,7 +12267,7 @@ def _settings_controller_class():
                     NSEvent.removeMonitor_(mon)
                 except Exception:  # noqa: BLE001
                     pass
-            self._update_hotkey_display()
+            self._show_hotkey()
 
         @objc.python_method
         def _capture_hotkey_event(self, event):
@@ -11944,16 +12316,9 @@ def _settings_controller_class():
             # Same reasoning for every key you type with: bound as the
             # hotkey, Space/Return/a letter would stop typing in every app.
             # Say so and keep listening for a usable key (Esc still cancels).
-            problem = _hotkey_capture_problem(keycode)
-            if problem:
-                lbl = self._hotkey_value_label
-                if lbl is not None:
-                    lbl.setStringValue_(problem)
-                    lbl.setToolTip_(
-                        "As the hotkey this key would stop typing in every "
-                        "app. Press and release a modifier (⌥ Fn ⌘ ⌃ ⇧) on its "
-                        "own, a function key or a keypad key instead — or Esc "
-                        "to cancel.")
+            if _hotkey_capture_problem(keycode):
+                self._show_hotkey(_VK_LABELS.get(keycode, "That key"),
+                                  self.KEY_TYPING, "Cancel")
                 return
             self._finish_hotkey_capture(keycode)
 
@@ -11961,16 +12326,13 @@ def _settings_controller_class():
         def _cancel_hotkey_capture(self):
             """A shortcut was pressed while listening: bind nothing."""
             self._end_hotkey_capture()
-            lbl = self._hotkey_value_label
-            if lbl is None:
-                return
-            lbl.setStringValue_("Shortcut ignored")
+            self._show_hotkey(hint=self.KEY_SHORTCUT)
 
             def _back(_t):
                 if self._hotkey_capture_monitor is None:
-                    self._update_hotkey_display()
+                    self._show_hotkey()
             NSTimer.scheduledTimerWithTimeInterval_repeats_block_(
-                1.6, False, _back)
+                3.0, False, _back)
 
         @objc.python_method
         def _finish_hotkey_capture(self, keycode):
@@ -12009,260 +12371,46 @@ def _settings_controller_class():
             alert.addButtonWithTitle_("Cancel")
             return int(alert.runModal()) == 1000
 
-        # ---- Obj-C action selectors --------------------------------------
-        def sidebarClicked_(self, sender):
-            # Re-clicking the current row re-shows it on purpose: Apps and
-            # Corrections rebuild from live state on every visit.
-            i = int(sender.tag())
-            if 0 <= i < len(TABS):
-                self._show_pane(TABS[i])
-
-        def clearHistory_(self, _sender):
-            alert = NSAlert.alloc().init()
-            alert.setMessageText_("Clear dictation history?")
-            alert.setInformativeText_(
-                "This permanently removes all saved dictations from the History "
-                "window. It doesn't affect anything you've already typed.")
-            alert.addButtonWithTitle_("Clear")     # first button -> return 1000
-            alert.addButtonWithTitle_("Cancel")
-            if alert.runModal() != 1000:            # NSAlertFirstButtonReturn
-                return
-            clear_history()
-            # An open History window is showing the list that was just removed.
-            hist = getattr(self._app, "_history_ctrl", None)
-            if hist is not None:
-                try:
-                    hist._reload()
-                except Exception:  # noqa: BLE001
-                    pass
-
         def changeHotkey_(self, _sender):
             if self._hotkey_capture_monitor is None:
                 self._start_hotkey_capture()
             else:
                 self._end_hotkey_capture()
 
+        # ---- controls -> settings ------------------------------------------
         def switchToggled_(self, sender):
             meta = self._switch_meta.get(int(sender.tag()))
             if not meta:
                 return
             key, apply_name = meta
-            on = int(sender.state()) == int(_ON)
-            self._save(key, bool(on))
+            on = int(sender.state()) == _ON
+            if key is not None:
+                self._save(key, on)
             if apply_name:
-                fn = getattr(self, apply_name, None)
-                if fn:
-                    fn(bool(on))
+                getattr(self, apply_name)(on)
 
-        def segmentChanged_(self, sender):
-            meta = self._seg_meta.get(int(sender.tag()))
+        def choiceChanged_(self, sender):
+            tag = int(sender.tag())
+            meta = self._choice_meta.get(tag)
             if not meta:
                 return
-            values, cfg_key, apply_name = meta
-            i = int(sender.selectedSegment())
-            if not (0 <= i < len(values)):
+            choices, cfg_key, apply_name = meta
+            i = int(sender.indexOfSelectedItem()
+                    if isinstance(sender, NSPopUpButton)
+                    else sender.selectedSegment())
+            if not (0 <= i < len(choices)):
                 return
-            val = values[i]
+            value, _label, what = choices[i]
+            self._set_sub(self._choice_rows[tag], what)
+            if cfg_key:
+                self._save(cfg_key, value)
             if apply_name:
-                fn = getattr(self, apply_name, None)
-                if fn:
-                    fn(val)
-            elif cfg_key:
-                self._save(cfg_key, val)
+                getattr(self, apply_name)(value)
 
-
-        @objc.python_method
-        def _is_live_drag(self):
-            """True while the user is mid-drag on a control (the triggering event
-            is a mouse-drag, not the mouse-up that ends it)."""
-            try:
-                from Cocoa import NSApplication, NSEventTypeLeftMouseDragged
-                ev = NSApplication.sharedApplication().currentEvent()
-                return ev is not None and ev.type() == NSEventTypeLeftMouseDragged
-            except Exception:  # noqa: BLE001
-                return False
-
-        def maxRecChanged_(self, sender):
-            v = int(round(sender.doubleValue() / 10.0) * 10)
-            v = max(30, min(600, v))
-            # Label tracks the drag live; but persist only when the drag SETTLES
-            # (mouse-up / keyboard), not on every tick — one drag would otherwise
-            # do ~57 synchronous config.json writes on the main thread.
-            if self._maxrec_label is not None:
-                self._maxrec_label.setStringValue_(self._fmt_maxrec(v))
-            if self._is_live_drag():
-                return
-            sender.setDoubleValue_(float(v))      # the knob settles on the stop
-            self._save("max_record_seconds", v)
-            # Take effect WITHOUT a restart: the recording loop enforces
-            # FlowApp._MAX_RECORD_SECONDS, snapshotted once at launch. Keep the
-            # pre-cap warning below the new cap too (the on-disk normalizer
-            # clamps it; the live value must follow, or a hand-set long warning
-            # would fire one second into every recording).
-            try:
-                self._app._MAX_RECORD_SECONDS = float(v)
-                self._app._warn_before = min(
-                    float(self._app._warn_before), max(0.0, float(v) - 1.0))
-            except Exception:  # noqa: BLE001
-                pass
-
-        # ---- Apps pane actions --------------------------------------------
-        def defaultStyleChanged_(self, sender):
-            i = int(sender.indexOfSelectedItem())
-            if not (0 <= i < len(STYLE_ORDER)):
-                return
-            self._save("style", STYLE_ORDER[i])
-            if STYLE_ORDER[i] != "verbatim":
-                self._prepare_cleanup_model()
-
-        def profileStyleChanged_(self, sender):
-            idx = self._profile_rows.get(int(sender.tag()))
-            i = int(sender.indexOfSelectedItem())
-            profiles = self._profiles()
-            if idx is None or not (0 <= idx < len(profiles)) \
-                    or not (0 <= i < len(STYLE_ORDER)):
-                return
-            profiles[idx]["style"] = STYLE_ORDER[i]
-            self._save_profiles(profiles)
-
-        def removeAppProfile_(self, sender):
-            idx = self._profile_rows.get(int(sender.tag()))
-            profiles = self._profiles()
-            if idx is None or not (0 <= idx < len(profiles)):
-                return
-            del profiles[idx]
-            self._save_profiles(profiles)
-
-        def addAppProfile_(self, sender):
-            # Pull-down menus keep their title at index 0; the apps start at 1.
-            i = int(sender.indexOfSelectedItem()) - 1
-            if not (0 <= i < len(self._addable_apps)):
-                return
-            name, bundle_id = self._addable_apps[i]
-            profiles = self._profiles()
-            profiles.append({"app": name, "bundle_id": bundle_id,
-                             "style": suggested_style_for_app(bundle_id)})
-            self._save_profiles(profiles)
-
-        def editCorrection_(self, sender):
-            row = self._correction_edit_rows.get(int(sender.tag()))
-            if not row:
-                return
-            heard = self._prompt_correction_value(
-                "Edit heard text",
-                "What did früt Flow hear incorrectly?",
-                row.get("heard", ""),
-                required=True, button_title="Next")
-            if heard is None:
-                return
-            correct = self._prompt_correction_value(
-                "Edit correction",
-                "What should früt Flow type instead?",
-                row.get("correct", ""),
-                required=True, button_title="Next")
-            if correct is None:
-                return
-            context = self._prompt_correction_value(
-                "Edit context",
-                "Optional sentence or situation where this fix matters.",
-                row.get("context", ""))
-            if context is None:
-                return
-            app = self._prompt_correction_value(
-                "Edit app",
-                "Optional app where this fix matters most.",
-                row.get("app", ""),
-                button_title="Save")
-            if app is None:
-                return
-            try:
-                try:
-                    ok = update_correction(row.get("heard", ""), heard, correct,
-                                           context=context, app=app)
-                except CorrectionConflictError as clash:
-                    # Saving would silently delete the row that already owns
-                    # this heard text — ask before overwriting it.
-                    alert = NSAlert.alloc().init()
-                    alert.setMessageText_("Replace the other correction?")
-                    alert.setInformativeText_(
-                        f"“{clash.other_heard}” already has a correction "
-                        f"(→ “{clash.other_correct}”). Saving this one "
-                        "removes it.")
-                    alert.addButtonWithTitle_("Cancel")
-                    alert.addButtonWithTitle_("Replace")
-                    if alert.runModal() != 1001:
-                        return
-                    ok = update_correction(row.get("heard", ""), heard, correct,
-                                           context=context, app=app,
-                                           replace=True)
-            except Exception as e:  # noqa: BLE001  disk full / unwritable dir
-                self._correction_edit_error(f"Couldn't save the correction: {e}")
-                return
-            if not ok:
-                self._correction_edit_error(
-                    "Heard and correction must both be filled in, and they "
-                    "cannot be the same.")
-                return
-            self._show_pane("Corrections")
-
-        def teachCorrection_(self, _sender):
-            # The menu bar's Teach a Word, asked with this window's alerts
-            # rather than osascript dialogs so the new row lands in the list
-            # straight away. No app default: the frontmost app is früt Flow.
-            heard = self._prompt_correction_value(
-                "Teach a word",
-                "What did früt Flow type wrong?",
-                required=True, button_title="Next")
-            if heard is None:
-                return
-            heard_clean = _clean_text_value(heard, max_chars=160)
-            correct = self._prompt_correction_value(
-                "Teach a word",
-                f"What should it type instead of “{heard_clean}”?",
-                required=True, button_title="Next")
-            if correct is None:
-                return
-            if _clean_text_value(correct, max_chars=160) == heard_clean:
-                self._correction_edit_error(
-                    "What it typed and what it should type cannot be the same.")
-                return
-            context = self._prompt_correction_value(
-                "Optional context",
-                "The sentence or situation where this fix matters. Leave it "
-                "blank to skip.")
-            if context is None:
-                return
-            app = self._prompt_correction_value(
-                "Optional app",
-                "Use this fix mainly in one app? Leave it blank to use it "
-                "everywhere.",
-                button_title="Save")
-            if app is None:
-                return
-            try:
-                add_correction(heard, correct, context=context, app=app)
-            except Exception as e:  # noqa: BLE001  disk full / unwritable dir
-                self._correction_edit_error(f"Couldn't save the correction: {e}")
-                return
-            self._show_pane("Corrections")
-
-        def permClicked_(self, sender):
-            key = self._perm_tag_to_key.get(int(sender.tag()))
-            row = self._perm_rows.get(key) if key else None
-            if not row:
-                return
-            _prompt_permission(key)     # puts früt Flow on the pane's list
-            import subprocess
-            try:
-                subprocess.Popen([OPEN, row["url"]])
-            except Exception:  # noqa: BLE001
-                pass
-
-        # ---- apply_* callables (named; resolved via getattr) -------------
         @objc.python_method
         def apply_appearance(self, value):
             self._save("appearance", value)
-            # Drive the shared theme mechanism so every glass window (which carries
+            # Drive the shared theme mechanism so every themed window (which carries
             # its own per-window appearance) re-themes live, not just NSApp.
             _set_appearance_pref(value)
 
@@ -12278,7 +12426,22 @@ def _settings_controller_class():
                       flush=True)
             if ok:
                 self._save("hotkey", value)
-                self._update_hotkey_display()
+                self._show_hotkey()
+
+        @objc.python_method
+        def apply_limit(self, sec):
+            self._save("max_record_seconds", sec)
+            # Take effect WITHOUT a restart: the recording loop enforces
+            # FlowApp._MAX_RECORD_SECONDS, snapshotted once at launch. Keep the
+            # pre-cap warning below the new cap too (the on-disk normalizer
+            # clamps it; the live value must follow, or a hand-set long warning
+            # would fire one second into every recording).
+            try:
+                self._app._MAX_RECORD_SECONDS = float(sec)
+                self._app._warn_before = min(
+                    float(self._app._warn_before), max(0.0, float(sec) - 1.0))
+            except Exception:  # noqa: BLE001
+                pass
 
         @objc.python_method
         def _running_engine(self):
@@ -12296,9 +12459,16 @@ def _settings_controller_class():
             return None
 
         @objc.python_method
+        def _wanted_model(self):
+            """The Parakeet checkpoint the next launch loads for these settings."""
+            lang = str(self._cfg("language", "en") or "en").lower()
+            return (PK_V3 if lang != "en" or str(self._cfg(
+                "parakeet_model", PK_V2)).endswith("v3") else PK_V2)
+
+        @objc.python_method
         def _restart_pending(self):
             """True when a value changed in this window differs from what the
-            running engine uses (so reverting a change clears the note)."""
+            running engine uses (so reverting a change clears the banner)."""
             run = self._running
             if run is None:
                 return bool(self._touched)
@@ -12316,35 +12486,13 @@ def _settings_controller_class():
             # checkpoint matters (Auto/Español on v2 means loading v3).
             if not self._touched & {"language", "parakeet_model"}:
                 return False
-            want = (PK_V3 if lang not in ("", "en") or str(self._cfg(
-                "parakeet_model", PK_V2)).endswith("v3") else PK_V2)
-            return want != run["parakeet_model"]
-
-        @objc.python_method
-        def _flag_restart_needed(self):
-            """The engine, language and speech model are loaded once at launch.
-            Say so at the moment one of them changes, where the user is looking,
-            instead of leaving a control that shows a value the running app is
-            not using yet — and take it back when the change is undone."""
-            note = self._model_note
-            if note is None:
-                return
-            try:
-                if self._restart_pending():
-                    note.setStringValue_("Restart früt Flow to apply this "
-                                         "change (menu bar ▸ Restart).")
-                    note.setTextColor_(TITLE_COL)
-                else:
-                    note.setStringValue_(self.MODEL_NOTE_DEFAULT)
-                    note.setTextColor_(G.TEXT_3)
-            except Exception:  # noqa: BLE001
-                pass
+            return self._wanted_model() != run["parakeet_model"]
 
         @objc.python_method
         def apply_backend(self, value):
             self._save("transcribe_backend", value)
             self._touched.add("transcribe_backend")
-            self._flag_restart_needed()
+            self._refresh()                      # Speech model follows the engine
 
         @objc.python_method
         def apply_cleanup(self, value):
@@ -12356,6 +12504,12 @@ def _settings_controller_class():
             # the background rather than inside the user's next dictation, where
             # it used to hold the GPU lock with the HUD stuck on "Transcribing".
             if value == "local":
+                self._prepare_cleanup_model()
+
+        @objc.python_method
+        def apply_style(self, value):
+            self._save("style", value)
+            if value != "verbatim":
                 self._prepare_cleanup_model()
 
         @objc.python_method
@@ -12375,45 +12529,40 @@ def _settings_controller_class():
             # Mirror of apply_language: the English-only v2 checkpoint cannot
             # serve Auto/Español — at launch _resolve_parakeet_model would load v3
             # anyway and this control would show a model that is not running.
-            # Choosing the English model therefore also chooses English, visibly.
+            # Choosing the English model therefore also chooses English (the line
+            # under it says so).
             if value != "v3" and str(
                     self._cfg("language", "en") or "en").lower() != "en":
                 self._save("language", "en")
-                try:
-                    if self._lang_seg is not None:
-                        self._lang_seg.setSelectedSegment_(1)
-                except Exception:  # noqa: BLE001
-                    pass
                 print("[flow] English-only Parakeet v2 selected: spoken language "
                       "set to English to match (takes effect after Restart).",
                       flush=True)
-            self._flag_restart_needed()
+            self._place_banner()
 
         @objc.python_method
         def apply_language(self, value):
+            before = str(self._cfg("language", "en") or "en").lower()
             self._save("language", value)
             self._touched.update(("language", "parakeet_model"))
-            # Anything but forced-English needs the multilingual Parakeet v3
-            # checkpoint (v2 is English-only and would produce garbage), so
-            # flip the model along with the language — and keep the on-screen
-            # v2/v3 segment truthful.
-            if value != "en" and str(
-                    self._cfg("parakeet_model", PK_V2)).endswith("v2"):
-                self._save("parakeet_model", PK_V3)
-                try:
-                    if self._pkmodel_seg is not None:
-                        self._pkmodel_seg.setSelectedSegment_(1)
-                except Exception:  # noqa: BLE001
-                    pass
-                print("[flow] language set to "
-                      f"'{value}': switched the Parakeet model to the "
-                      "multilingual v3 (takes effect after Restart).",
+            # The speech model follows the language: the English-only v2 for
+            # English (it is the more accurate one there), the multilingual v3 for
+            # everything else (v2 would produce garbage). Going back to the
+            # language that is running goes back to the model that is running, so
+            # an undone change needs no restart.
+            run = self._running or {}
+            model = PK_V2 if value == "en" else PK_V3
+            if value == run.get("language") and run.get("parakeet_model"):
+                model = run["parakeet_model"]
+            if value != before and model != self._cfg("parakeet_model", PK_V2):
+                self._save("parakeet_model", model)
+                print(f"[flow] language set to '{value}': the Parakeet model is now "
+                      f"{model.rsplit('-', 1)[-1]} (takes effect after Restart).",
                       flush=True)
             # A loaded multilingual Parakeet v3 serves every language as it is —
             # it detects the speech language itself, and cleanup reads the live
             # config — so only an English-only engine actually needs the restart
             # (_restart_pending decides).
-            self._flag_restart_needed()
+            self._place_banner()
 
     _SETTINGS_CTRL_CLASS = _SettingsController
     return _SETTINGS_CTRL_CLASS
@@ -15947,13 +16096,14 @@ class FlowApp:
             with self._transcribe_lock:
                 _clear_mlx_cache()
 
-    def _show_settings_window(self) -> None:
-        """Open (or re-focus) the Settings window. Built lazily."""
+    def _show_settings_window(self, pane: "str | None" = None) -> None:
+        """Open (or re-focus) the Settings window, on `pane` or where it was left.
+        Built lazily."""
         try:
             if self._settings_ctrl is None:
                 self._settings_ctrl = (
                     _settings_controller_class().alloc().initWithApp_(self))
-            self._settings_ctrl.show()
+            self._settings_ctrl.show(pane)
             print("[flow] settings window opened.", flush=True)
         except Exception as e:  # noqa: BLE001
             print(f"[flow] couldn't open the settings window: {e}", flush=True)
