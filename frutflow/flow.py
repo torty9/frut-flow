@@ -6724,11 +6724,7 @@ def _menu_actions_class():
                 app._last_glyph = glyph
                 item = app._status_item
                 if item is not None:
-                    btn = item.button()
-                    if btn is not None:
-                        btn.setTitle_(glyph)
-                    else:
-                        item.setTitle_(glyph)
+                    _show_status_glyph(item, glyph)
                 if app._status_line is not None:
                     app._status_line.setTitle_(label)
                 # Same state, second surface: the floating recording HUD.
@@ -6751,6 +6747,17 @@ def _menu_actions_class():
                             hc._reload()
                     except Exception:  # noqa: BLE001
                         pass
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Main-thread half of FlowApp.show_notice.
+        def applyNotice_(self, kind):
+            try:
+                app = self._app
+                if app.cfg.get("show_hud", True):
+                    if app._hud is None:
+                        app._hud = _hud_controller_class().alloc().initWithApp_(app)
+                    app._hud.showNotice_(str(kind))
             except Exception:  # noqa: BLE001
                 pass
 
@@ -6785,7 +6792,7 @@ def _menu_actions_class():
                     pass
 
         def teachWord_(self, sender):
-            threading.Thread(target=_teach_word_interactive, daemon=True).start()
+            self._app._show_teach_window()
 
         def openLog_(self, sender):
             try:
@@ -6906,6 +6913,64 @@ def _menu_actions_class():
 
     _MENU_ACTIONS_CLASS = _MenuActions
     return _MENU_ACTIONS_CLASS
+
+
+def _build_main_menu(target):
+    """The menu bar shown while one of our windows is open. It is also what makes
+    ⌘C, ⌘V, ⌘A, ⌘Z, ⌘W and ⌘, work in those windows (AppKit finds them here, even
+    before the menus are on screen), a dictation pasted into them included."""
+    from Cocoa import NSApplication, NSMenu, NSMenuItem
+    CMD, SHIFT, OPT = 1 << 20, 1 << 17, 1 << 19
+    bar = NSMenu.alloc().init()
+
+    def menu(title, *items):
+        m = NSMenu.alloc().initWithTitle_(title)
+        for it in items:
+            if it is None:
+                m.addItem_(NSMenuItem.separatorItem())
+                continue
+            label, action, key, flags, tgt = (*it, *("", CMD, None)[len(it) - 2:])
+            mi = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+                label, action, key)
+            mi.setKeyEquivalentModifierMask_(flags)
+            mi.setTarget_(tgt)              # None: whatever has the focus
+            m.addItem_(mi)
+        holder = NSMenuItem.alloc().init()
+        holder.setSubmenu_(m)
+        bar.addItem_(holder)
+        return m
+
+    def ours(label, action, key="", flags=CMD):
+        return (label, action, key, flags, target)
+
+    menu("früt Flow",
+         ("About früt Flow", "orderFrontStandardAboutPanel:"), None,
+         ours("Settings…", "settings:", ","), None,
+         ("Hide früt Flow", "hide:", "h"),
+         ("Hide Others", "hideOtherApplications:", "h", CMD | OPT),
+         ("Show All", "unhideAllApplications:"), None,
+         ours("Restart früt Flow", "restart:"),
+         ours("Quit früt Flow", "quit:", "q"))
+    menu("File",
+         ours("Transcribe File…", "transcribeFile:", "o"),
+         ours("Teach a Word…", "teachWord:"), None,
+         ("Close", "performClose:", "w"))
+    menu("Edit",
+         ("Undo", "undo:", "z"), ("Redo", "redo:", "z", CMD | SHIFT), None,
+         ("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"),
+         ("Delete", "delete:"), ("Select All", "selectAll:", "a"), None,
+         ("Find", "findInWindow:", "f"))      # a window's delegate answers it
+    window = menu("Window",
+                  ("Minimize", "performMiniaturize:", "m"),
+                  ("Zoom", "performZoom:"), None,
+                  ours("History", "historyWindow:"))
+    help_menu = menu("Help",
+                     ours("Setup Assistant…", "onboardingWindow:"),
+                     ours("Show Activity Log", "openLog:"))
+    app = NSApplication.sharedApplication()
+    app.setWindowsMenu_(window)
+    app.setHelpMenu_(help_menu)
+    return bar
 
 
 # ---------------------------------------------------------------------------
@@ -7152,98 +7217,93 @@ def _set_appearance_pref(pref):
 
 
 # ---------------------------------------------------------------------------
-# Phosphor icons — the design uses the Phosphor icon set, so the app renders
-# the SAME glyphs. The needed icons are bundled as template PNGs under
-# assets/phosphor/ (rasterized from the Phosphor SVGs). _phosphor() returns a
-# tint-capable template image at a point size; _phosphor_sf() maps the SF Symbol
-# name a screen was first written with to its Phosphor equivalent and falls back
-# to the real SF Symbol for anything unmapped — so a missing glyph degrades to
-# the system one rather than vanishing.
+# Symbols — SF Symbols, the set macOS itself uses, so the app's icons match the
+# system's in weight, size and rendering.
 # ---------------------------------------------------------------------------
-_PH_CACHE = {}
-
-_SF_TO_PH = {
-    "waveform": "waveform",
-    "waveform.circle.fill": "file-audio-fill",
-    "doc.fill": "file-audio-fill",
-    "doc.on.doc": "copy",
-    "tray.and.arrow.down": "tray-arrow-down",
-    "folder": "folder-open",
-    "mic": "microphone",
-    "mic.fill": "microphone-fill",
-    "checkmark": "check",
-    "checkmark.shield.fill": "shield-check-fill",
-    "cursorarrow.click": "cursor-click",
-    "lock": "lock-simple",
-    "keyboard": "keyboard",
-    "brain.head.profile": "brain-fill",
-    "arrow.counterclockwise": "arrow-counter-clockwise-fill",
-    "clock.arrow.circlepath": "clock-counter-clockwise",
-    "graduationcap": "graduation-cap",
-    "gearshape": "gear-six",
-    "arrow.clockwise": "arrow-clockwise",
-    "power": "power",
-    "stop.fill": "stop-fill",
-    "chevron.right": "caret-right",
-    "square.grid.2x2": "squares-four",
-    # per-app glyphs shown in the History meta row
-    "safari": "compass", "globe": "globe", "envelope": "envelope-simple",
-    "message": "chat-teardrop", "note.text": "note-pencil", "number": "hash",
-    "paperplane": "paper-plane-tilt", "doc.text": "file-text",
-    "chevron.left.forwardslash.chevron.right": "code",
-    "terminal": "terminal-window", "doc.plaintext": "file-text",
-    "doc.richtext": "file-doc", "checklist": "list-checks",
-    "calendar": "calendar-blank",
-}
-
-
-def _phosphor(ph_id, point=17.0):
-    """A template NSImage for a bundled Phosphor icon at `point` pt (tint it via
-    the holder's contentTintColor, exactly like an SF Symbol). None if missing."""
-    try:
-        from pathlib import Path
-        from Cocoa import NSImage, NSMakeSize
-    except Exception:  # noqa: BLE001
-        return None
-    base = _PH_CACHE.get(ph_id)
-    if base is None:
-        p = Path(__file__).resolve().parent / "assets" / "phosphor" / (ph_id + ".png")
-        base = NSImage.alloc().initWithContentsOfFile_(str(p)) if p.exists() else None
-        if base is not None:
-            base.setTemplate_(True)
-        _PH_CACHE[ph_id] = base if base is not None else False
-    if not base:
-        return None
-    img = base.copy()
-    img.setSize_(NSMakeSize(point, point))
-    img.setTemplate_(True)
-    return img
-
-
-def _phosphor_sf(sf_name, desc=None, point=17.0):
-    """Drop-in for NSImage.imageWithSystemSymbolName_…: the Phosphor glyph mapped
-    from the SF name (at `point` pt), or the real SF Symbol if unmapped. None only
-    when both are unavailable."""
-    ph = _SF_TO_PH.get(sf_name)
-    if ph:
-        img = _phosphor(ph, point)
-        if img is not None:
-            return img
+def _symbol_image(name, point=13.0, weight=None, desc=None, colors=None):
+    """An SF Symbol at `point` pt as a template NSImage, or None when this macOS
+    doesn't have it. `weight` is an NSFontWeight (default regular). `desc` is what
+    VoiceOver reads. With `colors` (NSColors) it is drawn in those instead of
+    taking the tint of whatever holds it."""
     try:
         from Cocoa import NSImage, NSImageSymbolConfiguration
-        img = NSImage.imageWithSystemSymbolName_accessibilityDescription_(sf_name, desc)
+        img = NSImage.imageWithSystemSymbolName_accessibilityDescription_(name, desc)
         if img is None:
             return None
-        try:
-            cfg = NSImageSymbolConfiguration.configurationWithPointSize_weight_(point, 5)
-            r = img.imageWithSymbolConfiguration_(cfg)
-            if r is not None:
-                img = r
-        except Exception:  # noqa: BLE001
-            pass
+        cfg = NSImageSymbolConfiguration.configurationWithPointSize_weight_(
+            float(point), 0.0 if weight is None else float(weight))
+        if colors:
+            cfg = cfg.configurationByApplyingConfiguration_(
+                NSImageSymbolConfiguration.configurationWithPaletteColors_(
+                    list(colors)))
+        img = img.imageWithSymbolConfiguration_(cfg) or img
+        img.setTemplate_(not colors)
         return img
     except Exception:  # noqa: BLE001
         return None
+
+
+# state glyph (_set_status) -> (SF Symbol, tint or None for a template, spoken name)
+_STATUS_SYMBOLS = {
+    "🎙️": ("waveform", None, "früt Flow"),
+    "🔴": ("waveform.circle.fill", "systemRedColor", "früt Flow, listening"),
+    "⏳": ("ellipsis.circle", None, "früt Flow, transcribing"),
+    "⚠️": ("exclamationmark.triangle.fill", None, "früt Flow, needs attention"),
+}
+_STATUS_IMAGES = {}
+
+
+def _status_image(glyph):
+    """The menu-bar image for a state glyph, centred on one fixed canvas so the
+    icons beside it never shift when the state changes. None when the symbol is
+    missing (the caller then shows the emoji)."""
+    if glyph in _STATUS_IMAGES:
+        return _STATUS_IMAGES[glyph]
+    out = None
+    try:
+        from Cocoa import NSColor, NSImage, NSMakeRect, NSMakeSize
+        name, tint, spoken = _STATUS_SYMBOLS[glyph]
+        sym = _symbol_image(name, 15.0, weight=0.23,
+                            colors=[NSColor.whiteColor(), getattr(NSColor, tint)()]
+                            if tint else None)
+        if sym is not None:
+            W, H = 22.0, 18.0
+
+            def _draw(_rect):
+                sz = sym.size()
+                sym.drawInRect_(NSMakeRect((W - sz.width) / 2.0,
+                                           (H - sz.height) / 2.0,
+                                           sz.width, sz.height))
+                return True
+            out = NSImage.imageWithSize_flipped_drawingHandler_(
+                NSMakeSize(W, H), False, _draw)
+            out.setTemplate_(tint is None)
+            out.setAccessibilityDescription_(spoken)
+    except Exception:  # noqa: BLE001
+        out = None
+    _STATUS_IMAGES[glyph] = out
+    return out
+
+
+def _show_status_glyph(item, glyph):
+    """Put a state glyph in the menu bar: the symbol, or the emoji without one."""
+    btn = item.button()
+    if btn is None:
+        item.setTitle_(glyph)
+        return
+    img = _status_image(glyph)
+    btn.setImage_(img)
+    btn.setTitle_("" if img is not None else glyph)
+    try:
+        btn.setAccessibilityLabel_(_STATUS_SYMBOLS[glyph][2])
+        btn.setToolTip_(_STATUS_SYMBOLS[glyph][2])
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _phosphor_sf(sf_name, desc=None, point=17.0):
+    """Old name of _symbol_image, for screens not yet moved over."""
+    return _symbol_image(sf_name, point, desc=desc)
 
 
 def _glass():
@@ -7518,6 +7578,46 @@ def _glass():
                 return 7.0 * len(title)
 
         @staticmethod
+        def button(title, target, action, primary=False, destructive=False,
+                   symbol=None, large=False):
+            """A native push button, sized to fit. `primary` makes it the window's
+            default button (Return, drawn in the system accent): one per window.
+            `large` is for a window's own bottom bar or an empty state."""
+            btn = NSButton.buttonWithTitle_target_action_(title, target, action)
+            btn.setBezelStyle_(1)                        # NSBezelStyleRounded/Push
+            if large:
+                btn.setControlSize_(3)                   # NSControlSizeLarge
+            btn.setFont_(_Glass.font(_Glass.BODY, _Glass.REGULAR))
+            if symbol is not None:
+                img = _symbol_image(symbol, 12.0)
+                if img is not None:
+                    btn.setImage_(img)
+                    btn.setImagePosition_(2)             # NSImageLeft
+                    btn.setImageHugsTitle_(True)
+            if primary:
+                btn.setKeyEquivalent_("\r")
+            if destructive:
+                btn.setHasDestructiveAction_(True)
+            btn.sizeToFit()
+            return btn
+
+        @staticmethod
+        def icon_button(symbol, label, target, action, point=13.0):
+            """A borderless symbol button, 24x24. `label` is its tooltip and what
+            VoiceOver reads."""
+            from Cocoa import NSMakeRect
+            btn = NSButton.alloc().initWithFrame_(NSMakeRect(0, 0, 24, 24))
+            btn.setBordered_(False)
+            btn.setImage_(_symbol_image(symbol, point, desc=label))
+            btn.setImagePosition_(1)                     # NSImageOnly
+            btn.setContentTintColor_(_Glass.ICON)
+            btn.setTarget_(target)
+            btn.setAction_(action)
+            btn.setToolTip_(label)
+            btn.setAccessibilityLabel_(label)
+            return btn
+
+        @staticmethod
         def accent_button(title, target, action, symbol=None):
             """THE primary action: flat lime, control radius, ink title. At most
             one per screen. Returns a borderless layer-backed NSButton; the
@@ -7582,6 +7682,20 @@ def _glass():
     for _name, _dark_rgba, _light_rgba in _PALETTE:
         setattr(_Glass, _name, _dyn(_dark_rgba, _light_rgba))
         setattr(_Dark, _name, _srgb(_dark_rgba))
+
+    # Text, lines and the window background are the system's own colours: they
+    # follow the theme, Increase Contrast and desktop tinting by themselves.
+    for _name, _sel in (("WINDOW_BG", "windowBackgroundColor"),
+                        ("TEXT_1", "labelColor"),
+                        ("TEXT_2", "secondaryLabelColor"),
+                        ("TEXT_3", "secondaryLabelColor"),
+                        ("TEXT_4", "tertiaryLabelColor"),
+                        ("ICON_ACTIVE", "labelColor"),
+                        ("ICON", "secondaryLabelColor"),
+                        ("ICON_QUIET", "tertiaryLabelColor"),
+                        ("SEPARATOR", "separatorColor"),
+                        ("DIVIDER", "separatorColor")):
+        setattr(_Glass, _name, getattr(NSColor, _sel)())
 
     _GLASS = _Glass
     return _GLASS
@@ -13577,6 +13691,8 @@ class _GpuLock:
 
 class FlowApp:
     # Class-level defaults (tests build FlowApp without __init__).
+    _app_mode = False
+    _menu_target = None
     _mic_stopping = False        # _end is inside recorder.stop() (guarded by _state_lock)
     _capture_target = None       # the app in front when the last capture ended
     _press_during_stop = False   # hold mode: the key went down again meanwhile
@@ -13669,6 +13785,7 @@ class FlowApp:
         self._undo_stack: list[tuple] = []
         # "Transcribe an audio file" window (built lazily on first open).
         self._transcribe_ctrl = None
+        self._teach_ctrl = None       # the Teach a Word panel, built on first use
         # "History" window — the app's home page (built lazily on first open).
         self._history_ctrl = None
         # Onboarding window (built lazily on first open).
@@ -13757,6 +13874,19 @@ class FlowApp:
         try:
             self._menu_target.performSelectorOnMainThread_withObject_waitUntilDone_(
                 "applyStatus:", [glyph, label], False)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def show_notice(self, kind: str) -> None:
+        """Say in the recording pill how a dictation ended when its text did NOT
+        simply appear: "copied", "nothing", "nomic", "silent", "undone",
+        "notundone", "error" (failed, text copied) or "failed" (nothing to keep). Callable from
+        any thread; must never raise into the dictation path."""
+        if not self._app_mode or self._menu_target is None:
+            return
+        try:
+            self._menu_target.performSelectorOnMainThread_withObject_waitUntilDone_(
+                "applyNotice:", kind, False)
         except Exception:  # noqa: BLE001
             pass
 
@@ -13867,6 +13997,7 @@ class FlowApp:
                   "in a moment (if it persists, check System Settings ▸ "
                   "Privacy ▸ Microphone or restart früt Flow).", flush=True)
             play("Basso", self.cfg)
+            self.show_notice("nomic")
             self._refresh_audio_if_pending()
             return
         with self._state_lock:
@@ -14414,6 +14545,9 @@ class FlowApp:
                           "System Settings ▸ Privacy & Security ▸ Microphone.",
                           flush=True)
                     play("Basso", self.cfg)
+                    self.show_notice("silent")
+                elif audio_duration >= 0.8:      # not for an accidental tap
+                    self.show_notice("nothing")
                 return
             _log_transcript_result(text, cfg)
             # Voice undo. A "never mind" phrase retracts the sentence spoken right
@@ -14479,6 +14613,7 @@ class FlowApp:
                 recorded = True
                 self._wait_for_pop()
                 play("Basso", self.cfg)
+                self.show_notice("copied")
             # Learn your vocabulary from the FINAL text (after delivery, so it
             # never delays the paste). No model retraining — just word stats that
             # feed biasing on the next dictation.
@@ -14491,6 +14626,7 @@ class FlowApp:
             print(f"[flow] ERROR while processing: {e}")
             if not text:
                 play("Basso", self.cfg)
+                self.show_notice("failed")
             # Last-ditch: leave the transcript on the clipboard so the user can
             # still paste it manually instead of losing their words. Not when it
             # is already in the app: that would only replace their clipboard.
@@ -14499,6 +14635,7 @@ class FlowApp:
                     if not delivered:
                         _clip_set(text)
                         print("[flow] (left text on clipboard — press Cmd-V)")
+                        self.show_notice("error")
                 except Exception:  # noqa: BLE001
                     pass
                 # Record even on the error path — unless the delivered/clipboard
@@ -14586,6 +14723,7 @@ class FlowApp:
         else:
             self._record_usage_stats(kept, spoken_seconds)
             play("Basso", self.cfg)
+            self.show_notice("copied")
 
     def _undo_last_insertion(self) -> bool:
         """Voice command 'never mind': delete the most recent dictation by
@@ -14605,6 +14743,7 @@ class FlowApp:
                 with self._state_lock:
                     self._undo_stack.append(last)
             play("Basso", self.cfg, volume=self.cfg.get("ding_volume", 0.25))
+            self.show_notice("notundone")
             return False
 
         if not last:
@@ -14665,6 +14804,7 @@ class FlowApp:
         # It's gone from the target app, so drop it from History too (best-effort).
         pop_history_matching(tail)
         play("Bottle", self.cfg, volume=self.cfg.get("ding_volume", 0.25))
+        self.show_notice("undone")
         return True
 
     # -- automatic learning from your post-paste edits -----------------------
@@ -15868,6 +16008,20 @@ class FlowApp:
         except Exception as e:  # noqa: BLE001
             print(f"[flow] couldn't open the onboarding window: {e}", flush=True)
 
+    def _show_teach_window(self, sentence: str = "", app: str = "",
+                           edit: "str | None" = None, on_done=None) -> None:
+        """Open the Teach a Word panel. `sentence` is a dictation to pick the wrong
+        word from (with the `app` it was for); `edit` is the misheard form of a
+        saved correction to change. `on_done()` runs after a save or a delete."""
+        try:
+            if self._teach_ctrl is None:
+                self._teach_ctrl = (
+                    _teach_controller_class().alloc().initWithApp_(self))
+            self._teach_ctrl.show(sentence=sentence, app=app, edit=edit,
+                                  on_done=on_done)
+        except Exception as e:  # noqa: BLE001
+            print(f"[flow] couldn't open Teach a Word: {e}", flush=True)
+
     def _show_transcribe_window(self) -> None:
         """Open (or re-focus) the 'Transcribe an audio file' window. Built lazily."""
         try:
@@ -15916,6 +16070,13 @@ class FlowApp:
         from Cocoa import (NSApplication, NSApplicationActivationPolicyAccessory,
                            NSStatusBar, NSVariableStatusItemLength,
                            NSMenu, NSMenuItem)
+        try:
+            # The bold app menu is named after the bundle this process loaded,
+            # which is Python's; name it after us.
+            from Cocoa import NSBundle
+            NSBundle.mainBundle().infoDictionary()["CFBundleName"] = "früt Flow"
+        except Exception:  # noqa: BLE001
+            pass
         app = NSApplication.sharedApplication()
         # Accessory = menu-bar item, no Dock icon, no window. Unlike a true
         # LSBackgroundOnly agent, an accessory app can still present the mic
@@ -15935,6 +16096,7 @@ class FlowApp:
         # Make `target` the app delegate too, so clicking the app's Dock/Finder
         # icon (a "reopen" while it's already running) opens the History window.
         app.setDelegate_(target)
+        app.setMainMenu_(_build_main_menu(target))
 
         # Initial state: healthy (idle) unless the hotkey tap couldn't be created
         # because Input Monitoring isn't granted to frutflow yet.
@@ -15946,10 +16108,7 @@ class FlowApp:
         item = NSStatusBar.systemStatusBar().statusItemWithLength_(
             NSVariableStatusItemLength)
         self._status_item = item
-        try:
-            item.button().setTitle_(glyph)
-        except Exception:  # noqa: BLE001  very old AppKit fallback
-            item.setTitle_(glyph)
+        _show_status_glyph(item, glyph)
 
         # Route BOTH mouse buttons through our own action so we can decide
         # popover-vs-menu ourselves (see _MenuActions.statusClicked_). We do NOT
