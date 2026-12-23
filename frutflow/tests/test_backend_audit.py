@@ -820,8 +820,8 @@ class FastDecoderTests(unittest.TestCase):
         self.assertEqual(engine.model.decode_greedy, "its own")
 
 
-class LostSpeechTests(unittest.TestCase):
-    """Parakeet can go blank over clear speech: look for it, then decode again."""
+class _EngineCase(unittest.TestCase):
+    """ParakeetTranscriber.transcribe with scripted decodes and synthetic sound."""
 
     HOT, QUIET = 0.1, 0.0003             # about -23 and -73 dBFS
 
@@ -853,6 +853,10 @@ class LostSpeechTests(unittest.TestCase):
                                          sentences=[types.SimpleNamespace(tokens=tokens)])
         engine._decode = decode
         return engine
+
+
+class LostSpeechTests(_EngineCase):
+    """Parakeet can go blank over clear speech: look for it, then decode again."""
 
     @staticmethod
     def _spoken(start, end, step=0.5):
@@ -907,6 +911,35 @@ class LostSpeechTests(unittest.TestCase):
     def test_a_failing_second_decode_keeps_the_first(self):
         holed = self._spoken(1, 8) + self._spoken(14, 20)
         self.assertEqual(self._transcribe(self._engine(holed), self.speech), len(holed))
+
+
+class SilentPressTests(_EngineCase):
+    """A press without speech made the engine answer "Yeah."."""
+
+    def _said(self, text, clip) -> str:
+        engine = self._engine([(text, 0.0, 0.4)])
+        with _quiet():
+            return engine.transcribe(clip)
+
+    ROOM = 0.0006                        # -64 dBFS
+
+    def test_a_one_word_guess_on_room_noise_is_dropped(self):
+        for word in ("Yeah.", "Okay.", "okay", "Uh", "Mm-hmm.", "Right."):
+            self.assertEqual(self._said(word, self._clip((0.6, self.ROOM))), "", word)
+
+    def test_a_key_click_does_not_make_it_speech(self):
+        clip = self._clip((0.6, self.ROOM))
+        clip[3000:3320] = 0.2            # 20 ms
+        self.assertEqual(self._said("Yeah.", clip), "")
+
+    def test_a_spoken_reply_is_kept_however_short(self):
+        for level in (0.03, 0.006):      # -30 dBFS, and a whisper at -44
+            clip = self._clip((0.2, self.ROOM), (0.3, level), (0.2, self.ROOM))
+            self.assertEqual(self._said("Yeah.", clip), "Yeah.")
+
+    def test_any_other_text_is_never_touched(self):
+        for text in ("Yes.", "Yeah, right.", "No.", "Stop"):
+            self.assertEqual(self._said(text, self._clip((0.6, self.ROOM))), text)
 
 
 if __name__ == "__main__":

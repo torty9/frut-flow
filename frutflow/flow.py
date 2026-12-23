@@ -1540,6 +1540,16 @@ def _frame_levels_dbfs(audio) -> np.ndarray:
                            + 1e-9)
 
 
+def _loudest_moment_dbfs(audio) -> float:
+    """The level of the loudest 100 ms; the median of its frames, so a key click
+    doesn't count."""
+    levels = _frame_levels_dbfs(np.asarray(audio, dtype=np.float32))
+    if not levels.size:
+        return -math.inf
+    windows = np.lib.stride_tricks.sliding_window_view(levels, min(10, levels.size))
+    return float(np.median(windows, axis=1).max())
+
+
 def _speech_threshold_dbfs(levels) -> float:
     """What counts as sound in THIS clip: clearly above its quietest tenth, and
     within 32 dB of its loudest speech. Exact digital zeros (every recording has
@@ -1630,6 +1640,13 @@ class ParakeetTranscriber:
     _LOSS_GAP_SOUND = 0.35       # ...while this share of it is sound
     _LEAD_IN_SECONDS = 0.15      # opening silence left for the second try
     _LOSS_MIN_WORDS = 3          # which must find this many more to be believed
+
+    #: What the model answers to a key press without speech. On real room sound it
+    #: typed one of these 40 times out of 42. Dropped only when the clip never gets
+    #: as loud as even a whisper: normal short replies measured -31 dBFS or more on
+    #: this scale, whispered ones -47 and -51.
+    _SILENCE_WORDS = frozenset(("yeah", "okay", "ok", "uh", "mm-hmm", "right"))
+    _SILENCE_DBFS = -50.0
 
     def __init__(self, model_name: str, language: str, *, normalize: bool = True,
                  normalize_peak: float = 0.95, normalize_method: str = "rms",
@@ -1765,6 +1782,12 @@ class ParakeetTranscriber:
         text = (result.text or "").strip()
         if self._lost_speech(recorded, result):
             text = self._retry_without_lead_in(recorded, text)
+        if text.strip(" .,!?…").lower() in self._SILENCE_WORDS:
+            loudest = _loudest_moment_dbfs(recorded)
+            if loudest < self._SILENCE_DBFS:
+                print(f"[flow] nothing was said (loudest moment {loudest:.0f} dBFS): "
+                      "ignoring the engine's one-word guess.", flush=True)
+                return ""
         return text
 
     def _level(self, audio: np.ndarray) -> np.ndarray:
