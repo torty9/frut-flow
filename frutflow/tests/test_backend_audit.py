@@ -942,5 +942,41 @@ class SilentPressTests(_EngineCase):
             self.assertEqual(self._said(text, self._clip((0.6, self.ROOM))), text)
 
 
+class VoiceUndoTests(unittest.TestCase):
+    def _undo(self, text):
+        return flow.apply_undo(text, flow.DEFAULT_CONFIG)
+
+    def test_ordinary_sentences_that_end_like_a_command_are_typed(self):
+        for text in ("Please don't delete that.",
+                     "I want you to delete that. Then run the tests again.",
+                     "If the build fails, undo that.",
+                     "Why would you cancel that?",
+                     "There are two copies. Please delete that.",
+                     "No quiero borrar eso.",
+                     "Si falla, deshaz eso.",
+                     "\"Never mind,\" she said, and left.",
+                     "He said, \"Never mind.\"",
+                     "I never mind waiting."):
+            self.assertEqual(self._undo(text), (text, 0), text)
+
+    def test_commands_retract_the_sentence_before_them(self):
+        for text, kept in (
+                ("Send it on Friday. Scratch that. Send it on Monday.", "Send it on Monday."),
+                ("Send it on Friday. Actually, scratch that. Send it on Monday.",
+                 "Send it on Monday."),
+                ("Buy milk. Call Ann. No wait, delete that.", "Buy milk."),
+                ("Tuesday, scratch that, Wednesday.", "Wednesday."),
+                ("I'll be there at five — never mind.", ""),
+                ("Compra leche. Llama a Ana. Bueno, borra eso.", "Compra leche."),
+                ("Nos vemos el lunes, olvídalo.", ""),
+                ("Nos vemos el lunes. ¡Olvídalo! Mejor el martes.", "Mejor el martes.")):
+            self.assertEqual(self._undo(text), (kept, 0), text)
+
+    def test_alone_they_retract_the_previous_dictation(self):
+        for text in ("Never mind.", "Actually, never mind.", "Delete that!", "¡Olvídalo!",
+                     "“Scratch that.”", "Okay, scratch that."):
+            self.assertEqual(self._undo(text), ("", 1), text)
+
+
 if __name__ == "__main__":
     unittest.main()

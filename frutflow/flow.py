@@ -5977,6 +5977,15 @@ def _drop_last_sentence(s: str) -> str:
     return core[:terms[-1].end()] if terms else ""
 
 
+# An undo phrase is a command only when it OPENS a clause, with nothing but these
+# in front of it ("Actually, scratch that") — they are retracted along with it.
+_UNDO_LEAD_IN = (r"(?:(?:actually|oh|no|wait|ok|okay|um|uh|hmm|sorry|well|you know what"
+                 r"|and|so|ay|bueno|perd[oó]n|espera|mejor|oye|eh)[,\s]+)*")
+# Straight after a comma or dash only these are unmistakable. "Delete that" is an
+# ordinary clause there: "if the build fails, undo that".
+_UNDO_MID_SENTENCE_RE = re.compile(r"never\s*mind|scratch that|olv[ií]dalo", re.IGNORECASE)
+
+
 def apply_undo(text: str, cfg: dict):
     """Apply 'never mind' retractions to ONE dictation, inline.
 
@@ -5994,24 +6003,28 @@ def apply_undo(text: str, cfg: dict):
     if not text or not phrases:
         return text, 0
     pats = sorted({p.lower() for p in phrases}, key=len, reverse=True)  # longest first
-    normalized = re.sub(r"[\s,.;:!?]+", " ", text.lower()).strip()
+    normalized = re.sub(r"[\s,.;:!?¡¿\"“”]+", " ", text.lower()).strip()
     if normalized in pats:
         return "", 1
-    # Treat undo phrases as commands only when they stand as their own clause.
-    # This avoids deleting ordinary dictated content like "do not delete that file"
-    # or "I never mind waiting".
+    # Treat undo phrases as commands only when they stand as their own clause, on
+    # BOTH sides. This avoids deleting ordinary dictated content like "do not
+    # delete that file", "I never mind waiting" or "please don't delete that".
     rx = re.compile(
-        r"(?<!\w)(?:" + "|".join(re.escape(p) for p in pats)
-        + r")(?!\w)(?=\s*(?:$|[,.!?;:]))",
+        r"(?P<sep>^|[.!?…\n]|[,;:—–])\s*¡?" + _UNDO_LEAD_IN
+        + r"¡?(?P<phrase>" + "|".join(re.escape(p) for p in pats)
+        + r")(?!\w)(?=\s*(?:$|[,.!?;:…—–]))",
         re.IGNORECASE,
     )
-    if not rx.search(text):
+    commands = [m for m in rx.finditer(text)
+                if m["sep"] not in tuple(",;:—–")
+                or _UNDO_MID_SENTENCE_RE.search(m["phrase"])]
+    if not commands:
         return text, 0
     kept = ""
     prev_delete = 0
     pos = 0
-    for m in rx.finditer(text):
-        kept += text[pos:m.start()]
+    for m in commands:
+        kept = (kept + text[pos:m.end("sep")]).rstrip(" \n,;:—–")
         if kept.strip():
             kept = _drop_last_sentence(kept)   # retract the sentence just spoken
         else:
@@ -6022,8 +6035,8 @@ def apply_undo(text: str, cfg: dict):
     # Tidy the seams left by the removals (stray/leading/duplicated punctuation).
     kept = re.sub(r"\s+", " ", kept)
     kept = re.sub(r"\s+([,.!?;:])", r"\1", kept)
-    kept = re.sub(r"([.!?])\s*[.!?,;:]+", r"\1", kept)
-    kept = re.sub(r"^[\s,;:.!?]+", "", kept)
+    kept = re.sub(r"([.!?])\s*[.!?,;:—–]+", r"\1", kept)
+    kept = re.sub(r"^[\s,;:.!?—–]+", "", kept)
     return kept.strip(), prev_delete
 
 
