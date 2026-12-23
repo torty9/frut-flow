@@ -997,5 +997,20 @@ class InflectedWordsAreNotNamesTests(unittest.TestCase):
                          "call Jenkins for the plan")
 
 
+class CorrectedAwaySpellingsTests(unittest.TestCase):
+    def _terms(self, corrections, vocab):
+        store = {w.lower(): {"form": w, "count": n, "last": 0} for w, n in vocab.items()}
+        with (mock.patch.object(flow, "load_corrections", return_value=corrections),
+              mock.patch.object(flow, "_read_json", return_value=store)):
+            return flow.distinctive_terms()
+
+    def test_a_spelling_you_corrected_away_is_not_a_target(self):
+        terms = self._terms({"superbase": "Supabase"}, {"Superbase": 9, "Vercel": 3})
+        self.assertEqual(terms, ["Supabase", "Vercel"])
+
+    def test_a_word_that_is_both_heard_and_correct_stays(self):
+        self.assertIn("Klaus", self._terms({"Claus": "Klaus", "Klaus": "Claus"}, {}))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2850,10 +2850,14 @@ def distinctive_terms(max_terms: int = 60) -> list[str]:
     """
     terms: list[str] = []
     seen: set[str] = set()
-    for v in load_corrections().values():
+    corrections = load_corrections()
+    for v in corrections.values():
         if v and v.lower() not in seen:
             seen.add(v.lower())
             terms.append(v)
+    # A spelling you corrected AWAY is never a target, however often it was typed
+    # before you did: "Superbase" would win over the "Supabase" you taught.
+    seen.update(k.lower() for k in corrections)
     vocab = _sanitize_vocab(_read_json(VOCAB_PATH, {}))
     ranked = sorted(vocab.values(),
                     key=lambda e: e.get("count", 0), reverse=True)
