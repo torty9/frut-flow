@@ -1529,5 +1529,22 @@ class SoundOrderTests(EarlyHandOverTests):
         self.assertTrue(0.06 < time.monotonic() - started < 0.3)
 
 
+class SmallReviewPointsTests(_EngineCase, ProcessCase):
+    def setUp(self):
+        ProcessCase.setUp(self)
+
+    def test_a_tap_of_pure_zeros_is_no_reason_for_an_error_sound(self):
+        self.app.transcriber.transcribe.return_value = ""
+        self.process(np.zeros(4800, np.float32))
+        self.assertEqual(self.sounds, [])
+
+    def test_no_second_decode_for_a_lead_in_too_short_to_matter(self):
+        clip = self._clip((0.2, self.QUIET), (19.8, self.HOT))
+        engine = self._engine([("word", t, t + 0.5) for t in np.arange(5, 20, 0.5)])
+        with _quiet():
+            engine.transcribe(clip)
+        self.assertEqual(len(self.decoded), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

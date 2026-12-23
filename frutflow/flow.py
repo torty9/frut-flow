@@ -1863,8 +1863,8 @@ class ParakeetTranscriber:
             onset = np.flatnonzero(np.convolve(sound, np.ones(5, int), "valid") >= 4)
             cut = (int(onset[0]) * _FRAME - int(self._LEAD_IN_SECONDS * SAMPLE_RATE)
                    if onset.size else 0)
-            if cut <= 0:
-                return text
+            if cut < 0.1 * SAMPLE_RATE:
+                return text         # speech was only ever lost behind 0.25 s and more
             _clear_mlx_cache()      # the first pass's buffers don't fit this length
             again = (self._decode(self._level(recorded[cut:])).text or "").strip()
             gained = len(again.split()) - len(text.split())
@@ -14291,9 +14291,10 @@ class FlowApp:
                 print(f"[flow] (no speech detected) — peak {peak:.0f} dBFS, average "
                       f"{level:.0f} dBFS, {len((raw or '').split())} words before cleanup",
                       flush=True)
-                if peak == -math.inf:
+                if peak == -math.inf and audio_duration >= 0.5:
                     # Exact digital silence is not a quiet room: macOS hands an app
-                    # zeros when the microphone permission was taken away.
+                    # zeros when the microphone permission was taken away. (Not
+                    # for a tap: a microphone may start with a moment of zeros.)
                     print("[flow] the microphone delivered pure silence — check "
                           "System Settings ▸ Privacy & Security ▸ Microphone.",
                           flush=True)
@@ -14437,6 +14438,7 @@ class FlowApp:
         continuation after an inline retraction), if any. `cfg` is the dictation's
         effective (per-app) config."""
         cfg = cfg if cfg is not None else self.cfg
+        self._wait_for_pop()
         print(f"[flow] ↩︎ never mind — retract {prev_delete} prior dictation(s); "
               f"keep {len(kept.split())} words", flush=True)
         for _ in range(prev_delete):
