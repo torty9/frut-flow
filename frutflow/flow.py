@@ -111,6 +111,13 @@ def _timestamp_log_streams() -> None:
         setattr(sys, name, _TimestampedStream(stream))
 
 
+def _stdout_is_terminal() -> bool:
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:  # noqa: BLE001  no stdout, or a log object without isatty
+        return False
+
+
 def _child_exit_status(code: int) -> int:
     """The launcher's exit status for the app child's Popen return code: a
     child killed by signal N (code -N) exits 128+N, as a shell would report."""
@@ -2073,7 +2080,9 @@ def add_correction(heard: str, correct: str, *, context: str = "",
         }
         _write_private_json(CORRECTION_EXAMPLES_PATH, examples, indent=2)
     if not silent:
-        print(f"[flow] correction saved: '{heard}' -> '{correct}'  ({CORRECTIONS_PATH})")
+        # Your words go to your terminal, never into flow.log.
+        what = f": '{heard}' -> '{correct}'" if _stdout_is_terminal() else ""
+        print(f"[flow] correction saved{what}  ({CORRECTIONS_PATH})")
         print("[flow] (takes effect on your next dictation — no restart needed)")
 
 
@@ -13756,7 +13765,7 @@ class FlowApp:
         effective (per-app) config."""
         cfg = cfg if cfg is not None else self.cfg
         print(f"[flow] ↩︎ never mind — retract {prev_delete} prior dictation(s); "
-              f"keep {kept!r}", flush=True)
+              f"keep {len(kept.split())} words", flush=True)
         for _ in range(prev_delete):
             if not self._undo_last_insertion():   # pops stack, AX-verifies, backspaces
                 break

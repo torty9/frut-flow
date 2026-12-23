@@ -247,5 +247,63 @@ class FullDiskLogTests(unittest.TestCase):
         self.assertTrue(app._capture_thread.is_alive())
 
 
+class ProcessCase(unittest.TestCase):
+    """FlowApp._process with a fake engine, target app, paste, sounds and files."""
+
+    def setUp(self):
+        self.app = _app(cleanup="basic", learn_vocab=False, context_awareness=False,
+                        fuzzy_correct=False)
+        self.app.transcriber = mock.Mock()
+        self.app.transcriber.transcribe.return_value = "send the report on friday"
+        self.app._undo_stack = []
+        self.app._record_history = mock.Mock()
+        self.app._record_usage_stats = mock.Mock()
+        self.app._remember_insertion = mock.Mock()
+        self.sounds = []
+        for name, value in {
+                "_focused_app_info": mock.Mock(return_value=("TextEdit", "com.apple.TextEdit", 4242)),
+                "_focused_app_name": mock.Mock(return_value="TextEdit"),
+                "insert_text": mock.Mock(return_value=True),
+                "_clip_set": mock.Mock(), "_pbcopy": mock.Mock(),
+                "_clear_mlx_cache": mock.Mock(return_value=0),
+                "play": lambda sound, _cfg, **_kw: self.sounds.append(sound)}.items():
+            patch = mock.patch.object(flow, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def process(self, audio=None, **kw) -> str:
+        if audio is None:
+            audio = np.full(flow.SAMPLE_RATE, 0.1, dtype=np.float32)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.app._process(audio, **kw)
+        return out.getvalue()
+
+
+class NoWordsInTheLogTests(ProcessCase):
+    def test_never_mind_logs_a_count_not_the_words(self):
+        self.app.transcriber.transcribe.return_value = (
+            "Call the plumber tomorrow. Actually never mind. Book the dentist instead.")
+        log = self.process()
+        self.assertIn("never mind", log)
+        self.assertRegex(log, r"keep \d+ words")
+        for word in ("plumber", "dentist", "Book"):
+            self.assertNotIn(word, log)
+
+    def _save(self, terminal: bool) -> str:
+        out = io.StringIO()
+        out.isatty = lambda: terminal
+        with (mock.patch.object(flow, "_read_json_for_update", side_effect=lambda *_a: ({}, True)),
+              mock.patch.object(flow, "_write_private_json"), redirect_stdout(out)):
+            flow.add_correction("superbase", "Supabase")
+        return out.getvalue()
+
+    def test_a_taught_word_is_shown_in_a_terminal_but_not_logged(self):
+        self.assertIn("'superbase' -> 'Supabase'", self._save(terminal=True))
+        logged = self._save(terminal=False)
+        self.assertIn("correction saved", logged)
+        self.assertNotIn("upabase", logged)
+
+
 if __name__ == "__main__":
     unittest.main()
