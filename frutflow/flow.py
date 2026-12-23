@@ -13575,6 +13575,7 @@ class FlowApp:
         cfg = self.cfg              # replaced below by this app's effective config
         applied_style = "verbatim"
         original = None             # as-spoken words behind a styled dictation
+        delivered = False
         recorded = False   # guard: record each dictation to history at most once
         audio_duration = len(audio) / SAMPLE_RATE if audio is not None else 0.0
         total_started = time.monotonic()
@@ -13735,11 +13736,13 @@ class FlowApp:
             if not text:
                 play("Basso", self.cfg)
             # Last-ditch: leave the transcript on the clipboard so the user can
-            # still paste it manually instead of losing their words.
+            # still paste it manually instead of losing their words. Not when it
+            # is already in the app: that would only replace their clipboard.
             if text:
                 try:
-                    _clip_set(text)
-                    print("[flow] (left text on clipboard — press Cmd-V)")
+                    if not delivered:
+                        _clip_set(text)
+                        print("[flow] (left text on clipboard — press Cmd-V)")
                 except Exception:  # noqa: BLE001
                     pass
                 # Record even on the error path — unless the delivered/clipboard
@@ -13747,7 +13750,7 @@ class FlowApp:
                 # AFTER the record, e.g. in edit-learning, must not double-record).
                 # app=None: _focused_app_name may be unhappy here; record never raises.
                 if not recorded:
-                    self._record_history(text, app=None, delivered=False,
+                    self._record_history(text, app=None, delivered=delivered,
                                          cfg=cfg, original=original)
         finally:
             # MLX's allocator is process-global. Serialize cache maintenance with

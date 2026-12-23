@@ -354,5 +354,20 @@ class QueueBeforeAudioResetTests(unittest.TestCase):
         self.assertEqual(queued, [1])      # already handed over when the reset starts
 
 
+class ErrorAfterThePasteTests(ProcessCase):
+    def test_delivered_words_are_not_put_on_the_clipboard_again(self):
+        self.app._remember_insertion.side_effect = RuntimeError("Accessibility")
+        log = self.process()
+        self.assertIn("ERROR while processing", log)
+        flow._clip_set.assert_not_called()                 # still holds the user's copy
+        self.assertTrue(self.app._record_history.call_args.kwargs["delivered"])
+
+    def test_undelivered_words_still_are(self):
+        flow.insert_text.side_effect = RuntimeError("no event source")
+        self.process()
+        flow._clip_set.assert_called_once()
+        self.assertFalse(self.app._record_history.call_args.kwargs["delivered"])
+
+
 if __name__ == "__main__":
     unittest.main()
