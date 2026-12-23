@@ -6816,7 +6816,42 @@ def _menu_actions_class():
             _set_default_style(self._app, str(sender.representedObject()))
 
         def openPermissions_(self, sender):
-            self._app._show_settings_window("Privacy")
+            # The Setup Assistant's permissions step says what to do; Settings ▸
+            # Privacy only lists what is on.
+            app = self._app
+            try:
+                app._show_onboarding_window(step=1)
+                if app._onboarding_ctrl._win.isVisible():
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            app._show_settings_window("Privacy")
+
+        def stylesForApps_(self, sender):
+            self._app._show_settings_window("Writing")
+
+        # The standard About panel is a window like any other: when it is the last
+        # one to close, the Dock icon has to go again. It stays "regular" otherwise,
+        # and then the pill may not show over a full-screen app.
+        def aboutPanel_(self, sender):
+            from Cocoa import (NSApplication, NSNotificationCenter,
+                               NSWindowStyleMaskTitled, NSWindowWillCloseNotification)
+            app = NSApplication.sharedApplication()
+            before = [w for w in app.windows() if w.isVisible()]
+            app.orderFrontStandardAboutPanel_(sender)
+            center = NSNotificationCenter.defaultCenter()
+            for w in app.windows():
+                if (w.isVisible() and w not in before
+                        and w.styleMask() & NSWindowStyleMaskTitled):
+                    center.removeObserver_name_object_(
+                        self, NSWindowWillCloseNotification, w)    # reopened: once
+                    center.addObserver_selector_name_object_(
+                        self, "aboutClosed:", NSWindowWillCloseNotification, w)
+
+        def aboutClosed_(self, _note):
+            from Cocoa import NSOperationQueue
+            NSOperationQueue.mainQueue().addOperationWithBlock_(
+                lambda: _sync_activation_policy())
 
         def teachWord_(self, sender):
             self._app._show_teach_window()
@@ -6962,7 +6997,10 @@ def _setup_problem(app) -> "tuple[str, str] | None":
     if int(AVFoundation.AVCaptureDevice.authorizationStatusForMediaType_(
             AVFoundation.AVMediaTypeAudio)) != 3:
         return "Turn On Microphone…", "openPermissions:"
-    if not _ax_trusted():
+    # Only pasting and typing need Accessibility; copying does not.
+    if not _ax_trusted() and any(
+            c.get("insert_method", "clipboard") != "clipboard"
+            for c in (app.cfg, *(app.cfg.get("app_profiles") or []))):
         return "Turn On Accessibility…", "openPermissions:"
     return None
 
@@ -6979,8 +7017,10 @@ def _menu_status_text(app, problem=None) -> str:
         return "Listening… Press the ` key to stop" if app._locked else "Listening…"
     if glyph == "⏳":
         return "Transcribing…"
+    if problem is not None and problem[1] == "restart:":
+        return "Needs a restart to work"
     if problem is not None or glyph == "⚠️":
-        return "Setup isn't finished"
+        return "Needs a permission to work"
     name = _hotkey_display_name(str(app.hotkey_name))
     sym = _hotkey_glyph(str(app.hotkey_name))
     key = name if sym == name else f"{sym} {name}"
@@ -6997,6 +7037,12 @@ def _menu_snippet(text: str, limit: int = 42) -> str:
     if not text[limit].isspace() and " " in head[limit // 2:]:
         head = head[:head.rindex(" ")]
     return head.rstrip(" ,.;:!?-–—") + "…"
+
+
+def _menu_styles():
+    """(style, title) for the Writing Style submenu, in order. The one place the
+    menu takes the styles' names from."""
+    return STYLE_LABELS.items()
 
 
 def _menu_header(app, problem):
@@ -7052,6 +7098,17 @@ def _refresh_status_menu(menu, app, target) -> None:
         to.addItem_(item)
         return item
 
+    def heading(title, to=menu):
+        if NSMenuItem.respondsToSelector_("sectionHeaderWithTitle:"):
+            to.addItem_(NSMenuItem.sectionHeaderWithTitle_(title))
+        else:                                        # before macOS 14
+            add(title, None, to=to)
+
+    def submenu(title):
+        sub = NSMenu.alloc().initWithTitle_(title)
+        add(title, None).setSubmenu_(sub)
+        return sub
+
     def gap():
         n = menu.numberOfItems()
         if n and not menu.itemAtIndex_(n - 1).isSeparatorItem():
@@ -7087,32 +7144,38 @@ def _refresh_status_menu(menu, app, target) -> None:
                   if app.cfg.get("history_enabled", True) else [])
         gap()
         if latest:
-            if NSMenuItem.respondsToSelector_("sectionHeaderWithTitle:"):
-                menu.addItem_(NSMenuItem.sectionHeaderWithTitle_("Recent"))
-            else:                                    # before macOS 14
-                add("Recent", None)
+            heading("Copy Recent")
             for entry in latest:
                 add(_menu_snippet(entry["text"]), "copyRecent:",
                     value=entry["text"]).setToolTip_(entry["text"])
-        add("Show All History…" if latest else "History…", "historyWindow:")
+        add("Show All History" if latest else "History", "historyWindow:")
 
     def tools():
         gap()
         add("Transcribe File…", "transcribeFile:")
         add("Teach a Word…", "teachWord:")
-        styles = NSMenu.alloc().initWithTitle_("Writing Style")
-        for style, title in STYLE_LABELS.items():
+        styles = submenu("Writing Style")
+        heading("Default for All Apps", styles)
+        for style, title in _menu_styles():
             add(title, "chooseStyle:", to=styles, value=style).setState_(
                 int(style == app.cfg.get("style", "verbatim")))
-        add("Writing Style", None).setSubmenu_(styles)
+        styles.addItem_(NSMenuItem.separatorItem())
+        add("Styles for Each App…", "stylesForApps:", to=styles)
+
+    def assistance():
+        gap()
+        sub = submenu("Help")
+        add("Restart früt Flow", "restart:", to=sub)
+        add("Setup Assistant…", "onboardingWindow:", to=sub)
+        add("Show Activity Log", "openLog:", to=sub)
 
     menu.removeAllItems()
-    for part in (header, setup, dictate, recent, tools):
+    for part in (header, setup, dictate, recent, tools, assistance):
         try:
             part()
         except Exception as e:  # noqa: BLE001
             print(f"[flow] menu: {part.__name__} is missing: {e}", flush=True)
-    gap()
+            gap()
     add("Settings…", "settings:", ",")
     add("Quit früt Flow", "quit:", "q")
     restart = add("Restart früt Flow", "restart:", "q")     # Quit, with Option held
@@ -7204,7 +7267,7 @@ def _build_main_menu(target):
         return (label, action, key, flags, target)
 
     menu("früt Flow",
-         ("About früt Flow", "orderFrontStandardAboutPanel:"), None,
+         ours("About früt Flow", "aboutPanel:"), None,
          ours("Settings…", "settings:", ","), None,
          ("Hide früt Flow", "hide:", "h"),
          ("Hide Others", "hideOtherApplications:", "h", CMD | OPT),
@@ -10055,21 +10118,21 @@ def _history_controller_class():
 # ---------------------------------------------------------------------------
 _HUD_CTRL_CLASS = None
 
-# How a dictation ended (FlowApp.show_notice): (symbol, needs attention?, words,
-# seconds on screen). The longer ones ask you to do something.
+# How a dictation ended (FlowApp.show_notice): (symbol, needs attention?, words).
 _NOTICES = {
-    "copied": ("doc.on.clipboard", False, "Copied. Press ⌘V to paste", 4.0),
-    "nothing": ("waveform.slash", False, "Didn't catch that", 2.5),
-    "nomic": ("mic.slash.fill", True, "Microphone isn't available", 2.5),
-    "silent": ("mic.slash.fill", True, "No sound from the microphone", 2.5),
-    "undone": ("arrow.uturn.backward", False, "Deleted", 2.5),
+    "copied": ("doc.on.clipboard", False, "Copied. Press ⌘V to paste"),
+    "nothing": ("waveform.slash", False, "Didn’t catch that. Try again"),
+    "nomic": ("mic.slash.fill", True, "Microphone isn’t ready. Try again"),
+    "silent": ("mic.slash.fill", True, "No sound. Check your microphone"),
+    "undone": ("arrow.uturn.backward", False, "Last dictation removed"),
     "notundone": ("arrow.uturn.backward", True,
-                  "Couldn't undo that. Nothing changed", 2.5),
+                  "Couldn’t undo that. Nothing changed"),
     "error": ("exclamationmark.triangle.fill", True,
-              "Something went wrong. Text copied", 4.0),
+              "Something went wrong. Text copied"),
     "failed": ("exclamationmark.triangle.fill", True,
-               "Something went wrong. Please try again", 4.0),
+               "Something went wrong. Try again"),
 }
+_NOTICE_SECONDS = 4.0
 
 
 def _hud_controller_class():
@@ -10125,6 +10188,7 @@ def _hud_controller_class():
     # How tall each bar may get, centre first: a voice-like outline that thins out
     # towards the ends.
     BAR_SHAPE = (1.0, 0.80, 0.94, 0.68, 0.84, 0.58, 0.66, 0.42, 0.46, 0.28)
+    KEY = 17.0                              # the little key in the hands-free hint
     HINT_DICTATIONS = 10                    # how long someone counts as new here
 
     def _reduce(what):
@@ -10154,6 +10218,7 @@ def _hud_controller_class():
             self._env = 0.0                 # smoothed level (fast attack, slow release)
             self._state = "hidden"          # hidden | listening | transcribing | notice
             self._under = "hidden"          # what a notice gives way to when it ends
+            self._held = None               # a notice waiting for a recording to end
             self._hands_free = False
             self._still = False             # Reduce Motion
             self._veteran = False           # past the first dictations: no more hint
@@ -10177,6 +10242,9 @@ def _hud_controller_class():
             panel.setLevel_(_LEVEL)
             panel.setBecomesKeyOnlyIfNeeded_(True)
             panel.setHidesOnDeactivate_(False)
+            # Hidden with ⌘H, the app stays hidden: showing a window that can hide
+            # brings all the others back with it, over what you are typing into.
+            panel.setCanHide_(False)
             panel.setReleasedWhenClosed_(False)
             panel.setAppearance_(_appearance_for("dark"))
             try:
@@ -10323,7 +10391,7 @@ def _hud_controller_class():
             """What ends this recording: for people still new to it, and whenever
             it is locked on, since letting go of the key no longer does."""
             if self._hands_free:
-                return "Press the ` key to stop"
+                return "Press ` or click Stop"
             if not self._veteran:
                 self._veteran = (load_usage_stats().get("dictations", 0)
                                  >= HINT_DICTATIONS)
@@ -10332,6 +10400,53 @@ def _hud_controller_class():
             sym = _hotkey_glyph(str(self._app.hotkey_name))
             return ("Release %s to insert" if self._app.cfg.get("mode") == "hold"
                     else "Tap %s to stop") % sym
+
+        @objc.python_method
+        def _show_hint(self, text):
+            """`text`, with a ` in it drawn as a small key: on its own the mark is
+            lost between two words."""
+            field = self._hint
+            field.setStringValue_(text)
+            field.setAccessibilityLabel_(text)
+            if "`" not in text:
+                return
+            key = AppKit.NSTextAttachment.alloc().init()
+            key.setImage_(self._keycap("`"))
+            key.setBounds_(NSMakeRect(0, -4.0, KEY, KEY))
+            out = AppKit.NSMutableAttributedString.alloc().init()
+            before, after = text.split("`", 1)
+            attrs = {AppKit.NSFontAttributeName: field.font(),
+                     AppKit.NSForegroundColorAttributeName: field.textColor()}
+            for piece in (
+                    AppKit.NSAttributedString.alloc().initWithString_attributes_(
+                        before, attrs),
+                    AppKit.NSAttributedString.attributedStringWithAttachment_(key),
+                    AppKit.NSAttributedString.alloc().initWithString_attributes_(
+                        after, attrs)):
+                out.appendAttributedString_(piece)
+            field.setAttributedStringValue_(out)
+
+        @objc.python_method
+        def _keycap(self, char):
+            mark = AppKit.NSAttributedString.alloc().initWithString_attributes_(
+                char, {AppKit.NSFontAttributeName: G.font(26.0, G.SEMIBOLD),
+                       AppKit.NSForegroundColorAttributeName: D.white(1.0)})
+            ink = mark.boundingRectWithSize_options_((99, 99), 1 << 3)    # its outline
+
+            def draw(rect):
+                cap = AppKit.NSBezierPath.bezierPathWithRoundedRect_xRadius_yRadius_(
+                    AppKit.NSInsetRect(rect, 0.5, 0.5), 4.0, 4.0)
+                D.white(0.16).setFill()
+                cap.fill()
+                D.white(0.40).setStroke()
+                cap.stroke()
+                # Centred on the mark itself: a ` sits high in its line.
+                mark.drawWithRect_options_context_(NSMakeRect(
+                    (KEY - ink.size.width) / 2.0 - ink.origin.x,
+                    (KEY - ink.size.height) / 2.0 - ink.origin.y, 99, 99), 0, None)
+                return True
+            return AppKit.NSImage.imageWithSize_flipped_drawingHandler_(
+                (KEY, KEY), False, draw)
 
         @objc.python_method
         def _announce(self, text):
@@ -10472,7 +10587,7 @@ def _hud_controller_class():
                     self._dress()
                     # Hotkey and mode are live-changeable in Settings; recompute
                     # the hint so it never shows the old key/verb.
-                    self._hint.setStringValue_(self._hint_text())
+                    self._show_hint(self._hint_text())
                     self._time.setStringValue_("0:00")
                     self.tick_(None)
                     self._layout()
@@ -10495,7 +10610,7 @@ def _hud_controller_class():
                 if self._state != "listening" or on == self._hands_free:
                     return
                 self._hands_free = on
-                self._hint.setStringValue_(self._hint_text())
+                self._show_hint(self._hint_text())
                 self._layout()
                 if on:
                     self._announce("Hands-free")
@@ -10525,14 +10640,20 @@ def _hud_controller_class():
                 pass
 
         def showNotice_(self, kind):
-            """Say how a dictation ended, for a moment. Never over a recording."""
+            """Say how a dictation ended, for a moment. Never over a recording: one
+            that tells you where your words went waits until that is done."""
             try:
-                if self._state == "listening" or kind not in _NOTICES:
+                if kind not in _NOTICES:
                     return
+                if self._state == "listening":
+                    if kind in ("copied", "error"):
+                        self._held = kind
+                    return
+                self._held = None                    # the newer one counts
                 self._build()
                 if self._state != "notice":
                     self._under = self._state
-                symbol, alarm, words, seconds = _NOTICES[kind]
+                symbol, alarm, words = _NOTICES[kind]
                 self._stop_fade()
                 self._state = "notice"
                 self._spinner.stopAnimation_(None)
@@ -10544,7 +10665,7 @@ def _hud_controller_class():
                 self._layout()
                 self._present()
                 self._announce(words)
-                self._later("noticeOver:", seconds)
+                self._later("noticeOver:", _NOTICE_SECONDS)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -10565,12 +10686,18 @@ def _hud_controller_class():
                 return
             self._state = "hidden"
             self._stop_timers()
-            self._fade_out()
+            held, self._held = self._held, None
+            cfg = self._app.cfg
+            if held and (cfg.get("insert_method") != "paste"
+                         or cfg.get("restore_clipboard", True)):
+                self.showNotice_(held)     # else the last paste took its place there
+            else:
+                self._fade_out()
 
         @objc.python_method
         def dismiss(self):
             """Gone at once, whatever it shows: the pill was switched off."""
-            self._state = "hidden"
+            self._state, self._held = "hidden", None
             self._not_later("noticeOver:")
             self._stop_timers()
             self._stop_fade()
