@@ -10234,6 +10234,22 @@ def _history_controller_class():
 # ---------------------------------------------------------------------------
 _HUD_CTRL_CLASS = None
 
+
+def _voice_wave(raw, env, peak):
+    """One step of a live voice wave: the newest loudness (RMS) in, the height of
+    its bar (0..1) and the running peak out; pass both back in with the next one.
+
+    Like a real sound wave it plots strength itself, not decibels, which squeeze
+    speech into a flat block. It is measured against the loudest of the last few
+    seconds, so a soft voice moves it too, but never less than ordinary speech
+    at arm's length: a quiet room stays a flat line."""
+    peak = max(raw, peak * 0.985, 0.04)
+    x = min(1.0, max(0.0, raw - 0.002) / peak)
+    # Syllables snap up and ease down.
+    return (x if x > env else env * 0.35 + x * 0.65), peak
+
+
+
 # How a dictation ended (FlowApp.show_notice): (symbol, needs attention?, words).
 _NOTICES = {
     "copied": ("doc.on.clipboard", False, "Copied. Press ⌘V to paste"),
@@ -10293,17 +10309,20 @@ def _hud_controller_class():
     # The Stop button is inset as far from the pill's end as from its top and
     # bottom, so the circle sits concentric in the rounded end cap.
     PAD, PAD_STOP, GAP = 18.0, (PILL_H - STOP) / 2.0, 12.0
-    # Bars mirror outwards from the middle one: index 0 is the centre.
-    HALF, BAR_W, BAR_PITCH, WAVE_H = 9, 3.0, 5.5, 24.0
-    WAVE_W = 2 * HALF * BAR_PITCH + BAR_W
+    # Bars run left to right: index 0, the leftmost, is what the mic hears now.
+    BARS, BAR_W, BAR_PITCH, WAVE_H = 19, 3.0, 5.5, 24.0
+    WAVE_W = (BARS - 1) * BAR_PITCH + BAR_W
     BAR_MIN, WAVE_DT = 0.14, 0.05           # silent bar height (fraction); update period
     # A squashed layer has squashed corners. Each bar is therefore built this many
     # times too wide, with corners to match, and scaled back on x: its ends are
     # then round at speaking height instead of only at full height.
     BAR_WIDEN = 2.4
-    # How tall each bar may get, centre first: a voice-like outline that thins out
-    # towards the ends.
-    BAR_SHAPE = (1.0, 0.80, 0.94, 0.68, 0.84, 0.58, 0.66, 0.42, 0.46, 0.28)
+    # How tall each bar may get. A syllable keeps its height as it travels, so
+    # only the ends are eased: it rises in on the left and dies away on the right.
+    BAR_SHAPE = (0.72, 0.90) + (1.0,) * (BARS - 6) + (0.90, 0.76, 0.58, 0.40)
+    # Under Reduce Motion nothing travels, so the bars need an outline of their
+    # own to read as a voice (centre first, mirrored).
+    STILL_SHAPE = (1.0, 0.80, 0.94, 0.68, 0.84, 0.58, 0.66, 0.42, 0.46, 0.28)
     KEY = 17.0                              # the little key in the hands-free hint
     HINT_DICTATIONS = 10                    # how long someone counts as new here
 
@@ -10325,13 +10344,13 @@ def _hud_controller_class():
                 return None
             self._app = app
             self._panel = None              # built on first show
-            self._bars = []                 # (layer, distance from the centre)
+            self._bars = []                 # layers, left to right
             self._timer = None
             self._wave_timer = None
             self._fade_timer = None
             self._fade_from = 1.0
-            self._hist = [0.0] * (HALF + 1)   # recent loudness, newest first
-            self._env = 0.0                 # smoothed level (fast attack, slow release)
+            self._hist = [0.0] * BARS       # recent loudness, newest first
+            self._env = self._peak = 0.0    # see _voice_wave
             self._state = "hidden"          # hidden | listening | transcribing | notice
             self._under = "hidden"          # what a notice gives way to when it ends
             self._held = None               # a notice waiting for a recording to end
@@ -10395,15 +10414,15 @@ def _hud_controller_class():
             # microphone level (see waveTick_).
             wave = NSView.alloc().initWithFrame_(NSMakeRect(0, 0, WAVE_W, WAVE_H))
             wave.setWantsLayer_(True)
-            for i in range(-HALF, HALF + 1):
+            for i in range(BARS):
                 bar = CALayer.layer()
                 bar.setBounds_(NSMakeRect(0, 0, BAR_W * BAR_WIDEN, WAVE_H))
-                bar.setPosition_((WAVE_W / 2.0 + i * BAR_PITCH, WAVE_H / 2.0))
+                bar.setPosition_((BAR_W / 2.0 + i * BAR_PITCH, WAVE_H / 2.0))
                 bar.setCornerRadius_(BAR_W * BAR_WIDEN / 2.0)
                 bar.setBackgroundColor_(G.ACCENT.CGColor())
                 bar.setTransform_(CATransform3DMakeScale(1 / BAR_WIDEN, BAR_MIN, 1.0))
                 wave.layer().addSublayer_(bar)
-                self._bars.append((bar, abs(i)))
+                self._bars.append(bar)
             self._wave = wave
 
             self._lock = NSImageView.imageViewWithImage_(
@@ -10695,8 +10714,8 @@ def _hud_controller_class():
                     # the worker was still transcribing.)
                     self._t0 = time.monotonic()
                     self._hands_free = False
-                    self._hist = [0.0] * (HALF + 1)
-                    self._env = 0.0
+                    self._hist = [0.0] * BARS
+                    self._env = self._peak = 0.0
                     self._not_later("noticeOver:")
                     self._stop_fade()
                     self._spinner.stopAnimation_(None)
@@ -10883,23 +10902,18 @@ def _hud_controller_class():
                 # computed here, on the main thread.
                 level = getattr(self._app.recorder, "current_level", None)
                 raw = float(level()) if callable(level) else 0.0
-                # RMS -> 0..1 on a dB scale: -52 dBFS (room hiss) is flat, -16 dBFS
-                # (loud speech) is full height.
-                db = 20.0 * math.log10(max(raw, 1e-6))
-                x = min(1.0, max(0.0, (db + 52.0) / 36.0))
-                # Fast attack, slower release: syllables snap up and ease down.
-                self._env = x if x > self._env else self._env * 0.6 + x * 0.4
-                # Your voice starts in the middle and runs out to both ends. Under
-                # Reduce Motion nothing travels: every bar shows the level now.
+                self._env, self._peak = _voice_wave(raw, self._env, self._peak)
+                # Your voice comes in on the left and travels to the right, one bar
+                # per update. Under Reduce Motion every bar shows the level now.
                 self._hist.insert(0, self._env)
                 self._hist.pop()
                 CATransaction.begin()
                 CATransaction.setAnimationDuration_(2 * WAVE_DT)
-                for bar, d in self._bars:
-                    v = self._env if self._still else self._hist[d]
+                for i, bar in enumerate(self._bars):
+                    v = (self._env * STILL_SHAPE[abs(i - BARS // 2)] if self._still
+                         else self._hist[i] * BAR_SHAPE[i])
                     bar.setTransform_(CATransform3DMakeScale(
-                        1 / BAR_WIDEN,
-                        BAR_MIN + (1.0 - BAR_MIN) * v * BAR_SHAPE[d], 1.0))
+                        1 / BAR_WIDEN, BAR_MIN + (1.0 - BAR_MIN) * v, 1.0))
                 CATransaction.commit()
             except Exception:  # noqa: BLE001
                 pass
@@ -13758,7 +13772,7 @@ def _onboarding_controller_class():
     class _OnboardingMeter(NSView):
         """Your voice, live: the recording pill's lime bars on its dark capsule."""
         levels = (0.0,) * BARS
-        _env = 0.0
+        _env = _peak = 0.0                  # see _voice_wave
 
         def intrinsicContentSize(self):
             return NSMakeSize(BARS * BAR_PITCH + 20.0, 24.0)
@@ -13779,17 +13793,15 @@ def _onboarding_controller_class():
 
         @objc.python_method
         def push(self, raw):
-            """Add the newest loudness (RMS), on the recording pill's scale."""
-            db = 20.0 * math.log10(max(float(raw), 1e-6))
-            x = min(1.0, max(0.0, (db + 52.0) / 36.0))
-            self._env = x if x > self._env else self._env * 0.6 + x * 0.4
-            self.levels = (*self.levels[1:], self._env)
+            """Add the newest loudness (RMS) on the left, as the recording pill does."""
+            self._env, self._peak = _voice_wave(float(raw), self._env, self._peak)
+            self.levels = (self._env, *self.levels[:-1])
             self.setNeedsDisplay_(True)
 
         @objc.python_method
         def reset(self):
             # With Reduce Motion the bars stand still, at a shape that reads as sound.
-            self._env = 0.0
+            self._env = self._peak = 0.0
             self.levels = (tuple(0.2 + 0.6 * abs(math.sin(i * 1.3))
                                  for i in range(BARS))
                            if _reduce_motion() else (0.0,) * BARS)

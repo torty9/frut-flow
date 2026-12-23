@@ -388,6 +388,10 @@ class TryItTests(_OnboardingCase):
         ctrl.tick_(None)
         self.assertEqual(self._line(ctrl), "Listening…")
         self.assertFalse(ctrl._meter.isHidden())
+        ctrl._meter.levels = (0.0,) * len(ctrl._meter.levels)
+        ctrl._meter.push(0.12)                  # comes in on the left, like the pill
+        self.assertGreater(ctrl._meter.levels[0], 0.9)
+        self.assertEqual(max(ctrl._meter.levels[1:]), 0.0)
         app._last_glyph = "⏳"
         ctrl.tick_(None)
         self.assertEqual(self._line(ctrl), "Transcribing…")

@@ -573,31 +573,73 @@ class PillTests(_CocoaCase):
         self.assertNotIn("_lock", self._shown(hud))
 
     def _heights(self, hud):
-        by_distance = {}
-        for bar, d in hud._bars:
-            by_distance.setdefault(d, set()).add(round(bar.transform().m22, 4))
-        self.assertTrue(all(len(v) == 1 for v in by_distance.values()))  # mirrored
-        return [by_distance[d].pop() for d in sorted(by_distance)]
+        """Every bar's height, left to right."""
+        bars = sorted(hud._bars, key=lambda bar: bar.position().x)
+        self.assertEqual(bars, hud._bars)
+        return [round(bar.transform().m22, 4) for bar in bars]
 
-    def test_the_waveform_follows_the_voice(self):
+    def test_the_wave_runs_from_left_to_right(self):
         hud = self._pill()
         hud.showListening()
         hud._stop_timers()
         quiet = self._heights(hud)
-        self.app.recorder.level = 0.12
+        self.app.recorder.level = 0.12                  # one syllable…
         hud.waveTick_(None)
-        one = self._heights(hud)
-        self.assertGreater(one[0], quiet[0])
-        self.assertEqual(one[1:], quiet[1:])            # it starts in the middle…
-        hud.waveTick_(None)
-        self.assertGreater(self._heights(hud)[1], quiet[1])       # …and runs out
-        hud._still = True                               # Reduce Motion: all at once
+        now = self._heights(hud)
+        self.assertGreater(now[0], quiet[0])            # …comes in on the left
+        self.assertEqual(now[1:], quiet[1:])
         self.app.recorder.level = 0.0
+        crest = []
+        for _ in range(len(quiet) - 1):
+            hud.waveTick_(None)
+            crest.append(hud._hist.index(max(hud._hist)))
+        self.assertEqual(crest, list(range(1, len(quiet))))     # and travels right
+        self.assertGreater(self._heights(hud)[-1], quiet[-1])
         for _ in range(12):
             hud.waveTick_(None)
+        self.assertLess(max(hud._hist), 0.01)                   # its tail too
+
+    def test_a_syllable_keeps_its_height_on_the_way(self):
+        hud = self._pill()
+        hud.showListening()
+        hud._stop_timers()
         self.app.recorder.level = 0.12
         hud.waveTick_(None)
-        self.assertTrue(all(b > a for a, b in zip(quiet, self._heights(hud))))
+        self.app.recorder.level = 0.0
+        seen = []
+        for i in range(1, len(hud._bars) - 4):
+            hud.waveTick_(None)
+            seen.append(self._heights(hud)[i])
+        self.assertEqual(len(set(seen[1:])), 1)
+
+    def test_the_wave_has_peaks_and_dips_for_loud_and_soft_voices(self):
+        voice = (.2, .9, 1.0, .6, .3, .7, .95, .5, .1, .8)      # one phrase
+        for loudest in (0.3, 0.1, 0.05):
+            env = peak = 0.0
+            bars = []
+            for v in voice * 4:
+                env, peak = flow._voice_wave(v * loudest, env, peak)
+                bars.append(env)
+            bars = bars[10:]
+            self.assertGreater(max(bars), 0.9)
+            self.assertLess(min(bars), 0.35)
+            self.assertLess(sum(b > 0.95 for b in bars) / len(bars), 0.4)  # no slab
+        env = peak = 0.0
+        for _ in range(100):                            # a quiet room stays flat
+            env, peak = flow._voice_wave(0.0025, env, peak)
+            self.assertLess(env, 0.05)
+
+    def test_with_reduce_motion_the_bars_move_together(self):
+        hud = self._pill()
+        hud.showListening()
+        hud._stop_timers()
+        quiet = self._heights(hud)
+        hud._still = True
+        self.app.recorder.level = 0.12
+        hud.waveTick_(None)
+        loud = self._heights(hud)
+        self.assertTrue(all(b > a for a, b in zip(quiet, loud)))
+        self.assertEqual(loud, loud[::-1])
 
     # -- how it ended ---------------------------------------------------------
     def test_every_kind_the_app_sends_has_words(self):
