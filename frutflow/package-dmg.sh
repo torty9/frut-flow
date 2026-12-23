@@ -103,7 +103,7 @@ INSTALL
      The window can look frozen for several minutes at a time. Leave it
      alone and do not close it.
    - When you see "Setup finished", press Return. früt Flow starts and a
-     microphone icon appears in the menu bar at the top right of the screen.
+     waveform icon appears in the menu bar at the top right of the screen.
 
 4. Grant the three permissions it needs. A Welcome window opens the first
    time and walks you through them, with a button for each. Or do it
@@ -114,8 +114,8 @@ INSTALL
      - Accessibility      so it can type into other apps
      - Input Monitoring   so it can notice you holding the dictation key
 
-   Afterwards, click the microphone icon in the menu bar and choose
-   "Restart" so the new permissions take effect.
+   If the window then asks for a restart, click "Restart früt Flow" so the
+   new permissions take effect.
 
 5. Done. You can close the Terminal window and eject the disk image.
    Everything has been copied to your Mac.
@@ -136,8 +136,9 @@ Handy extras:
   last dictation is deleted.
 - If it misspells a name, just fix it in the text. It learns from your edit
   and gets it right next time.
-- The menu-bar icon has History, Teach a Word, Settings (change the key, the
-  language, and more), Restart, and Quit.
+- The menu-bar icon has your recent dictations, History, Transcribe File,
+  Teach a Word, Writing Style, Settings (change the key, the language, and
+  more), and Quit. Hold Option and Quit becomes Restart.
 - früt Flow starts by itself whenever you log in. To stop it, click the
   menu-bar icon and choose "Quit früt Flow".
 
@@ -145,18 +146,20 @@ Handy extras:
 IF SOMETHING GOES WRONG
 -----------------------
 - Holding the key does nothing, or the menu-bar icon shows a warning sign:
-  turn on Input Monitoring for frutflow, then Restart from the menu-bar icon.
-- Nothing gets typed: turn on Accessibility for frutflow, then Restart.
-- Lost the Welcome window? Click the menu-bar icon and choose
-  "Welcome / Setup..." to open it again.
-- No microphone icon in the menu bar: in Finder choose Go > Home, open the
+  turn on Input Monitoring for frutflow, then restart: click the menu-bar
+  icon, hold Option, and choose "Restart früt Flow".
+- Nothing gets typed: turn on Accessibility for frutflow, then restart.
+- Lost the Welcome window? Click the menu-bar icon, choose "Settings...",
+  then Advanced > Setup Assistant to open it again.
+- No waveform icon in the menu bar: in Finder choose Go > Home, open the
   Applications folder there, and double-click frutflow. (This is the
   Applications folder inside your home folder, not the main one.)
 - The install stopped with an error: simply double-click
   "Install frut Flow.command" again. It is safe to re-run and it picks up
   where it left off.
-- Still stuck? Click the menu-bar icon, choose "Open Log", and send that
-  log file to the person who gave you this.
+- Still stuck? Click the menu-bar icon, choose "Settings...", then
+  Advanced > Activity log > Show, and send that log file to the person who
+  gave you this.
 
 
 PRIVACY

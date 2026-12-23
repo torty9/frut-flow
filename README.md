@@ -12,15 +12,17 @@ hold ⌥ (Right Option) ─► 🎤 record ─► 🧠 transcribe on‑device (P
 ```
 
 It can run right from a Terminal (`./run.sh`) or, once set up, as a real
-**menu‑bar app** (`frutflow.app`): a status glyph shows the state
-(🎙️ idle · 🔴 listening · ⏳ transcribing), and the menu gives you **Teach a Word,
-Restart, Open Log, and Quit**.
+**menu‑bar app** (`frutflow.app`): its icon shows the state (a waveform when
+idle, a red circle while listening, an ellipsis while transcribing, a warning
+triangle when something needs attention), and the menu gives you your recent
+dictations, **History, Transcribe File, Teach a Word, Writing Style, Settings,
+and Quit**.
 
 ## Features
 
 - **On‑device, private** transcription (Parakeet‑MLX on the GPU; `faster‑whisper` fallback).
 - **Multilingual** — English, Spanish, and 23 more languages via the Parakeet v3
-  model. Pick **Auto / English / Español** in Settings ▸ Model; Auto detects the
+  model. Pick **Automatic / English / Español** in Settings ▸ General; Automatic detects the
   language of each dictation, and the cleanup rules follow (Spanish spoken
   punctuation, `¿ ¡` spacing, Spanish voice undo like *"borra eso"*).
 - **Spoken punctuation** — say *"quote … end quote"* for real `"…"` marks,
@@ -32,7 +34,7 @@ Restart, Open Log, and Quit**.
   "Vercel" when Vercel is in the email you're answering), with nothing stored.
 - **Writing styles, per app, fully offline** — *Polish* drops false starts and
   repeated words, *Email* adds greeting/paragraphs/sign‑off, *Message* is chat‑ready,
-  *Notes* makes bullets. Pick one per app in Settings ▸ Apps (Email in Mail,
+  *Notes* makes bullets. Pick one per app in Settings ▸ Writing (Email in Mail,
   Message in Slack…) and früt Flow switches by itself. It runs on the same
   on‑device model as cleanup — no API key — behind a **faithfulness guard**: if
   the model adds, drops or *answers* anything, your exact words are typed instead.

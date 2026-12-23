@@ -40,7 +40,7 @@ Four layers stack so you rarely have to fix anything — all **on-device, automa
    "Austen" on screen). No model involved, so it works in every cleanup mode. The
    text is read through the Accessibility permission paste already needs, used
    in memory, and never stored or logged (`"context_awareness": false` turns it
-   off; so does Settings ▸ Privacy ▸ **Use names on screen**).
+   off; so does Settings ▸ Writing ▸ **Match names on screen**).
 4. **Automatic learning from your edits.** When you fix a word right after it's
    pasted, früt Flow notices, confirms it's a genuine mis-hear (not a change of
    mind) by how similar the two words *sound*, and learns it — so it never gets
@@ -166,9 +166,9 @@ on its own once the app is gone.)
 
 ## Languages (English, Spanish, and 23 more)
 
-Pick your language in **Settings ▸ Model ▸ Spoken language**:
+Pick your language in **Settings ▸ General ▸ Language**:
 
-- **Auto** — the engine detects the language of each dictation. Great if you
+- **Automatic** — the engine detects the language of each dictation. Great if you
   switch between English and Spanish mid-day. Selecting it also switches the
   Parakeet model to the **Multilingual** v3 checkpoint (25 languages, Spanish
   included), which detects the spoken language on its own and punctuates
@@ -178,7 +178,7 @@ Pick your language in **Settings ▸ Model ▸ Spoken language**:
 
 Details the app handles for you:
 
-- Choosing Auto or Español automatically uses a **multilingual model**: the
+- Choosing Automatic or Español automatically uses a **multilingual model**: the
   English-only Parakeet v2 is swapped for v3, and on the Whisper backend the
   English-only `distil-large-v3` is swapped for `large-v3-turbo`. Each swap is
   a one-time model download; restart the app after changing the language.
@@ -234,7 +234,7 @@ Edit `~/.flowdictate/config.json` (see `config.example.json`, or use the in-app
 
 | Key | Default | Notes |
 |---|---|---|
-| `hotkey` | `"alt_r"` | Use Settings ▸ Dictation ▸ **Change**, then press the single key you want: a modifier, a function key, a keypad key. Keys you *type* with (letters, digits, Space, Return, Tab, Delete, arrows) are refused there, because a non-modifier hotkey is consumed system-wide and would stop typing in every app. Regular keys are stored as `vk:N`; modifier names like `alt`, `cmd`, `ctrl`, `shift`, or `cmd_r` also work in JSON — and JSON still accepts any `vk:N` if you really want one. |
+| `hotkey` | `"alt_r"` | Use Settings ▸ General ▸ Dictation key ▸ **Change…**, then press the single key you want: a modifier, a function key, a keypad key. Keys you *type* with (letters, digits, Space, Return, Tab, Delete, arrows) are refused there, because a non-modifier hotkey is consumed system-wide and would stop typing in every app. Regular keys are stored as `vk:N`; modifier names like `alt`, `cmd`, `ctrl`, `shift`, or `cmd_r` also work in JSON — and JSON still accepts any `vk:N` if you really want one. |
 | `mode` | `"hold"` | `"hold"` = push-to-talk · `"toggle"` = tap to start/stop |
 | `transcribe_backend` | `"parakeet"` | `"parakeet"` (NVIDIA Parakeet on the GPU — fastest, default) · `"local"` (faster-whisper on CPU). Both on-device. |
 | `language` | `"en"` | `"en"` · `"es"` · any ISO code · `"auto"` (detect per dictation). Non-English auto-selects a multilingual model. |
@@ -246,7 +246,7 @@ Edit `~/.flowdictate/config.json` (see `config.example.json`, or use the in-app
 | `context_awareness` | `true` | Let that repair also use the names visible in the focused text field and window title (see layer 3 above). Read for one dictation; never stored or logged. |
 | `learn_from_edits` | `true` | Auto-learn corrections by watching the field you paste into |
 | `cleanup` | `"basic"` | `"none"` (raw) · `"basic"` (fillers, spacing, caps + spoken punctuation like "quote … end quote") · `"local"` (on-device misheard-word repair — no cloud, no key) |
-| `local_repair_strength` | `"full"` | How far `cleanup: "local"` may go: `"full"` (the model's whole repair; it can reword the odd phrase) · `"light"` (only grammar, punctuation and sound-alike fixes — every other word stays as you said it). **Light** / **Full** in Settings ▸ Model. |
+| `local_repair_strength` | `"full"` | How far `cleanup: "local"` may go: `"full"` (the model's whole repair; it can reword the odd phrase) · `"light"` (only grammar, punctuation and sound-alike fixes — every other word stays as you said it). **Light** / **Full** in Settings ▸ Writing ▸ Clean up. |
 | `style` | `"verbatim"` | How the dictation is written: `"verbatim"` · `"polish"` · `"email"` · `"message"` · `"notes"`. See [Writing styles](#writing-styles-and-app-profiles). |
 | `app_profiles` | `[]` | Per-app overrides, e.g. `{"app": "Mail", "bundle_id": "com.apple.mail", "style": "email"}`. See [Writing styles](#writing-styles-and-app-profiles). |
 | `insert_method` | `"paste"` | `"paste"` (clipboard+Cmd-V), `"type"` (key-by-key), or `"clipboard"` (copy only — you press Cmd-V; needs **no** Accessibility permission) |
@@ -254,8 +254,8 @@ Edit `~/.flowdictate/config.json` (see `config.example.json`, or use the in-app
 | `auto_space` | `true` | Prepend a space so dictation merges naturally with existing text |
 | `undo_phrases` | `["never mind", …]` | Whole-utterance phrases that delete the previous dictation instead of typing |
 | `history_enabled` | `true` | Store the last 10 dictations locally for the History window. Set `false` for private mode. |
-| `show_hud` | `true` | Floating waveform pill near the bottom of the screen while recording |
-| `appearance` | `"dark"` | UI theme for the app's own windows (`"dark"`, `"light"`, `"system"`) |
+| `show_hud` | `true` | Floating waveform pill near the bottom of the screen while recording. **Show recording indicator** in Settings ▸ General. |
+| `appearance` | `"dark"` | UI theme for the app's own windows (`"dark"`, `"light"`, `"system"`; **Dark** / **Light** / **Automatic** in Settings ▸ General). The recording pill is always dark. |
 | `max_record_seconds` | `120` | Safety cap that auto-stops a runaway capture (a warning sound plays ~10 s before) |
 
 ### Accuracy vs. speed
@@ -297,7 +297,7 @@ stderr so stdout is just the text.
 ```
 
 You usually won't need to teach it anything — it learns from your edits. But you
-still can: Settings ▸ Corrections ▸ **Teach…** (also **Teach a Word…** in the
+still can: Settings ▸ Dictionary ▸ **Add Word…** (also **Teach a Word…** in the
 menu-bar menu), `./run.sh --correct "heard" "correct"`, or double-click
 **Teach a Word.command**. Teach a Word can also save optional context and app
 name, which the local repair model uses as relevant examples later. From the CLI:
@@ -314,7 +314,7 @@ optional extra is a **fully on-device** cleanup step:
   it never paraphrases, answers, or touches a word that was already right. No
   cloud, no account, no API key. Everything it needs is already installed by
   `requirements.txt` — just set `"cleanup": "local"` (or pick **Light** or
-  **Full** in Settings ▸ Model). The repair model (~0.9 GB) downloads once on first use,
+  **Full** under Settings ▸ Writing ▸ Clean up). The repair model (~0.9 GB) downloads once on first use,
   then runs entirely on your Apple-Silicon GPU. It is loaded in the background
   right after launch, and the unchanging part of its prompt (instructions +
   examples, ~600 tokens) stays cached on the GPU between dictations, so each
@@ -344,9 +344,10 @@ the cleanup above and asks it to write the text the way you would have typed it
 | `message` | Polish for chat: no closing period ("Sounds good"). |
 | `notes` | Condenses what you say into `- ` bullets, one per point. Ends on a fresh line, so consecutive dictations build one list. |
 
-Pick the default in Settings ▸ **Apps** ▸ *Writing style*, or — the better way —
-**per app**: open Mail, go to Settings ▸ Apps ▸ *Add a running app…*, choose Mail,
-and it starts as **Email** (Slack/Messages start as Message, Notes/Obsidian as
+Pick the default in Settings ▸ **Writing** ▸ *Writing style* (or the menu-bar
+menu's *Writing Style*), or — the better way — **per app**: open Mail, go to
+Settings ▸ Writing ▸ *Add App*, choose Mail (*Other…* finds an app that isn't
+running), and it starts as **Email** (Slack/Messages start as Message, Notes/Obsidian as
 Notes; change any of them from its menu). From then on früt Flow switches by
 itself according to the app you're dictating into.
 
@@ -364,8 +365,7 @@ typed. The guard refuses a rewrite that
 
 A refused rewrite costs about a second and nothing else: **your exact words are
 typed instead** (and `flow.log` names the rule — never your text). When a style
-*did* change the text, the History window keeps the words **as spoken** one click
-away. Dictations under four words skip the model entirely, a "never mind" is
+*did* change the text, the History window keeps the words **as spoken** too. Dictations under four words skip the model entirely, a "never mind" is
 always judged on what you actually said, and line breaks a style adds are pasted
 rather than typed, so they can't press Return in a chat box.
 
@@ -411,15 +411,15 @@ process-wide and are not.)
 An entry with a `bundle_id` matches only that app (display names are localized and
 not unique); without one it matches the app's name, case-insensitively. First
 match wins; apps with no profile use your global settings unchanged. Settings ▸
-Apps edits the style and leaves the other keys alone.
+Writing edits the style and leaves the other keys alone.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
 | A style didn't change my text | Check `~/.flowdictate/flow.log` for "rewrite was not faithful (…)": the guard refused it and typed your words instead. Under four words, and over `local_repair_max_input_chars`, the model is skipped on purpose. |
-| The wrong name got "fixed" from the screen | Turn off Settings ▸ Privacy ▸ **Use names on screen** (or `"context_awareness": false`), globally or for that one app via `app_profiles`. |
-| No 🎙️ in the menu bar | Check that `frutflow` is switched on in System Settings ▸ Menu Bar ▸ **Allow in the Menu Bar**. On a MacBook with a notch, icons that don't fit beside it are hidden, so quit a few other menu-bar apps. |
+| The wrong name got "fixed" from the screen | Turn off Settings ▸ Writing ▸ **Match names on screen** (or `"context_awareness": false`), globally or for that one app via `app_profiles`. |
+| No früt Flow icon (a waveform) in the menu bar | Check that `frutflow` is switched on in System Settings ▸ Menu Bar ▸ **Allow in the Menu Bar**. On a MacBook with a notch, icons that don't fit beside it are hidden, so quit a few other menu-bar apps. |
 | Hotkey does nothing | Grant **Input Monitoring** to `frutflow` (or the terminal used for a manual launch), then restart it. |
 | Nothing gets pasted | Grant **Accessibility**. Try `"insert_method": "type"`. |
 | `PortAudioError` / no audio | `brew install portaudio`; check `python flow.py --list-devices`. |
@@ -449,7 +449,8 @@ edits* re-reads the field you dictated into, and *use names on screen* reads the
 focused field and window title to spell names correctly. That text is used in
 memory for one dictation and is never written to disk or to the log. Neither
 takes screenshots, and früt Flow never asks for Screen Recording. Each has a
-switch in Settings ▸ Privacy, and an app profile can turn either off — or keep
+switch (**Learn from my corrections** in Settings ▸ Dictionary, **Match names on
+screen** in Settings ▸ Writing), and an app profile can turn either off — or keep
 an app out of History altogether — for a single app.
 
 ## Credits & licenses
