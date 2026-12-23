@@ -1530,6 +1530,56 @@ def _clear_mlx_cache() -> int:
         return 0
 
 
+def _tdt_greedy_decode(model, features, lengths=None, last_token=None, hidden_state=None):
+    """parakeet_mlx's ParakeetTDT.decode_greedy, choosing the same tokens with one
+    GPU round trip per step instead of three. The library fetches the token, a
+    confidence nobody here reads (1.0 below) and the duration separately, runs the
+    predictor again on blank steps although its input has not changed, and projects
+    the encoder output frame by frame."""
+    import mlx.core as mx
+    from parakeet_mlx import tokenizer
+    from parakeet_mlx.alignment import AlignedToken
+    batch = features.shape[0]
+    lengths = [features.shape[1]] * batch if lengths is None else lengths.tolist()
+    last_token = list(last_token or [None] * batch)
+    hidden_state = list(hidden_state or [None] * batch)
+    joint, blank = model.joint, len(model.vocabulary)
+    results = []
+    for b in range(batch):
+        found, frames = [], features[b:b + 1]
+        encoded = joint.enc(frames)
+        step = stuck = 0
+        predicted = state = None
+        while step < int(lengths[b]):
+            if predicted is None:            # only a new token changes the predictor
+                out, (h, c) = model.decoder(
+                    None if last_token[b] is None else mx.array([[last_token[b]]]),
+                    hidden_state[b])
+                state = (h.astype(frames.dtype), c.astype(frames.dtype))
+                predicted = joint.pred(out.astype(frames.dtype))
+            x = (mx.expand_dims(encoded[:, step:step + 1], 2)
+                 + mx.expand_dims(predicted, 1))
+            for layer in joint.joint_net:
+                x = layer(x)
+            x = x[0, 0, 0]
+            token, choice = mx.stack([mx.argmax(x[:blank + 1]),
+                                      mx.argmax(x[blank + 1:])]).tolist()
+            duration = model.durations[choice]
+            if token != blank:
+                found.append(AlignedToken(
+                    token, start=step * model.time_ratio,
+                    duration=duration * model.time_ratio, confidence=1.0,
+                    text=tokenizer.decode([token], model.vocabulary)))
+                last_token[b], hidden_state[b], predicted = token, state, None
+            step += duration
+            stuck = stuck + 1 if duration == 0 else 0
+            if (duration == 0 and model.max_symbols is not None
+                    and stuck >= model.max_symbols):
+                step, stuck = step + 1, 0
+        results.append(found)
+    return results, hidden_state
+
+
 class ParakeetTranscriber:
     """On-device speech-to-text via NVIDIA Parakeet (parakeet-mlx), running on the
     Apple-Silicon GPU through MLX. Nothing leaves the Mac.
@@ -1601,6 +1651,7 @@ class ParakeetTranscriber:
         # thread-safe; this is what let v2 work by luck (its noisy warm-up
         # happened to emit a token) and what v3 needs explicitly.
         mx.eval(self.model.parameters())
+        self._use_fast_decoder()
 
         # A real inference on the MAIN thread here also compiles the Metal
         # kernels so the first real dictation isn't slowed by ~2s. It runs on
@@ -1617,6 +1668,27 @@ class ParakeetTranscriber:
         except Exception as e:  # noqa: BLE001
             print(f"[flow] model ready. (warm-up issue: {e})",
                   file=sys.stderr, flush=True)
+
+    def _use_fast_decoder(self) -> None:
+        """Put _tdt_greedy_decode in the loaded model's place for the library's
+        loop, which stays the fallback: whatever goes wrong in ours, the clip is
+        decoded again the library's way, and so is every later one."""
+        library = getattr(self.model, "decode_greedy", None)
+        if library is None or type(self.model).__name__ != "ParakeetTDT":
+            return
+
+        def decode(features, lengths=None, last_token=None, hidden_state=None, *,
+                   config=None):
+            try:
+                return _tdt_greedy_decode(self.model, features, lengths,
+                                          last_token, hidden_state)
+            except Exception as e:  # noqa: BLE001
+                print(f"[flow] fast speech decoder failed ({e}); using the "
+                      "library's.", flush=True)
+                self.model.decode_greedy = library
+                return library(features, lengths, last_token, hidden_state,
+                               config=config or self._DecodingConfig())
+        self.model.decode_greedy = decode
 
     def warm_up(self) -> float:
         """Run and discard one real decode, touching weights and compiled kernels.

@@ -750,5 +750,75 @@ class GenerationStreamTests(unittest.TestCase):
         self.assertFalse(hasattr(self.lm, "generation_stream"))
 
 
+try:
+    import mlx.core as _mx
+    import mlx.nn as _nn
+    from parakeet_mlx.parakeet import DecodingConfig as _DecodingConfig
+    from parakeet_mlx.parakeet import ParakeetTDT as _ParakeetTDT
+except Exception:  # noqa: BLE001  Windows, or an Intel Mac
+    _mx = None
+
+
+@unittest.skipIf(_mx is None, "needs parakeet-mlx")
+class FastDecoderTests(unittest.TestCase):
+    """_tdt_greedy_decode against the library's loop, on small random networks."""
+
+    @staticmethod
+    def _model(seed, max_symbols=None):
+        from parakeet_mlx.rnnt import (JointArgs, JointNetwork, JointNetworkArgs,
+                                       PredictArgs, PredictNetwork, PredictNetworkArgs)
+        _mx.random.seed(seed)
+        words = [f"▁w{i}" for i in range(12)]
+        model = types.SimpleNamespace(
+            vocabulary=words, durations=[0, 1, 2, 3, 4], max_symbols=max_symbols,
+            time_ratio=0.08,
+            decoder=PredictNetwork(PredictArgs(True, len(words), PredictNetworkArgs(8, 1))),
+            joint=JointNetwork(JointArgs(len(words), words, JointNetworkArgs(8, "relu", 8, 8), 5)))
+        for net in (model.decoder, model.joint):      # livelier than the default weights
+            net.update(_nn.utils.tree_map(lambda p: p * 4, net.parameters()))
+        return model
+
+    @staticmethod
+    def _tokens(result):
+        return [[(t.id, t.start, t.duration, t.text) for t in clip] for clip in result[0]]
+
+    def test_the_same_tokens_at_the_same_times(self):
+        found = 0
+        for seed in range(12):
+            model = self._model(seed, max_symbols=(None, 1, 3)[seed % 3] or 10)
+            features = _mx.random.normal((2, 40, 8)) * 3
+            lengths = _mx.array([40, 23])
+            library = self._tokens(_ParakeetTDT.decode_greedy(
+                model, features, lengths, config=_DecodingConfig()))
+            self.assertEqual(self._tokens(flow._tdt_greedy_decode(model, features, lengths)),
+                             library, f"seed {seed}")
+            found += sum(map(len, library))
+        self.assertGreater(found, 100)          # the networks did say something
+
+    def _transcriber(self, library):
+        engine = flow.ParakeetTranscriber.__new__(flow.ParakeetTranscriber)
+        engine.model = type("ParakeetTDT", (), {})()
+        engine.model.decode_greedy = library
+        engine._DecodingConfig = lambda: "defaults"
+        engine._use_fast_decoder()
+        return engine
+
+    def test_any_failure_falls_back_to_the_library_for_good(self):
+        calls = []
+        engine = self._transcriber(lambda *a, **k: calls.append((a, k)) or "library")
+        with (mock.patch.object(flow, "_tdt_greedy_decode", side_effect=RuntimeError) as ours,
+              _quiet()):
+            self.assertEqual(engine.model.decode_greedy("features", "lengths"), "library")
+            self.assertEqual(engine.model.decode_greedy("again"), "library")
+        self.assertEqual(ours.call_count, 1)
+        self.assertEqual(calls[0], (("features", "lengths", None, None), {"config": "defaults"}))
+
+    def test_another_kind_of_model_keeps_its_own_decoder(self):
+        engine = flow.ParakeetTranscriber.__new__(flow.ParakeetTranscriber)
+        engine.model = types.SimpleNamespace(decode_greedy="its own")
+        engine._use_fast_decoder()
+        self.assertEqual(engine.model.decode_greedy, "its own")
+
+
 if __name__ == "__main__":
     unittest.main()
