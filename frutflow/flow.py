@@ -6173,6 +6173,10 @@ def apply_undo(text: str, cfg: dict):
         + r")(?!\w)(?=\s*(?:$|[,.!?;:…—–]))",
         re.IGNORECASE,
     )
+    # Softened and followed by more, the command takes back only itself: "Sorry,
+    # never mind, I found it" must not reach for the dictation before this one.
+    opening = re.match(r"\s*¡?" + _UNDO_LEAD_IN, text, re.IGNORECASE)
+    softened = bool(opening and re.search(r"\w", opening.group()))
     commands = [m for m in rx.finditer(text)
                 if m["sep"] not in tuple(",;:—–")
                 or _UNDO_MID_SENTENCE_RE.search(m["phrase"])]
@@ -6186,7 +6190,8 @@ def apply_undo(text: str, cfg: dict):
         if kept.strip():
             kept = _drop_last_sentence(kept)   # retract the sentence just spoken
         else:
-            prev_delete += 1                   # nothing here yet -> retract a prior paste
+            if not (softened and m is commands[0] and re.search(r"\w", text[m.end():])):
+                prev_delete += 1               # nothing here yet -> retract a prior paste
             kept = ""
         pos = m.end()
     kept += text[pos:]

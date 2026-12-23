@@ -1453,5 +1453,18 @@ class SwappedPrefixTests(LearnOnlyMishearingsTests):
             self.assertEqual(self._learned(*pair.split()), [], pair)
 
 
+class SoftenedUndoTests(VoiceUndoTests):
+    def test_going_on_talking_spares_the_previous_dictation(self):
+        for text, kept in (("Sorry, never mind, I found it.", "I found it."),
+                           ("Oh wait, never mind. It works now.", "It works now."),
+                           ("Ay, olvídalo. Ya lo encontré.", "Ya lo encontré.")):
+            self.assertEqual(self._undo(text), (kept, 0), text)
+
+    def test_the_bare_command_still_reaches_back(self):
+        self.assertEqual(self._undo("Never mind. Book the dentist."), ("Book the dentist.", 1))
+        self.assertEqual(self._undo("Actually, never mind."), ("", 1))
+        self.assertEqual(self._undo("Okay, scratch that."), ("", 1))
+
+
 if __name__ == "__main__":
     unittest.main()
