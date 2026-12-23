@@ -3419,8 +3419,10 @@ def suggested_style_for_app(bundle_id: "str | None") -> str:
 
 def _ax_focused_element():
     """The AXUIElement with keyboard focus system-wide, or None. Needs the
-    Accessibility permission (already required for paste)."""
-    if not _ax_trusted():
+    Accessibility permission (already required for paste). None too while früt
+    Flow itself is in front: macOS answers for our own windows on the CALLING
+    thread, and the workers that ask must not run AppKit."""
+    if not _ax_trusted() or _focused_app_info()[2] == os.getpid():
         return None
     try:
         from ApplicationServices import (
@@ -13085,6 +13087,21 @@ def _hotkey_place(name: str) -> str:
             "r": "Right of the space bar"}.get(side, "Either side works")
 
 
+def _setup_cut_short() -> bool:
+    """Whether früt Flow last quit in the middle of its setup."""
+    return (CONFIG_DIR / "setup_unfinished").exists()
+
+
+def _mark_setup_cut_short(on: bool) -> None:
+    try:
+        if on:
+            _write_private_text(CONFIG_DIR / "setup_unfinished", "")
+        else:
+            (CONFIG_DIR / "setup_unfinished").unlink(missing_ok=True)
+    except OSError as e:
+        print(f"[flow] couldn't note the setup's state: {e}", flush=True)
+
+
 def _onboarding_controller_class():
     """Lazily build & cache the Welcome window controller: Welcome, then the three
     permissions one after another, then a real field to dictate into. A bottom bar
@@ -13162,7 +13179,7 @@ def _onboarding_controller_class():
         ("mic", "mic.fill", "Microphone",
          "So it can hear you while you dictate."),
         ("ax", "accessibility", "Accessibility",
-         "So it can put your words where you're typing."),
+         "So it can put your words where you’re typing."),
         ("input", "keyboard.fill", "Input Monitoring",
          "So it notices when you press your dictation key."),
     )
@@ -13174,17 +13191,18 @@ def _onboarding_controller_class():
     # text there: kind (FlowApp.show_notice, plus our "short") -> (symbol, tint, words)
     OUTCOMES = {
         "copied": ("doc.on.clipboard", None, "Copied. Press ⌘V to paste it here."),
-        "nothing": ("ear", None, "Didn't catch that. Try once more, a little louder."),
+        "nothing": ("ear", None, "Didn’t catch that. Try once more, a little louder."),
         "silent": ("mic.slash.fill", ORANGE, "No sound from the microphone. Check "
                    "System Settings ▸ Sound."),
-        "nomic": ("mic.slash.fill", ORANGE, "The microphone isn't available. Check "
-                  "that it's connected, then try again."),
+        "nomic": ("mic.slash.fill", ORANGE, "The microphone isn’t available. Check "
+                  "that it’s connected, then try again."),
         "error": ("exclamationmark.triangle.fill", ORANGE,
                   "Something went wrong, but your words are copied. Press ⌘V."),
         "failed": ("exclamationmark.triangle.fill", ORANGE,
                    "Something went wrong. Try once more."),
         "undone": ("arrow.uturn.backward", None, "Deleted."),
-        "notundone": ("arrow.uturn.backward", None, "There was nothing to take back."),
+        "notundone": ("arrow.uturn.backward", None,
+                      "“Never mind” works in your other apps, not here."),
     }
 
     # --- small drawn views ---------------------------------------------------
@@ -13419,7 +13437,8 @@ def _onboarding_controller_class():
             self._perm_rows = {}         # 'mic'/'ax'/'input' -> its card's views
             self._on = {}                # what the permissions read last time
             self._sent, self._back_from = set(), set()   # System Settings trips
-            self._unfinished = False     # reopen after a relaunch (see _mark_unfinished)
+            self._mic_asked = False      # macOS has been told to ask
+            self._repair = False         # opened to turn a lost permission back on
             self._try_mode = "try"       # "try" | "restart" | "later"
             self._forget_try()
             self._build()
@@ -13485,8 +13504,10 @@ def _onboarding_controller_class():
                 self._dots.centerXAnchor().constraintEqualToAnchor_(root.centerXAnchor()),
                 self._dots.centerYAnchor().constraintEqualToAnchor_(mid))
 
-            # -- the steps, each centred between the title bar and the bottom bar.
-            # The window grows if a translation or a long key name needs the room.
+            # -- the steps, centred between the title bar and the bottom bar. The
+            # permissions hang from a fixed top instead: their cards open and close,
+            # and the headline must not move with them. The window grows if a
+            # translation or a long key name needs the room.
             area = NSLayoutGuide.alloc().init()
             root.addLayoutGuide_(area)
             _activate(
@@ -13504,9 +13525,11 @@ def _onboarding_controller_class():
                 _activate(
                     page.centerXAnchor().constraintEqualToAnchor_(root.centerXAnchor()),
                     page.widthAnchor().constraintEqualToConstant_(PAGE_W),
-                    page.centerYAnchor().constraintEqualToAnchor_(area.centerYAnchor()),
-                    page.heightAnchor().constraintLessThanOrEqualToAnchor_(
-                        area.heightAnchor()))
+                    page.topAnchor().constraintGreaterThanOrEqualToAnchor_(area.topAnchor()),
+                    page.bottomAnchor().constraintLessThanOrEqualToAnchor_(area.bottomAnchor()),
+                    page.topAnchor().constraintEqualToAnchor_constant_(area.topAnchor(), 52.0)
+                    if len(self._pages) == 1 else
+                    page.centerYAnchor().constraintEqualToAnchor_(area.centerYAnchor()))
                 self._pages.append(page)
             win.setContentSize_(NSMakeSize(WIN_W, WIN_H))
             win.center()
@@ -13530,9 +13553,9 @@ def _onboarding_controller_class():
                 ("lock.fill", "Private on this Mac",
                  "No account, no cloud. Nothing you say leaves it."),
                 ("character.book.closed.fill", "Learns your words",
-                 "Fix a name once and it's right from then on."),
+                 "Fix a name once and it’s right from then on."),
                 ("arrow.uturn.backward", "Say “never mind” to undo",
-                 "It takes back the last thing you dictated."))]
+                 "In your other apps, it takes back your last dictation."))]
             feats = _stack(rows, 18.0, align=LEADING)
             page = _stack([icon, head, self._welcome_line, feats], 8.0)
             page.setCustomSpacing_afterView_(12.0, icon)
@@ -13552,10 +13575,15 @@ def _onboarding_controller_class():
         # ---- step 2: permissions -------------------------------------------
         @objc.python_method
         def _build_permissions(self):
-            hero = _symbol("hand.raised.fill", 38.0, ACCENT)
+            hero = self._perm_hero = _symbol("hand.raised.fill", 38.0, ACCENT)
             self._perm_head = _label("", HEADLINE, G.SEMIBOLD, width=PAGE_W)
             self._perm_line = _label("", G.BODY, color=G.TEXT_2, width=380.0)
+            _activate(hero.heightAnchor().constraintEqualToConstant_(46.0),
+                      self._perm_line.heightAnchor().constraintGreaterThanOrEqualToConstant_(32.0))
             cards = _stack([self._perm_card(*p) for p in PERMS], 8.0)
+            for key in PERM_NAMES:
+                self._show_perm(key, "waiting")      # closed: three open ones would
+                                                     # stretch the window at first
             page = _stack([hero, self._perm_head, self._perm_line, cards], 8.0)
             page.setCustomSpacing_afterView_(16.0, hero)
             page.setCustomSpacing_afterView_(24.0, self._perm_line)
@@ -13617,7 +13645,8 @@ def _onboarding_controller_class():
             self._key_place = _label("", G.SECONDARY, color=G.TEXT_2, width=PAGE_W)
             self._try_hero = _symbol("arrow.clockwise.circle.fill", 44.0, ACCENT)
             self._done_head = _label("", HEADLINE, G.SEMIBOLD, width=PAGE_W)
-            self._done_para = _label("", G.BODY, color=G.TEXT_2, width=440.0)
+            self._done_para = _label("", G.TITLE, width=440.0)
+            self._done_note = _label("", G.BODY, color=G.TEXT_2, width=440.0)
 
             # A real, multi-line text field: dictating here is dictating anywhere.
             box = _box(NSColor.textBackgroundColor(), G.SEPARATOR, 1.0, 10.0)
@@ -13641,7 +13670,7 @@ def _onboarding_controller_class():
             tv.setAccessibilityLabel_("Try dictating here")
             scroll.setDocumentView_(tv)
             # Inside the text view, so a click on it lands in the field.
-            hint = NSTextField.labelWithString_("Try “Let's have lunch on Friday.”")
+            hint = NSTextField.labelWithString_("Try “Let’s have lunch on Friday.”")
             hint.setFont_(G.font(G.TITLE))
             hint.setTextColor_(NSColor.placeholderTextColor())
             hint.sizeToFit()
@@ -13679,32 +13708,30 @@ def _onboarding_controller_class():
                  _label("Find früt Flow under this icon in the menu bar.",
                         G.SECONDARY, color=G.TEXT_2)], 7.0, vertical=False)
             page = _stack([self._key, self._key_place, self._try_hero,
-                           self._done_head, self._done_para, field, state,
-                           self._home], 8.0)
+                           self._done_head, self._done_para, self._done_note,
+                           field, state, self._home], 8.0)
             page.setCustomSpacing_afterView_(18.0, self._key_place)
             page.setCustomSpacing_afterView_(16.0, self._try_hero)
-            page.setCustomSpacing_afterView_(24.0, self._done_para)
+            page.setCustomSpacing_afterView_(24.0, self._done_note)
             page.setCustomSpacing_afterView_(10.0, field)
             page.setCustomSpacing_afterView_(14.0, state)
             return page
 
         @objc.python_method
         def _done_copy(self, mode, hint, ax_ok, copies_only=False):
-            """The try-it step's (headline, paragraph). Pure, for the tests."""
+            """The try-it step's (headline, what to do, note). Pure, for the tests."""
             if mode == "toggle":
-                do = f"Press {hint}, say something, then press it again."
+                do = f"Tap {hint}, say something, then tap it again."
             else:
                 do = f"Hold {hint}, say something, then let go."
             if copies_only:                  # chosen in Settings
-                return ("Now try it", f"{do}\nYour words are copied. "
-                                      "Press ⌘V to paste.")
+                return "Now try it", do, "Your words are copied. Press ⌘V to paste."
             if ax_ok:
-                return ("Now try it", do)
+                return "Now try it", do, ""
             # Without Accessibility nothing can be pasted: every dictation lands
             # on the clipboard. Don't pretend that is finished.
-            return ("Almost there",
-                    f"{do}\nUntil Accessibility is on, your words are copied. "
-                    "Press ⌘V to paste.")
+            return ("Almost there", do, "Until Accessibility is on, your words are "
+                                        "copied. Press ⌘V to paste.")
 
         @objc.python_method
         def _try_mode_for(self, on, key_works):
@@ -13736,24 +13763,29 @@ def _onboarding_controller_class():
             mode, hint = self._cfg("mode", "hold"), self._hotkey_hint()
             self._ax_ok = on["ax"]
             self._copies_only = self._cfg("insert_method", "paste") == "clipboard"
+            do = ""
             if self._try_mode == "try":
-                head, para = self._done_copy(mode, hint, on["ax"], self._copies_only)
+                head, do, note = self._done_copy(mode, hint, on["ax"], self._copies_only)
                 self._key.show(self._app.hotkey_name)
                 self._key_place.setStringValue_(_hotkey_place(self._app.hotkey_name))
             elif self._try_mode == "restart":
                 verb = "tap" if mode == "toggle" else "hold"
                 head = "früt Flow needs to restart once"
-                para = ("macOS turns these permissions on the next time früt Flow "
+                note = ("macOS turns these permissions on the next time früt Flow "
                         f"opens. After that, {verb} {hint} in any app and speak.")
             else:
                 off = [PERM_NAMES[k] for k in PERM_NAMES if not on[k]]
                 head = "You can finish this later"
-                para = (f"früt Flow can't dictate until {_listed(off)} "
+                note = (f"früt Flow can’t dictate until {_listed(off)} "
                         f"{'is' if len(off) == 1 else 'are'} on. Its menu "
-                        "shows you what's missing.")
+                        "shows you what’s missing.")
             self._done_head.setStringValue_(head)
-            self._done_para.setStringValue_(para)
+            for lbl, words in ((self._done_para, do), (self._done_note, note)):
+                lbl.setStringValue_(words)
+                lbl.setHidden_(not words)
             trying = self._try_mode == "try"
+            self._pages[2].setCustomSpacing_afterView_(
+                8.0 if note else 24.0, self._done_para)
             for v in (self._key, self._field, self._state_row):
                 v.setHidden_(not trying)
             placed = trying and bool(self._key_place.stringValue())
@@ -13842,19 +13874,19 @@ def _onboarding_controller_class():
                 return "spinner", None, "Transcribing…"
             if self._outcome == "short":
                 return ("hand.tap.fill", None,
-                        "That was short. Press the key, speak, then press it again."
+                        "That was short. Tap the key, speak, then tap it again."
                         if self._cfg("mode", "hold") == "toggle" else
                         "Keep the key down the whole time you speak.")
             if self._outcome is not None:
                 return OUTCOMES[self._outcome]
             if self._worked:
                 if self._copies_only:
-                    words = "That's it. Press ⌘V in any app."
+                    words = "That’s it. Press ⌘V in any app."
                 elif not self._ax_ok:
-                    words = ("That's it. Once Accessibility is on, your words "
+                    words = ("That’s it. Once Accessibility is on, your words "
                              "appear by themselves.")
                 else:
-                    words = "That's it. It works in any app."
+                    words = "That’s it. It works in any app."
                 return "checkmark.circle.fill", GREEN, words
             return None, None, ""
 
@@ -13908,7 +13940,7 @@ def _onboarding_controller_class():
             if step == 0:
                 self._welcome_line.setStringValue_(
                     f"{'Tap' if self._cfg('mode', 'hold') == 'toggle' else 'Hold'} "
-                    "a key and speak. Your words appear wherever you're typing.")
+                    "a key and speak. Your words appear wherever you’re typing.")
             elif step == 1:
                 self._on = {}                # the first look is not news
                 self._refresh_perms()
@@ -13933,13 +13965,22 @@ def _onboarding_controller_class():
                 for key in PERM_NAMES:
                     self._show_perm(key, "on" if on[key] else
                                     "current" if key == current else "waiting")
+                off = sum(not on[k] for k in PERM_NAMES)
                 if current is None:
                     head = "Permissions are on"
                     line = "All three are turned on. früt Flow is ready to listen."
+                elif self._repair:
+                    head = ("One permission is off" if off == 1 else
+                            f"{'Two' if off == 2 else 'Three'} permissions are off")
+                    line = ("früt Flow needs all three to type what you say. macOS can "
+                            "switch one off after an update.")
                 else:
                     head = "Turn on three permissions"
                     line = ("Your Mac asks before an app can listen or type. früt Flow "
                             "uses these only for your dictation.")
+                self._perm_hero.setImage_(_symbol_image(
+                    "hand.raised.fill" if current else "checkmark.circle.fill", 38.0))
+                self._perm_hero.setContentTintColor_(ACCENT if current else GREEN)
                 self._perm_head.setStringValue_(head)
                 self._perm_line.setStringValue_(line)
             if news:
@@ -13964,23 +14005,26 @@ def _onboarding_controller_class():
             here = state == "current"
             asks = key == "mic" and here and _mic_status() in (0, None)
             tried = here and key in self._back_from and not asks
-            look = (state, asks, tried)
+            look = (state, asks, tried, self._repair)
             if row["state"] == look:
                 return
             row["state"] = look
             row["done"].setHidden_(state != "on")
             row["how"].setHidden_(not here)
             row["buttons"].setHidden_(not here)
-            row["restart"].setHidden_(not tried)
+            row["restart"].setHidden_(not tried and (asks or not self._repair))
             row["button"].setKeyEquivalent_("\r" if here else "")
             if here:
                 # The microphone is asked for by macOS itself; the button leads
                 # there and must not sound like the answer ("Allow").
-                row["button"].setTitle_("Next" if asks else "Open System Settings")
+                row["button"].setTitle_("Turn On…" if asks else "Open System Settings")
+                # A switch that already looks on doesn't count after an update.
                 row["how"].setStringValue_(
                     "macOS will ask you to confirm." if asks else
-                    "It's still off. Turn on früt Flow in the list. If it already "
-                    "is, früt Flow needs to restart once." if tried else
+                    "It’s still off. If früt Flow is on in the list, turn it off and "
+                    "on again, or restart früt Flow." if tried else
+                    "Turn on früt Flow in the list. If it’s already on, turn it off "
+                    "and on again, or restart früt Flow." if self._repair else
                     "Turn on früt Flow in the list, then come back.")
             row["name"].setTextColor_(G.TEXT_2 if state == "waiting" else G.TEXT_1)
             row["icon"].setContentTintColor_(ACCENT if here else G.TEXT_2)
@@ -14078,23 +14122,14 @@ def _onboarding_controller_class():
             if key != "mic":
                 _prompt_permission(key)      # lists früt Flow in the pane
             self._sent.add(key)
-            self._mark_unfinished(True)
+            _mark_setup_cut_short(True)          # until they close the window
             self._open_pane(PANES[key])
 
         def restartClicked_(self, sender):
-            self._mark_unfinished(True)
+            _mark_setup_cut_short(True)
             target = getattr(self._app, "_menu_target", None)
             if target is not None:
                 target.restart_(None)
-
-        @objc.python_method
-        def _mark_unfinished(self, unfinished):
-            """macOS offers to quit and reopen früt Flow from System Settings, and
-            our own restart does the same. If a permission is still missing then,
-            the next launch opens this window again; closing it ends that."""
-            if unfinished != self._unfinished:
-                self._unfinished = unfinished
-                _settings_config_save("onboarding_done", not unfinished)
 
         @objc.python_method
         def _ask_for_mic(self):
@@ -14102,6 +14137,8 @@ def _onboarding_controller_class():
             # request is a silent no-op, which is why permClicked_ then opens
             # System Settings instead. The helper blocks for up to 120 s: never on
             # the main thread.
+            self._mic_asked = True
+
             def _work():
                 try:
                     ensure_microphone_access()
@@ -14126,17 +14163,18 @@ def _onboarding_controller_class():
 
         # ---- show / window delegate ------------------------------------------
         @objc.python_method
-        def show(self):
+        def show(self, step=0):
             app = NSApplication.sharedApplication()
             app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
             app.activateIgnoringOtherApps_(True)
-            if not self._win.isVisible():        # already open: keep their place
-                self._start_over()
+            if step or not self._win.isVisible():    # already open: keep their place
+                self._start_over(step)
             self._win.makeKeyAndOrderFront_(None)
 
         @objc.python_method
-        def _start_over(self):
-            self._step = 0
+        def _start_over(self, step=0):
+            self._step = step
+            self._repair = step == 1
             self._sent, self._back_from = set(), set()
             self._forget_try()
             self._tv.setString_("")
@@ -14152,9 +14190,17 @@ def _onboarding_controller_class():
                 self._retry_key()
                 self._refresh_try()
 
+        def windowShouldClose_(self, _sender):
+            # The person closes it (Done, ⌘W, the red button). Quitting closes it
+            # too, but only through windowWillClose_: then the setup stays marked
+            # as cut short, which is what brings it back after "Quit & Reopen".
+            _mark_setup_cut_short(False)
+            if not self._mic_asked and _mic_status() == 0:
+                self._ask_for_mic()      # or we never appear in the Microphone list
+            return True
+
         def windowWillClose_(self, note):
             self._run_timer(None)
-            self._mark_unfinished(False)
             NSOperationQueue.mainQueue().addOperationWithBlock_(
                 lambda: _sync_activation_policy())
 
@@ -16511,13 +16557,31 @@ class FlowApp:
         except Exception:  # noqa: BLE001
             return False
 
-    def _show_onboarding_window(self) -> None:
-        """Open (or re-focus) the first-run Onboarding window. Built lazily."""
+    def _onboarding_step_at_launch(self) -> "int | None":
+        """The step to open the Welcome window on by itself, or None: once, on the
+        first launch, if a permission is missing. A healthy install only records
+        that. A setup that a relaunch cut short (macOS offers "Quit & Reopen" after
+        a permission) carries on where trying it out is all that is left."""
+        cut_short = _setup_cut_short()
+        _mark_setup_cut_short(False)            # seen once is enough: no loops
+        first = not self.cfg.get("onboarding_done", False)
+        if first:
+            _settings_config_save("onboarding_done", True)
+            self.cfg["onboarding_done"] = True
+        if not (first or cut_short):
+            return None
+        if self._needs_onboarding_permissions():
+            return 0
+        return 2 if cut_short else None
+
+    def _show_onboarding_window(self, step: int = 0) -> None:
+        """Open (or re-focus) the Welcome window. Built lazily. `step` 1 goes
+        straight to the permissions, for someone who has lost one."""
         try:
             if self._onboarding_ctrl is None:
                 self._onboarding_ctrl = (
                     _onboarding_controller_class().alloc().initWithApp_(self))
-            self._onboarding_ctrl.show()
+            self._onboarding_ctrl.show(step)
             print("[flow] onboarding window opened.", flush=True)
         except Exception as e:  # noqa: BLE001
             print(f"[flow] couldn't open the onboarding window: {e}", flush=True)
@@ -16571,8 +16635,9 @@ class FlowApp:
         # NSApplication existed (in main) never surfaced the TCC dialog and left
         # frutflow off the Microphone list. Off the main thread so the menu bar
         # still paints immediately; the system presents the prompt independently.
-        # On a first launch the Welcome window (below) asks, once it has said why.
-        if self.cfg.get("onboarding_done", False):
+        # When the Welcome window opens (below), it asks, once it has said why.
+        welcome = self._onboarding_step_at_launch()
+        if welcome is None:
             threading.Thread(target=ensure_microphone_access, daemon=True).start()
 
         target = _menu_actions_class().alloc().initWithApp_(self)
@@ -16593,21 +16658,13 @@ class FlowApp:
         self._menu = _build_status_menu(self, target)
         item.setMenu_(self._menu)        # opens on a left and on a right click
 
-        # First-run onboarding. A brand-new user has no reason to look for the
-        # Setup Assistant in the menus, and without it nobody walks them through the
-        # Accessibility grant, so their first dictation silently lands on the
-        # clipboard. Auto-show ONCE, and only when a permission is actually
-        # missing; a healthy install just records the flag and shows nothing.
-        if not self.cfg.get("onboarding_done", False):
-            try:
-                _settings_config_save("onboarding_done", True)
-                self.cfg["onboarding_done"] = True
-            except Exception:  # noqa: BLE001
-                pass
-            if self._needs_onboarding_permissions():
-                from Cocoa import NSOperationQueue
-                NSOperationQueue.mainQueue().addOperationWithBlock_(
-                    self._show_onboarding_window)
+        # A brand-new user has no reason to look for the Setup Assistant in the
+        # menus, and without it nobody walks them through the Accessibility grant,
+        # so their first dictation silently lands on the clipboard.
+        if welcome is not None:
+            from Cocoa import NSOperationQueue
+            NSOperationQueue.mainQueue().addOperationWithBlock_(
+                lambda: self._show_onboarding_window(welcome))
 
         # We're on the main thread here, so paint the initial state directly.
         app.run()
