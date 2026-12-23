@@ -37,9 +37,12 @@ class TimedRecorder(flow.Recorder):
     def __init__(self, sample_rate=flow.SAMPLE_RATE):
         super().__init__(sample_rate)
         self.blocks = []
+        self.delivered = 0          # samples the recorder should have kept
 
     def _callback(self, indata, frames, time_info, status):
         self.blocks.append(time.monotonic())
+        if self.recording:
+            self.delivered += len(indata)
         super()._callback(indata, frames, time_info, status)
 
 
@@ -76,8 +79,8 @@ def record(seconds: float, early: bool, rate: int = flow.SAMPLE_RATE) -> dict:
             "close_ms": (closed - t0) * 1000, "capture": rec.last_capture,
             "ready_ms": ((handed[0][0] if handed else closed) - t0) * 1000,
             "times_handed": len(handed),
-            "same_audio": not handed or (handed[0][1] is not None
-                                         and np.array_equal(handed[0][1], clip)),
+            "complete": (rec.delivered == len(clip)
+                         and (not handed or len(handed[0][1]) == rec.delivered)),
             "blocks_after": sum(b > handed[0][0] for b in rec.blocks) if handed else 0,
             "before_ready_ms": (opened - rec.blocks[0]) * 1000 if rec.blocks else 0.0,
             "audio_ms": len(clip) * 1000 / rate, "zero_at_ms": zero_at, "zero_ms": zero_ms}
@@ -105,7 +108,7 @@ def main() -> int:
     print(f"  today:   {spread([r['ready_ms'] for r in old])}")
     print(f"  new way: {spread([r['ready_ms'] for r in new])}")
     print(f"  the mic itself closed in: {spread([r['close_ms'] for r in main_rows])}")
-    problems = [r for r in new if r["times_handed"] != 1 or not r["same_audio"]
+    problems = [r for r in new if r["times_handed"] != 1 or not r["complete"]
                 or r["blocks_after"]]
     odd = [r for r in main_rows if r["how"] != "callback"]
     print(f"\n  new way, clips complete: {len(new) - len(problems)} of {len(new)}")
