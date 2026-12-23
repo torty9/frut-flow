@@ -1012,5 +1012,27 @@ class CorrectedAwaySpellingsTests(unittest.TestCase):
         self.assertIn("Klaus", self._terms({"Claus": "Klaus", "Klaus": "Claus"}, {}))
 
 
+class AccentedWordsTests(unittest.TestCase):
+    """Outside English a learned accented word must not rewrite its neighbours."""
+
+    TERMS = ["habló", "trabajó", "Andrés", "Bogotá"]
+
+    def _fix(self, text, taught=(), lang="es"):
+        with mock.patch.object(flow, "load_corrections",
+                               return_value={f"x{i}": t for i, t in enumerate(taught)}):
+            return flow.fuzzy_correct_text(text, self.TERMS, lang=lang)
+
+    def test_other_forms_of_the_verb_stay(self):
+        for text in ("Yo hablo con el banco cada lunes.", "Ahora trabajo desde casa.",
+                     "Hablo con ella mañana."):
+            self.assertEqual(self._fix(text), text)
+
+    def test_a_capitalised_name_is_still_repaired(self):
+        self.assertEqual(self._fix("Hoy vi a Andres en Bogota."), "Hoy vi a Andrés en Bogotá.")
+
+    def test_a_taught_word_applies_everywhere(self):
+        self.assertEqual(self._fix("ayer vi a andres", taught=["Andrés"]), "ayer vi a Andrés")
+
+
 if __name__ == "__main__":
     unittest.main()

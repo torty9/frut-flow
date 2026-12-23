@@ -3024,6 +3024,7 @@ def fuzzy_correct_text(text: str, terms: list[str], threshold: float = 0.74, *,
     english = str(lang or "en").lower().startswith("en")
     dictionary = _english_words()
     protected = _protected_spans(text)  # URLs, addresses, identifiers, `code`
+    taught = None                       # correction targets, read when first needed
     parts = re.split(r"(\W+)", text)   # keeps the delimiters in place
     pos = 0
     for i, tok in enumerate(parts):
@@ -3044,6 +3045,14 @@ def fuzzy_correct_text(text: str, terms: list[str], threshold: float = 0.74, *,
             continue   # an ordinary word, dictated as such — leave it alone
         best, best_score = _best_fuzzy_term(tok, low, terms)
         if best and best_score >= threshold:
+            if not english and (not tok[:1].isupper() or _at_sentence_start(parts, i)):
+                # No dictionary to ask, and learned terms include every accented
+                # word you use: "yo hablo" would become "yo habló". As for names
+                # read off the screen, only a capital the engine chose marks one.
+                if taught is None:
+                    taught = {v.lower() for v in load_corrections().values()}
+                if best.lower() not in taught:
+                    continue
             parts[i] = _preserve_case(tok, best)
             continue
         if not ctx_terms:
