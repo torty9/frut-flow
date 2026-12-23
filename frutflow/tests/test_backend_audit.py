@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -508,6 +509,37 @@ class CaptureReportTests(unittest.TestCase):
 
 class CallbackStop(Exception):
     """Stands in for sounddevice.CallbackStop."""
+
+
+class SwitchIntervalTests(unittest.TestCase):
+    def test_a_callback_next_to_busy_threads_is_not_kept_waiting(self):
+        """What run() sets, measured: a 5 ms ticker beside a busy thread."""
+        source = Path(flow.__file__).read_text(encoding="utf-8")
+        interval = float(re.search(r"sys\.setswitchinterval\(([\d.]+)\)", source).group(1))
+
+        def lateness(value) -> float:
+            before, stop = sys.getswitchinterval(), threading.Event()
+
+            def burn():
+                n = 0
+                while not stop.is_set():
+                    for i in range(2000):
+                        n += i
+            busy = threading.Thread(target=burn, daemon=True)
+            sys.setswitchinterval(value)
+            try:
+                busy.start()
+                late = []
+                for _ in range(40):
+                    t0 = time.perf_counter()
+                    time.sleep(0.005)
+                    late.append(time.perf_counter() - t0 - 0.005)
+            finally:
+                stop.set()
+                busy.join()
+                sys.setswitchinterval(before)
+            return sorted(late)[len(late) // 2]
+        self.assertLess(lateness(interval), 0.7 * lateness(0.005))
 
 
 if __name__ == "__main__":

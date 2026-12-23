@@ -14927,6 +14927,13 @@ class FlowApp:
         except Exception:  # noqa: BLE001  cosmetic-level optimization only
             self._activity_token = None
 
+        # The audio callback and the decode loop both need the GIL every few
+        # milliseconds, and a busy Python thread keeps it for a whole switch
+        # interval (5 ms by default). At 0.5 ms an audio block next to two busy
+        # threads is at most ~6 ms late instead of ~21; it costs 2-7 % of raw
+        # Python speed, and only while threads compete.
+        sys.setswitchinterval(0.0005)
+
         # Start the serial workers before registering wake callbacks. A wake can
         # arrive immediately after launch, and its model warm-up must have a live
         # consumer. Naming the threads also makes Activity Monitor samples useful.
