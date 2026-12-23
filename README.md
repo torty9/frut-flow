@@ -15,8 +15,8 @@ It can run right from a Terminal (`./run.sh`) or, once set up, as a real
 **menu‑bar app** (`frutflow.app`): its icon shows the state (a waveform when
 idle, a red circle while listening, an ellipsis while transcribing, a warning
 triangle when something needs attention), and the menu gives you your recent
-dictations, **History, Transcribe File, Teach a Word, Writing Style, Settings,
-and Quit**.
+dictations (click one to copy it), **History, Transcribe File, Teach a Word,
+Writing Style, Help, Settings, and Quit**.
 
 ## Features
 

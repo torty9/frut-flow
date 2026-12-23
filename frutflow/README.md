@@ -181,7 +181,8 @@ Details the app handles for you:
 - Choosing Automatic or Español automatically uses a **multilingual model**: the
   English-only Parakeet v2 is swapped for v3, and on the Whisper backend the
   English-only `distil-large-v3` is swapped for `large-v3-turbo`. Each swap is
-  a one-time model download; restart the app after changing the language.
+  a one-time model download; restart the app after changing the language
+  (menu bar ▸ Help ▸ **Restart früt Flow**).
 - Cleanup is language-aware: Spanish text gets Spanish spoken-punctuation
   commands, RAE-style spacing for `¿ ¡`, and a fail-closed Spanish filler list
   (words like *este*, *pues*, or *eh* are never stripped).
@@ -254,7 +255,7 @@ Edit `~/.flowdictate/config.json` (see `config.example.json`, or use the in-app
 | `auto_space` | `true` | Prepend a space so dictation merges naturally with existing text |
 | `undo_phrases` | `["never mind", …]` | Whole-utterance phrases that delete the previous dictation instead of typing |
 | `history_enabled` | `true` | Store the last 10 dictations locally for the History window. Set `false` for private mode. |
-| `show_hud` | `true` | Floating waveform pill near the bottom of the screen while recording. **Show recording indicator** in Settings ▸ General. |
+| `show_hud` | `true` | Floating waveform pill near the bottom of the screen while recording; it also says so when your words did not simply appear (copied instead, nothing heard, no microphone). **Show recording indicator** in Settings ▸ General. |
 | `appearance` | `"dark"` | UI theme for the app's own windows (`"dark"`, `"light"`, `"system"`; **Dark** / **Light** / **Automatic** in Settings ▸ General). The recording pill is always dark. |
 | `max_record_seconds` | `120` | Safety cap that auto-stops a runaway capture (a warning sound plays ~10 s before) |
 
@@ -420,7 +421,7 @@ Writing edits the style and leaves the other keys alone.
 | A style didn't change my text | Check `~/.flowdictate/flow.log` for "rewrite was not faithful (…)": the guard refused it and typed your words instead. Under four words, and over `local_repair_max_input_chars`, the model is skipped on purpose. |
 | The wrong name got "fixed" from the screen | Turn off Settings ▸ Writing ▸ **Match names on screen** (or `"context_awareness": false`), globally or for that one app via `app_profiles`. |
 | No früt Flow icon (a waveform) in the menu bar | Check that `frutflow` is switched on in System Settings ▸ Menu Bar ▸ **Allow in the Menu Bar**. On a MacBook with a notch, icons that don't fit beside it are hidden, so quit a few other menu-bar apps. |
-| Hotkey does nothing | Grant **Input Monitoring** to `frutflow` (or the terminal used for a manual launch), then restart it. |
+| Hotkey does nothing | Grant **Input Monitoring** to `frutflow` (or the terminal used for a manual launch), then restart it (menu bar ▸ Help ▸ **Restart früt Flow**). A warning in the menu names what is missing. |
 | Nothing gets pasted | Grant **Accessibility**. Try `"insert_method": "type"`. |
 | `PortAudioError` / no audio | `brew install portaudio`; check `python flow.py --list-devices`. |
 | First run is slow | It's downloading the speech model once; subsequent launches load it from the local cache. |

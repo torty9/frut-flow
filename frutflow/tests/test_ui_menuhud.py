@@ -121,14 +121,14 @@ class MenuTests(_CocoaCase):
         menu = self._menu(history=["One.", "Two.", "Three.", "Four."])
         self.assertEqual(self._titles(menu), [
             "früt Flow", "-",
-            "Recent", "One.", "Two.", "Three.", "Show All History…", "-",
+            "Copy Recent", "One.", "Two.", "Three.", "Show All History", "-",
             "Transcribe File…", "Teach a Word…", "Writing Style", "-",
-            "Settings…", "Quit früt Flow", "Restart früt Flow"])
+            "Help", "Settings…", "Quit früt Flow", "Restart früt Flow"])
 
     def test_history_off_or_empty_leaves_one_plain_item(self):
         for app, history in ((_app(), []), (_app(history_enabled=False), ["Hi."])):
             titles = self._titles(self._menu(app, history))
-            self.assertEqual(titles[:4], ["früt Flow", "-", "History…", "-"])
+            self.assertEqual(titles[:4], ["früt Flow", "-", "History", "-"])
             self.assertNotIn("Hi.", titles)
 
     def test_shortcuts_and_restart_behind_option(self):
@@ -146,26 +146,53 @@ class MenuTests(_CocoaCase):
         self.problem.return_value = ("Turn On Microphone…", "openPermissions:")
         menu = self._menu(_app(mode="toggle"), ["Hello."])
         items = list(menu.itemArray())
-        items += list(menu.itemWithTitle_("Writing Style").submenu().itemArray())
+        for title in ("Writing Style", "Help"):
+            sub = menu.itemWithTitle_(title).submenu()
+            sub.update()
+            items += list(sub.itemArray())
         for item in items:
             if (item.isSeparatorItem() or item.hasSubmenu()
-                    or item.title() in ("früt Flow", "Recent")):
+                    or item.title() in ("früt Flow", "Copy Recent",
+                                        "Default for All Apps")):
                 continue
             self.assertTrue(item.isEnabled(), item.title())
             self.assertTrue(item.target().respondsToSelector_(item.action()),
                             item.title())
+
+    def test_help_holds_restart_and_what_explains_things(self):
+        sub = self._menu().itemWithTitle_("Help").submenu()
+        self.assertEqual([(str(i.title()), i.action()) for i in sub.itemArray()], [
+            ("Restart früt Flow", "restart:"),
+            ("Setup Assistant…", "onboardingWindow:"),
+            ("Show Activity Log", "openLog:")])
 
     def test_a_part_that_fails_never_takes_settings_or_quit_with_it(self):
         boom = mock.Mock(side_effect=RuntimeError("no"))
         self.problem.side_effect = RuntimeError("no")
         with mock.patch.object(flow, "load_history", boom), \
                 mock.patch.object(flow, "_menu_header", boom), \
-                mock.patch.object(flow, "STYLE_LABELS", None), \
+                mock.patch.object(flow, "_menu_styles", boom), \
                 redirect_stdout(io.StringIO()):
             titles = self._titles(self._menu())
         self.assertEqual(titles[-3:],
                          ["Settings…", "Quit früt Flow", "Restart früt Flow"])
         self.assertNotIn("--", "".join(titles))         # no doubled separators
+
+    def test_a_permission_leads_to_the_setup_assistant_or_to_privacy(self):
+        self.problem.return_value = ("Turn On Microphone…", "openPermissions:")
+        app = _app()
+        app._show_settings_window = mock.Mock()
+        item = self._menu(app).itemAtIndex_(1)
+        for shown, broken, privacy in ((True, None, False), (False, None, True),
+                                       (False, TypeError("step"), True)):
+            app._show_settings_window.reset_mock()
+            app._onboarding_ctrl = mock.Mock()
+            app._onboarding_ctrl._win.isVisible.return_value = shown
+            app._show_onboarding_window = mock.Mock(side_effect=broken)
+            self._click(item)
+            app._show_onboarding_window.assert_called_once_with(step=1)
+            self.assertEqual(app._show_settings_window.mock_calls,
+                             [mock.call("Privacy")] if privacy else [])
 
     def test_recent_copies_the_whole_dictation(self):
         text = ("Hi Jordan, thanks for sending the draft over.\nThe second "
@@ -231,6 +258,16 @@ class MenuTests(_CocoaCase):
         self.assertEqual(self._titles(menu).count("Settings…"), 1)
 
     # -- writing style --------------------------------------------------------
+    def test_the_style_menu_says_what_it_sets_and_leads_to_the_rest(self):
+        app = _app()
+        app._show_settings_window = mock.Mock()
+        styles = self._menu(app).itemWithTitle_("Writing Style").submenu()
+        self.assertEqual(self._titles(styles), [
+            "Default for All Apps", *(t for _s, t in flow._menu_styles()),
+            "-", "Styles for Each App…"])
+        self._click(styles.itemWithTitle_("Styles for Each App…"))
+        app._show_settings_window.assert_called_once_with("Writing")
+
     def _style(self, menu, title):
         return menu.itemWithTitle_("Writing Style").submenu().itemWithTitle_(title)
 
@@ -313,10 +350,10 @@ class MenuBarTests(_CocoaCase):
 
 
 class SetupProblemTests(_CocoaCase):
-    def _problem(self, tap=True, listen=True, mic=3, ax=True):
+    def _problem(self, tap=True, listen=True, mic=3, ax=True, **cfg):
         import AVFoundation
         import Quartz
-        app = _app()
+        app = _app(**cfg)
         app._tap_ok = tap
         device = mock.Mock()
         device.authorizationStatusForMediaType_.return_value = mic
@@ -326,7 +363,9 @@ class SetupProblemTests(_CocoaCase):
                 mock.patch.object(flow, "_ax_trusted", lambda: ax):
             problem = flow._setup_problem(app)
             line = flow._menu_status_text(app, problem)
-        self.assertEqual(line == "Setup isn't finished", problem is not None)
+        self.assertEqual(line, "Hold ⌥ Left Option to dictate" if problem is None
+                         else "Needs a restart to work" if problem[1] == "restart:"
+                         else "Needs a permission to work")
         return problem
 
     def test_each_missing_permission_names_itself(self):
@@ -337,6 +376,44 @@ class SetupProblemTests(_CocoaCase):
                          ("Restart to Finish Setup", "restart:"))
         self.assertEqual(self._problem(mic=2, ax=False)[0], "Turn On Microphone…")
         self.assertEqual(self._problem(ax=False)[0], "Turn On Accessibility…")
+
+    def test_copying_needs_no_accessibility(self):
+        self.assertIsNone(self._problem(ax=False, insert_method="clipboard"))
+        self.assertIsNone(self._problem(ax=False, insert_method="clipboard",
+                                        app_profiles=[{"app": "Mail"}]))
+        self.assertIsNotNone(self._problem(
+            ax=False, insert_method="clipboard",
+            app_profiles=[{"app": "Mail", "insert_method": "paste"}]))
+
+
+class AboutPanelTests(_CocoaCase):
+    def test_closing_it_last_puts_the_dock_icon_away(self):
+        import Cocoa
+        real = NSApplication.sharedApplication()
+        panel = Cocoa.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+            NSMakeRect(-8000, -8000, 200, 100), 1 | 2, 2, False)
+        panel.setReleasedWhenClosed_(False)
+        self.addCleanup(panel.close)
+        # The real panel would come up on the screen: a stand-in, off it.
+        ns_app = mock.Mock()
+        ns_app.windows = real.windows
+        ns_app.orderFrontStandardAboutPanel_ = lambda _s: (
+            panel.setFrameOrigin_((-8000, -8000)), panel.orderBack_(None))
+        target = flow._menu_actions_class().alloc().initWithApp_(_app())
+        bar = flow._build_main_menu(target)
+        about = bar.itemAtIndex_(0).submenu().itemAtIndex_(0)
+        self.assertEqual((about.action(), about.target()), ("aboutPanel:", target))
+        for _ in range(2):                          # and again when it is reopened
+            with mock.patch.object(Cocoa, "NSApplication", mock.Mock(
+                    sharedApplication=lambda: ns_app)):
+                target.aboutPanel_(None)
+            with mock.patch.object(flow, "_sync_activation_policy",
+                                   return_value=None) as sync:
+                _spin(0.05)
+                sync.assert_not_called()
+                panel.close()
+                _spin(0.05)
+            sync.assert_called_once_with()
 
 
 # ---------------------------------------------------------------------------
@@ -387,6 +464,7 @@ class PillTests(_CocoaCase):
         self.assertFalse(p.canBecomeKeyWindow() or p.canBecomeMainWindow())
         self.assertTrue(p.styleMask() & AppKit.NSWindowStyleMaskNonactivatingPanel)
         self.assertFalse(p.hidesOnDeactivate())
+        self.assertFalse(p.canHide())     # else showing it un-hides the whole app
         for flag in (AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces,
                      AppKit.NSWindowCollectionBehaviorStationary,
                      AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary):
@@ -483,7 +561,8 @@ class PillTests(_CocoaCase):
         self.app._locked = True
         self.app._hud_apply("🔴", "🔒 Locked — press ` to stop")
         self.assertIn("_lock", self._shown(hud))
-        self.assertEqual(hud._hint.stringValue(), "Press the ` key to stop")
+        self.assertEqual(hud._hint.accessibilityLabel(), "Press ` or click Stop")
+        self.assertEqual(hud._hint.stringValue(), "Press \ufffc or click Stop")  # a key
         self._assert_fits(hud)
         # An earlier clip finishing says "Listening" again; it is still locked.
         self.app._hud_apply("🔴", "● Listening…")
@@ -526,7 +605,8 @@ class PillTests(_CocoaCase):
         kinds = set(re.findall(r'show_notice\("(\w+)"\)', source))
         self.assertEqual(kinds, set(flow._NOTICES))
         hud = self._pill()
-        for kind, (_sym, _alarm, words, _s) in flow._NOTICES.items():
+        for kind, (_sym, _alarm, words) in flow._NOTICES.items():
+            self.assertNotIn("'", words)
             hud.showNotice_(kind)
             self.assertEqual(hud._label.stringValue(), words)
             self.assertIsNotNone(hud._icon.image(), kind)
@@ -540,7 +620,7 @@ class PillTests(_CocoaCase):
         self.app._hud_apply("⏳")
         hud.showNotice_("nothing")
         self.app._hud_apply("🎙️")                     # the worker's last word
-        self.assertEqual(hud._label.stringValue(), "Didn't catch that")
+        self.assertEqual(hud._label.stringValue(), "Didn’t catch that. Try again")
         self.assertTrue(hud._panel.isVisible())
         self.assertIsNone(hud._fade_timer)
         hud.noticeOver_(None)
@@ -549,7 +629,7 @@ class PillTests(_CocoaCase):
 
     def test_a_notice_needs_no_pill_and_goes_by_itself(self):
         hud = self._pill()
-        with mock.patch.dict(flow._NOTICES, nomic=("mic.slash.fill", True, "No", 0.1)):
+        with mock.patch.object(flow, "_NOTICE_SECONDS", 0.1):
             hud.showNotice_("nomic")
         self.assertTrue(hud._panel.isVisible())
         _spin(0.6, "NSEventTrackingRunLoopMode")        # also while a menu is open
@@ -558,7 +638,7 @@ class PillTests(_CocoaCase):
 
     def test_a_recording_replaces_a_notice_at_once(self):
         hud = self._pill()
-        with mock.patch.dict(flow._NOTICES, nothing=("ear", False, "No", 0.1)):
+        with mock.patch.object(flow, "_NOTICE_SECONDS", 0.1):
             hud.showNotice_("nothing")
         hud.showListening()
         self.assertEqual(self._shown(hud), {"_wave", "_time", "_stop"})
@@ -570,9 +650,68 @@ class PillTests(_CocoaCase):
         hud = self._pill()
         hud.showListening()
         said = list(self.said)
-        hud.showNotice_("copied")
-        self.assertEqual(hud._state, "listening")
+        for kind in flow._NOTICES:
+            hud.showNotice_(kind)
+            self.assertEqual(hud._state, "listening")
         self.assertEqual(self.said, said)
+
+    def _second_clip(self, hud, during=(), after=(), then=()):
+        """One clip's outcome (`during`) comes in while the next one is recorded;
+        `after` is that next clip's own. Returns the notice then on the pill."""
+        apply = self.app._hud_apply
+        apply("🔴")
+        apply("⏳")
+        apply("🔴")                                   # the next one, already
+        for kind in during:
+            hud.showNotice_(kind)
+        apply("🔴")                                   # the first is done; still recording
+        self.assertEqual(hud._state, "listening")
+        apply("⏳")
+        self.assertEqual(hud._state, "transcribing")   # not in the way here either
+        for kind in after:
+            hud.showNotice_(kind)
+        apply("🎙️")
+        return hud._label.stringValue() if hud._state == "notice" else None
+
+    def test_where_the_words_went_is_said_after_the_recording(self):
+        words = {k: v[2] for k, v in flow._NOTICES.items()}
+        for during, after, shown in (
+                (["copied"], [], "copied"), (["error"], [], "error"),
+                (["copied", "error"], [], "error"),         # the newer of two
+                (["copied"], ["nothing"], "nothing"),       # the next clip's own
+                (["nothing"], [], None), (["undone"], [], None)):
+            hud = self._pill()
+            self.assertEqual(self._second_clip(hud, during, after),
+                             words.get(shown), (during, after))
+            hud.noticeOver_(None)                           # once, not twice
+            self.assertEqual(hud._state, "hidden")
+            self.assertIsNone(hud._held)
+            self.app._hud_apply("🔴")
+            self.app._hud_apply("🎙️")
+            self.assertEqual(hud._state, "hidden")
+
+    def test_a_held_notice_waits_for_a_third_recording_too(self):
+        hud = self._pill()
+        self.app._hud_apply("🔴")
+        hud.showNotice_("copied")
+        self.app._hud_apply("⏳")
+        self.app._hud_apply("🔴")
+        self.assertEqual(hud._state, "listening")
+        self.app._hud_apply("🎙️")                     # a tap: nothing to transcribe
+        self.assertEqual(hud._label.stringValue(), "Copied. Press ⌘V to paste")
+
+    def test_a_held_notice_is_dropped_when_it_is_no_longer_true(self):
+        # The next paste took the clipboard, and nothing puts the words back.
+        hud = self._pill(restore_clipboard=False)
+        self.assertIsNone(self._second_clip(hud, ["copied"]))
+        hud = self._pill(restore_clipboard=False, insert_method="type")
+        self.assertIsNotNone(self._second_clip(hud, ["copied"]))
+        hud = self._pill()
+        hud.showListening()
+        hud.showNotice_("copied")
+        hud.dismiss()                                   # switched off in Settings
+        hud.hideHud()
+        self.assertEqual(hud._state, "hidden")
 
     def test_a_clip_still_waiting_comes_back_after_the_notice(self):
         hud = self._pill()
