@@ -3220,6 +3220,33 @@ def _ax_read_value(el) -> str | None:
     return None
 
 
+def _is_mishearing_fix(heard: str, fixed: str) -> bool:
+    """Does replacing `heard` by `fixed` put right what the engine misheard, or
+    did you change what you say? A learned pair rewrites every later dictation,
+    so an ordinary edit ("part-time" -> "full-time") must never become one."""
+    h, f = heard.lower(), fixed.lower()
+    shorter, longer = (h, f) if len(h) <= len(f) else (f, h)
+    acronyms = heard.isupper() and fixed.isupper()
+    if re.findall(r"\d+", h) != re.findall(r"\d+", f):
+        return False                       # v1 -> v2, 10am -> 11am
+    if acronyms and len(h) == len(f):
+        return False                       # PDF -> PNG
+    if not longer.endswith("ss"):          # Marcus -> Marcuss is not a plural
+        if longer in (shorter + "s", shorter + "es", shorter + "'s") and not acronyms:
+            return False                   # Android -> Androids
+        if f in _light_inflections(h) or h in _light_inflections(f):
+            return False                   # Google -> Googled
+    a, b = h.split("-"), f.split("-")
+    if len(a) == len(b) > 1 and all(
+            x == y or all(w in _COMMON_WORDS or _is_ordinary_english(w) for w in (x, y))
+            for x, y in zip(a, b)):
+        return False                       # part-time -> full-time
+    if (len(f) >= len(h) + 2 and f.startswith(h)
+            and not any(c.isupper() for c in fixed[1:])):
+        return False                       # Swift -> Swiftly, but Hugging -> HuggingFace
+    return _phonetic_match(heard, fixed) or _lev_sim(h, f) >= 0.70
+
+
 def learn_from_edit(el, pasted: str, *, max_learn: int = 3) -> int:
     """Diff the field's CURRENT text against what we pasted; auto-learn any
     distinctive word the user replaced with a phonetically-similar one. Returns
@@ -3274,8 +3301,7 @@ def learn_from_edit(el, pasted: str, *, max_learn: int = 3) -> int:
         # catches cases like "Versal" -> "Vercel" even if the heard token is a word.
         if not (_is_distinctive(w) or _is_distinctive(best)):
             continue
-        sim = _lev_sim(wl, bl)
-        if _phonetic_match(w, best) or sim >= 0.55:
+        if _is_mishearing_fix(w, best):
             add_correction(w, best, silent=True)
             learned += 1
     if learned:

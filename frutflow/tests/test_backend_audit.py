@@ -1034,5 +1034,30 @@ class AccentedWordsTests(unittest.TestCase):
         self.assertEqual(self._fix("ayer vi a andres", taught=["Andrés"]), "ayer vi a Andrés")
 
 
+class LearnOnlyMishearingsTests(unittest.TestCase):
+    WORDS = frozenset("part full time first second class high low level".split())
+
+    def _learned(self, heard, fixed):
+        saved = []
+        with (mock.patch.object(flow, "_english_words", return_value=self.WORDS),
+              mock.patch.object(flow, "_ax_read_value",
+                                return_value=f"Please tell {fixed} about it today"),
+              mock.patch.object(flow, "add_correction",
+                                side_effect=lambda a, b, **_k: saved.append((a, b))), _quiet()):
+            flow.learn_from_edit(object(), f"Please tell {heard} about it today")
+        return saved
+
+    def test_ordinary_edits_are_not_learned(self):
+        for pair in ("part-time full-time", "first-class second-class", "v1 v2",
+                     "GPT-4 GPT-5", "PDF PNG", "Android Androids", "Google Googled",
+                     "Swift Swiftly", "Monday Tuesday"):
+            self.assertEqual(self._learned(*pair.split()), [], pair)
+
+    def test_misheard_names_are(self):
+        for pair in ("Versal Vercel", "Superbase Supabase", "Shawn Sean", "Katherine Kathryn",
+                     "Marcuss Marcus", "Hugging HuggingFace", "Olama Ollama"):
+            self.assertEqual(self._learned(*pair.split()), [tuple(pair.split())], pair)
+
+
 if __name__ == "__main__":
     unittest.main()
