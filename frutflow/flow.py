@@ -5370,6 +5370,36 @@ def _clip_snapshot():
         return ("text", text) if text else None
 
 
+_CLIP_SNAPSHOT_MAC = _clip_snapshot     # see _clip_snapshot_for_paste
+_CLIP_SNAPSHOT_SECONDS = 1.0
+
+
+def _clip_snapshot_for_paste():
+    """_clip_snapshot, but on the Mac it never holds a paste up for more than
+    _CLIP_SNAPSHOT_SECONDS; None (nothing to restore) when it takes longer.
+
+    An app may only PROMISE its clipboard data and hand it over when asked. One
+    that then doesn't answer (seen with Windows App after a copy inside the
+    remote session) blocks the read for a minute per type, with the dictation
+    stuck behind it. The words matter more than bringing that copy back: once
+    we write, it is gone, and a late answer has nothing left to deliver.
+    A rebound _clip_snapshot (the Windows port) holds the clipboard open while
+    it reads, so it is called directly: abandoned, it would block our write."""
+    if _clip_snapshot is not _CLIP_SNAPSHOT_MAC:
+        return _clip_snapshot()
+    box: list = []
+    reader = threading.Thread(target=lambda: box.append(_clip_snapshot()),
+                              name="clip-snapshot", daemon=True)
+    reader.start()
+    reader.join(_CLIP_SNAPSHOT_SECONDS)
+    if box:
+        return box[0]
+    print("[flow] the app that owns the clipboard didn't hand its contents over "
+          f"within {_CLIP_SNAPSHOT_SECONDS:.0f} s — pasting without restoring them.",
+          flush=True)
+    return None
+
+
 def _clip_restore(snapshot) -> int:
     """Restore a snapshot captured by _clip_snapshot(). Returns changeCount."""
     if not snapshot:
@@ -5794,7 +5824,7 @@ def insert_text(text: str, cfg: dict) -> bool:
         if cfg["restore_clipboard"]:
             old = _clip_take_pending_snapshot()
             if old is None:
-                old = _clip_snapshot()
+                old = _clip_snapshot_for_paste()
 
         # In-process write is synchronous and confirmed on return — no poll loop
         # needed (the old pbcopy subprocess needed one; NSPasteboard does not).

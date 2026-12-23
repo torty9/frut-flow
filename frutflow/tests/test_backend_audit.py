@@ -369,5 +369,62 @@ class ErrorAfterThePasteTests(ProcessCase):
         self.assertFalse(self.app._record_history.call_args.kwargs["delivered"])
 
 
+class UnansweredClipboardTests(unittest.TestCase):
+    """Another app that promised clipboard data and never delivers it must not
+    hold a dictation back (it did once, for 60 seconds)."""
+
+    CFG = {"insert_method": "paste", "restore_clipboard": True}
+
+    def setUp(self):
+        self.written, self.scheduled = [], []
+        flow._CLIP_PENDING = None
+        for name, value in {
+                "_ax_trusted": lambda: True, "_secure_input_active": lambda: False,
+                "_send_paste": lambda: True, "_CLIP_SNAPSHOT_SECONDS": 0.15,
+                "_clip_set": lambda text, **_kw: self.written.append(text) or 7,
+                "_clip_schedule_restore": lambda *a: self.scheduled.append(a)}.items():
+            patch = mock.patch.object(flow, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _snapshot(self, function, *, mac=True):
+        for name in ("_clip_snapshot", "_CLIP_SNAPSHOT_MAC")[:2 if mac else 1]:
+            patch = mock.patch.object(flow, name, function)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _insert(self):
+        out, started = io.StringIO(), time.monotonic()
+        with redirect_stdout(out):
+            self.assertTrue(flow.insert_text("hello", self.CFG))
+        return out.getvalue(), time.monotonic() - started
+
+    def test_the_paste_goes_ahead_without_a_restore(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self._snapshot(lambda: release.wait(10) and ("text", "late"))
+        log, took = self._insert()
+        self.assertLess(took, 1.0)
+        self.assertEqual(self.written, ["hello"])
+        self.assertEqual(self.scheduled, [])
+        self.assertIn("without restoring", log)
+
+    def test_a_clipboard_that_answers_in_time_is_restored(self):
+        def slow():
+            time.sleep(0.05)
+            return ("text", "ORIGINAL")
+        self._snapshot(slow)
+        self._insert()
+        self.assertEqual(self.scheduled, [(7, ("text", "ORIGINAL"))])
+
+    def test_the_windows_snapshot_stays_on_the_calling_thread(self):
+        # It holds the clipboard open: left behind on a helper, it would block our write.
+        threads = []
+        self._snapshot(lambda: threads.append(threading.current_thread()) or ("text", "x"),
+                       mac=False)
+        self._insert()
+        self.assertEqual(threads, [threading.current_thread()])
+
+
 if __name__ == "__main__":
     unittest.main()
