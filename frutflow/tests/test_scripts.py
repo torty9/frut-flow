@@ -355,15 +355,21 @@ echo "10:00:00.000 [flow] timing total=1.00s queue=0.00s" >> "$LOG"
     def test_a_dictation_in_progress_is_finished_first(self):
         for line in ("10:00:01.000 [flow] ● recording... (mic ready in 90 ms)",
                      "10:00:01.000 [flow] ● recording...",
-                     "10:00:01.000 [flow] transcribing..."):
+                     "10:00:01.000 [flow] ● recording...\n10:00:01.500 [flow] transcribing...",
+                     # two overlap: the first is done, the second still recording
+                     "[flow] ● recording...\n[flow] transcribing...\n[flow] ● recording...\n"
+                     "[flow] timing total=2.00s",
+                     # a tap that was too short while the first is transcribed
+                     "[flow] ● recording...\n[flow] transcribing...\n[flow] ● recording...\n"
+                     "[flow] (too short, ignored)"):
             got, _ = self._run(self.WAIT + f"echo '{line}' >> \"$LOG\"; "
                                "echo '10:00:02.000 [flow] ■ mic stopped in 107 ms' >> \"$LOG\"; "
                                "log_after 3 '10:00:03.000 [flow] timing total=0.90s'; "
                                'wait_for_dictation; echo "pauses=$pauses"')
-            self.assertEqual(got["pauses"], "3", line)
+            self.assertEqual(got["pauses"], "4", line)     # + one for the clipboard
 
     def test_the_wait_for_a_dictation_is_bounded(self):
-        got, _ = self._run(self.WAIT + "echo '10:00:01.000 [flow] transcribing...' >> \"$LOG\"; "
+        got, _ = self._run(self.WAIT + "echo '10:00:01.000 [flow] ● recording...' >> \"$LOG\"; "
                            'wait_for_dictation; echo "pauses=$pauses"')
         self.assertEqual(got["pauses"], "40")       # 40 x 0.25 s
 
@@ -377,6 +383,15 @@ echo "10:00:00.000 [flow] timing total=1.00s queue=0.00s" >> "$LOG"
                        'rm -f "$LOG"; '):
             got, _ = self._run(self.WAIT + script + 'wait_for_dictation; echo "pauses=$pauses"')
             self.assertEqual(got["pauses"], "0", script)
+
+    def test_the_quit_command_waits_the_same_way(self):
+        def function(name):
+            text = (ROOT / name).read_text(encoding="utf-8")
+            start = text.index("wait_for_dictation() {")
+            return text[start:text.index("\n}\n", start)]
+        self.assertEqual(function("Quit frutflow.command"), function("restart.sh"))
+        last = (ROOT / "Quit frutflow.command").read_text(encoding="utf-8").splitlines()
+        self.assertLess(last.index("wait_for_dictation"), last.index("stop_flow_processes"))
 
     def test_nothing_running_sends_nothing(self):
         got, sent = self._run('alive=" "; stop_flow_processes; echo "pauses=$pauses"')

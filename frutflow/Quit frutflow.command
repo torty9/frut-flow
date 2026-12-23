@@ -7,6 +7,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
 FLOWDICTATE_DIR="$HOME/.flowdictate"
+LOG="$FLOWDICTATE_DIR/flow.log"
 
 prepare_flowdictate_dir() {
   umask 077
@@ -66,6 +67,29 @@ find_flow_pids() {
   done
 }
 
+pause() { sleep "$1"; }
+
+# (Same as in restart.sh.) Don't stop the app in the middle of a dictation: flow.log has one line when a
+# recording starts and one when its text is done (or it was dropped). While more
+# have started than ended, wait up to 10 s, then 2.5 s more, in which the app gives
+# the clipboard back. Reads only the kind of line, never needs the app's help.
+wait_for_dictation() {
+  local i busy
+  [ -n "$(find_flow_pids)" ] || return 0
+  for ((i = 0; i < 40; i++)); do
+    busy="$({ /usr/bin/tail -n 200 "$LOG" 2>/dev/null || true; } | LC_ALL=C /usr/bin/awk '
+      /\[flow\] .* recording\.\.\./ { n++ }
+      /\[flow\] (timing |\(too short|transcription queue is full)/ { if (n) n-- }
+      /\[flow\] launching / { n = 0 }
+      END { if (n) print "busy" }' || true)"
+    if [ "$busy" != busy ]; then
+      [ "$i" -eq 0 ] || pause 2.5
+      return 0
+    fi
+    pause 0.25
+  done
+}
+
 stop_flow_processes() {
   local pid
   find_flow_pids | while read -r pid; do
@@ -75,6 +99,7 @@ stop_flow_processes() {
 
 prepare_flowdictate_dir
 /bin/launchctl bootout "gui/$(id -u)/com.frutflow.dictation" 2>/dev/null || true
+wait_for_dictation
 stop_flow_processes
 echo "frutflow stopped — and it will NOT auto-restart."
 echo

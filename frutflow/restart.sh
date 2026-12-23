@@ -88,20 +88,24 @@ signal_pids() {  # $1 = signal name, rest = pids
 }
 pause() { sleep "$1"; }
 
-# Don't stop the app in the middle of a dictation: while the last status line in
-# flow.log says it is recording or transcribing, wait up to 10 s for it to finish.
-# Reads only the kind of line, and only when an instance is running.
+# Don't stop the app in the middle of a dictation: flow.log has one line when a
+# recording starts and one when its text is done (or it was dropped). While more
+# have started than ended, wait up to 10 s, then 2.5 s more, in which the app gives
+# the clipboard back. Reads only the kind of line, never needs the app's help.
 wait_for_dictation() {
-  local i last
+  local i busy
   [ -n "$(find_flow_pids)" ] || return 0
   for ((i = 0; i < 40; i++)); do
-    last="$({ /usr/bin/tail -n 200 "$LOG" 2>/dev/null || true; } |
-      { LC_ALL=C grep -aE '\[flow\] (.{1,4} recording\.\.\.|transcribing\.\.\.|timing |\(too short|launching )' || true; } |
-      /usr/bin/tail -n 1)"
-    case "$last" in
-      *" recording..."*|*"] transcribing..."*) pause 0.25 ;;
-      *) return 0 ;;
-    esac
+    busy="$({ /usr/bin/tail -n 200 "$LOG" 2>/dev/null || true; } | LC_ALL=C /usr/bin/awk '
+      /\[flow\] .* recording\.\.\./ { n++ }
+      /\[flow\] (timing |\(too short|transcription queue is full)/ { if (n) n-- }
+      /\[flow\] launching / { n = 0 }
+      END { if (n) print "busy" }' || true)"
+    if [ "$busy" != busy ]; then
+      [ "$i" -eq 0 ] || pause 2.5
+      return 0
+    fi
+    pause 0.25
   done
 }
 
