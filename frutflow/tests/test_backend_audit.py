@@ -68,6 +68,7 @@ def _app(recorder=None, **cfg):
     app._wake_observers = []
     app._wake_warm_event = threading.Event()
     app._wake_warm_token, app._repair_preload_token = object(), object()
+    app._idle_warm_token = object()
     app._max_processing = 120.0
     app._refresh_audio_if_pending = mock.Mock(return_value=True)
     app._preload_pipeline = mock.Mock()
@@ -540,6 +541,142 @@ class SwitchIntervalTests(unittest.TestCase):
                 sys.setswitchinterval(before)
             return sorted(late)[len(late) // 2]
         self.assertLess(lateness(interval), 0.7 * lateness(0.005))
+
+
+class IdleWarmupTests(unittest.TestCase):
+    """After a pause the models are paged back in while you speak."""
+
+    class Model:
+        repo_id = "fake"
+
+        def __init__(self, name, log, during=None):
+            self.name, self.log, self.during = name, log, during
+
+        def page_in(self):
+            self.log.append(self.name)
+            if self.during is not None:
+                self.during()
+
+    def _app(self, *, idle, cleanup="local", engine_during=None):
+        app = _app(cleanup=cleanup)
+        app._transcribe_lock = flow._GpuLock()
+        app._transcribe_lock.released_at = time.monotonic() - idle
+        self.log = []
+        app.transcriber = self.Model("speech", self.log, engine_during)
+        app._process = lambda audio, **_kw: self.log.append("clip")
+        patch = mock.patch.object(flow, "_LOCAL_REPAIRER", self.Model("cleanup", self.log))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return app
+
+    def _dictate(self, app):
+        """One dictation; the key stays down until the worker has nothing to do."""
+        with _quiet():
+            _start_workers(self, app)
+            app._request_capture(True)
+            self.assertTrue(_wait(lambda: app.recorder.recording))
+            time.sleep(0.05)
+            self.assertTrue(_wait(lambda: app._work_q.unfinished_tasks == 0))
+            app._request_capture(False)
+            self.assertTrue(_wait(lambda: "clip" in self.log))
+        return self.log
+
+    def test_both_models_are_touched_before_the_clip_arrives(self):
+        self.assertEqual(self._dictate(self._app(idle=60)), ["speech", "cleanup", "clip"])
+
+    def test_not_after_a_short_pause(self):
+        self.assertEqual(self._dictate(self._app(idle=5)), ["clip"])
+
+    def test_a_cleanup_model_that_is_switched_off_stays_out(self):
+        self.assertEqual(self._dictate(self._app(idle=60, cleanup="basic")), ["speech", "clip"])
+
+    def test_engines_that_are_not_mlx_are_left_alone(self):
+        # Windows (ONNX, llama-server) and faster-whisper have no page_in.
+        app = self._app(idle=60)
+        app.transcriber, flow._LOCAL_REPAIRER = object(), object()
+        app._request_idle_warmup()
+        self.assertTrue(app._work_q.empty())
+
+    def test_nothing_is_queued_in_front_of_or_beside_a_waiting_clip(self):
+        app = self._app(idle=60)
+        app._work_q.put("a clip")
+        app._request_idle_warmup()
+        self.assertEqual(app._work_q.qsize(), 1)
+
+    def test_a_clip_that_arrives_meanwhile_ends_the_warmup(self):
+        app = self._app(idle=60)
+        app.transcriber.during = lambda: app._work_q.put("a clip")
+        with _quiet():
+            app._warm_idle_models()
+        self.assertEqual(self.log, ["speech"])
+
+    def test_skipped_when_the_gpu_was_used_while_waiting_for_it(self):
+        app = self._app(idle=60)
+        with app._transcribe_lock:
+            pass                        # a file transcription let go just now
+        with _quiet():
+            app._warm_idle_models()
+        self.assertEqual(self.log, [])
+
+    def test_the_models_are_touched_under_the_gpu_lock(self):
+        app = self._app(idle=60)
+        held = []
+        app.transcriber.during = lambda: held.append(app._transcribe_lock._lock.locked())
+        with _quiet():
+            app._warm_idle_models()
+        self.assertEqual(held, [True])
+        self.assertLess(app._gpu_idle_seconds(), 1.0)
+
+    def test_a_failing_warmup_does_not_cost_the_dictation(self):
+        def fail():
+            raise RuntimeError("Metal")
+        self.assertEqual(self._dictate(self._app(idle=60, engine_during=fail)),
+                         ["speech", "clip"])
+
+
+class PageInKeepsThePromptCacheTests(unittest.TestCase):
+    """_LocalRepairer.page_in runs through the live prompt cache and must leave
+    it exactly as long as it was, or gone if the pass failed."""
+
+    def _repairer(self, model):
+        rep = flow._LocalRepairer.__new__(flow._LocalRepairer)
+        rep.model, rep._cache, rep._cache_tokens = model, list(range(650)), list(range(650))
+        rep._cache_mod = types.SimpleNamespace(
+            can_trim_prompt_cache=lambda c: True, cache_length=len,
+            trim_prompt_cache=lambda c, n: c.__delitem__(slice(len(c) - n, None)))
+        return rep
+
+    def setUp(self):
+        fake = types.SimpleNamespace(array=lambda x: x, eval=lambda *_a: None)
+        patch = mock.patch.dict(sys.modules, {"mlx": types.SimpleNamespace(core=fake),
+                                              "mlx.core": fake})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_cache_is_the_same_afterwards(self):
+        def model(tokens, cache=None):
+            cache.extend(tokens[0])
+        rep = self._repairer(model)
+        rep.page_in()
+        self.assertEqual(rep._cache, list(range(650)))
+        self.assertEqual(rep._cache_tokens, list(range(650)))
+
+    def test_a_failed_pass_drops_the_cache(self):
+        def model(tokens, cache=None):
+            cache.append(tokens[0][0])
+            raise RuntimeError("Metal")
+        rep = self._repairer(model)
+        with self.assertRaises(RuntimeError):
+            rep.page_in()
+        self.assertIsNone(rep._cache)
+        self.assertEqual(rep._cache_tokens, [])
+
+    def test_without_a_cache_the_weights_are_still_touched(self):
+        calls = []
+        rep = self._repairer(lambda tokens, cache=None: calls.append(cache))
+        rep._cache = None
+        rep.page_in()
+        self.assertEqual(calls, [None])
 
 
 if __name__ == "__main__":

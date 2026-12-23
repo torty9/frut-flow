@@ -1633,6 +1633,11 @@ class ParakeetTranscriber:
         _clear_mlx_cache()
         return time.monotonic() - t0
 
+    def page_in(self) -> None:
+        """Bring weights macOS paged out back into memory (see FlowApp.
+        _warm_idle_models). A second of faint noise touches practically all."""
+        self.warm_up()
+
     def transcribe(self, audio: np.ndarray, prompt: str | None = None,
                    hotwords: str | None = None) -> str:
         # prompt/hotwords intentionally ignored — Parakeet has no decoder biasing.
@@ -4149,6 +4154,25 @@ class _LocalRepairer:
             pass
         _clear_mlx_cache()
         return time.monotonic() - t0
+
+
+    def page_in(self) -> None:
+        """Touch every weight and the live prompt cache, changing neither: four
+        tokens go through the model and back out of the cache. Not warm_up(),
+        whose generate() holds the GIL for ~20 ms while it sets up — this runs
+        while the microphone is recording."""
+        import mlx.core as mx
+        cm, cache = self._cache_mod, self._cache
+        if cache is None or cm is None or not cm.can_trim_prompt_cache(cache):
+            mx.eval(self.model(mx.array([[1, 2, 3, 4]])))
+            return
+        try:
+            before = cm.cache_length(cache)
+            mx.eval(self.model(mx.array([[1, 2, 3, 4]]), cache=cache))
+            cm.trim_prompt_cache(cache, cm.cache_length(cache) - before)
+        except Exception:
+            self._cache, self._cache_tokens = None, []   # its contents are unknown now
+            raise
 
 
 def _get_local_repairer(repo_id: str) -> "_LocalRepairer":
@@ -13013,6 +13037,23 @@ def _display_is_awake() -> bool:
         return True
 
 
+class _GpuLock:
+    """The lock every model pass runs under. It remembers when it was last let
+    go, which says how long the models have sat unused (see _warm_idle_models)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.released_at = time.monotonic()
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        self.released_at = time.monotonic()
+        self._lock.release()
+
+
 class FlowApp:
     # Class-level defaults (tests build FlowApp without __init__).
     _mic_stopping = False        # _end is inside recorder.stop() (guarded by _state_lock)
@@ -13087,6 +13128,7 @@ class FlowApp:
         self._work_q: queue.Queue = queue.Queue(maxsize=5)
         self._wake_warm_token = object()
         self._wake_warm_event = threading.Event()
+        self._idle_warm_token = object()        # key-down after a pause
         self._repair_preload_token = object()   # Settings switched cleanup to "local"
         self._processing_started: float | None = None  # set while the worker runs
         self._proc_warned = False
@@ -13109,7 +13151,7 @@ class FlowApp:
         self._settings_ctrl = None
         # Serialize model access: the mic worker and the file-transcribe window must
         # never call transcribe() on the same model concurrently.
-        self._transcribe_lock = threading.Lock()
+        self._transcribe_lock = _GpuLock()
         # Menu-bar ("real app") mode: on when launched as frutflow.app rather than
         # from an interactive terminal. LaunchServices sets __CFBundleIdentifier
         # for bundle launches; a plain `python flow.py` does not. run() adds a
@@ -13313,6 +13355,7 @@ class FlowApp:
         else:
             print("[flow] ● recording...")
         self._set_status("🔴", "● Listening…")
+        self._request_idle_warmup()
         # Lock in any edit you made to the LAST dictation — but do it OFF the Quartz
         # tap thread and AFTER the mic is already capturing. An Accessibility read of
         # the previous app can block, and doing it before recorder.start() (as we used
@@ -13508,6 +13551,12 @@ class FlowApp:
                 finally:
                     self._work_q.task_done()
                 continue
+            if item is self._idle_warm_token:
+                try:
+                    self._warm_idle_models()
+                finally:
+                    self._work_q.task_done()
+                continue
             if item is self._repair_preload_token:
                 try:
                     self._preload_pipeline()
@@ -13590,6 +13639,60 @@ class FlowApp:
             print("[flow] post-wake audio refresh failed; microphone start will "
                   "retry device initialization if needed.", flush=True)
         return refreshed
+
+    # Models unused for this long are touched at the next key-down. In 624 logged
+    # dictations none that came within 30 s of the last was slow; a quarter of
+    # those after 15 idle minutes were, by 4-10 s.
+    _WARM_AFTER_IDLE_SECONDS = 20.0
+
+    def _pageable_models(self) -> list:
+        """The loaded models whose weights macOS pages out while idle: the MLX
+        ones (they have page_in). A cleanup model Settings has since switched
+        off is left alone."""
+        models = [self.transcriber]
+        if _LOCAL_REPAIRER is not None and needs_local_model(self.cfg):
+            models.append(_LOCAL_REPAIRER)
+        return [m for m in models if callable(getattr(m, "page_in", None))]
+
+    def _gpu_idle_seconds(self) -> float:
+        released = getattr(self._transcribe_lock, "released_at", None)
+        return math.inf if released is None else time.monotonic() - released
+
+    def _request_idle_warmup(self) -> None:
+        """At key-down after a pause: have the worker bring the models back into
+        memory while you speak. macOS moves idle weights to the SSD, and reading
+        2 GB back used to happen after you had finished. Never blocks, and takes
+        no place in the queue from a clip: with anything waiting there, that
+        clip's own pass does the same job."""
+        if (self._gpu_idle_seconds() < self._WARM_AFTER_IDLE_SECONDS
+                or not self._work_q.empty() or not self._pageable_models()):
+            return
+        try:
+            self._work_q.put_nowait(self._idle_warm_token)
+        except queue.Full:
+            pass
+
+    def _warm_idle_models(self) -> None:
+        """Worker half of _request_idle_warmup. Stops as soon as the clip itself
+        is waiting: what is left is then paged in by the pass that needs it."""
+        started = time.monotonic()
+        try:
+            with self._transcribe_lock:
+                idle = self._gpu_idle_seconds()
+                if idle < self._WARM_AFTER_IDLE_SECONDS:
+                    return          # a file transcription or a wake got here first
+                done = 0
+                for model in self._pageable_models():
+                    if not self._work_q.empty():
+                        break
+                    model.page_in()
+                    done += 1
+                _clear_mlx_cache()
+            print(f"[flow] {done} model(s) warmed after {idle:.0f} s idle "
+                  f"({time.monotonic() - started:.2f}s).", flush=True)
+        except Exception as e:  # noqa: BLE001  the dictation itself still runs
+            print(f"[flow] warming the models failed ({e}); the dictation loads "
+                  "them itself.", flush=True)
 
     def _request_model_warmup(self) -> None:
         """Coalesce a post-wake warmup onto the long-lived model worker."""
