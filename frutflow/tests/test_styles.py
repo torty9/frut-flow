@@ -787,7 +787,7 @@ class ProcessIntegrationTests(_Hermetic):
 
     def test_other_apps_are_untouched_by_that_profile(self):
         rep = self.use_model("SHOULD NOT BE USED")
-        app = self.app(self.profiled(style="email"), self.RAW)
+        app = self.app({**self.profiled(style="email"), "smart_format": False}, self.RAW)
         inserted, recorded, _ = self.run_process(
             app, front=("Safari", "com.apple.Safari", 77))
         self.assertEqual(rep.calls, [])

@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 # ---------------------------------------------------------------------------
 # macOS 27+: run the menu-bar app in a child process
@@ -413,6 +414,13 @@ DEFAULT_CONFIG = {
                                  # faithfulness guard: if the model adds, drops or
                                  # ANSWERS anything, your verbatim words are typed
                                  # instead. Usually set per app — see app_profiles.
+    "smart_format": True,        # lay the text out the way you would type it: a list
+                                 # you speak ("one, ... two, ...", "bullet point ...")
+                                 # as lines, long dictations as paragraphs, an email
+                                 # with its greeting and sign-off, "9.15 a.m." as
+                                 # "9:15 a.m.", and "Tuesday, no wait, Friday" as
+                                 # "Friday". Rules, not a model (about 1 ms). English;
+                                 # off when "cleanup" is "none".
     "fuzzy_correct": True,       # AUTOMATIC, on-device proper-noun repair: snap
                                  # near-miss tokens ("Versal"->"Vercel", "Frut"->"früt")
                                  # to your known vocabulary using phonetic + edit-
@@ -462,7 +470,7 @@ DEFAULT_CONFIG = {
                                  # entry has one, else by name (case-insensitive);
                                  # first match wins. Overridable: style, cleanup,
                                  # insert_method, auto_space, restore_clipboard,
-                                 # fuzzy_correct, context_awareness,
+                                 # smart_format, fuzzy_correct, context_awareness,
                                  # learn_from_edits, learn_vocab, history_enabled.
 
     # --- voice undo ("never mind") ---
@@ -568,15 +576,16 @@ _CONFIG_ENUMS = {
 # for every dictation — the engine, its model and the hotkey are process-wide.
 _PROFILE_OVERRIDE_KEYS = (
     "style", "cleanup", "insert_method", "auto_space", "restore_clipboard",
-    "fuzzy_correct", "context_awareness", "learn_from_edits", "learn_vocab",
-    "history_enabled",
+    "smart_format", "fuzzy_correct", "context_awareness", "learn_from_edits",
+    "learn_vocab", "history_enabled",
 )
 _MAX_APP_PROFILES = 40
 _BUNDLE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.\-_]{0,159}")
 # How Settings ▸ Writing names an override it has no control for (config.json only).
 _PROFILE_KEY_LABELS = {
     "cleanup": "cleanup", "insert_method": "insert", "auto_space": "leading space",
-    "restore_clipboard": "restore clipboard", "fuzzy_correct": "name repair",
+    "restore_clipboard": "restore clipboard", "smart_format": "smart formatting",
+    "fuzzy_correct": "name repair",
     "context_awareness": "names on screen", "learn_from_edits": "learn from edits",
     "learn_vocab": "learn vocabulary", "history_enabled": "history",
 }
@@ -1668,6 +1677,11 @@ def _tdt_greedy_decode(model, features, lengths=None, last_token=None, hidden_st
     return results, hidden_state
 
 
+class Transcript(str):
+    """A transcript that knows where you paused. Every other caller sees a str."""
+    pauses: tuple = ()
+
+
 class ParakeetTranscriber:
     """On-device speech-to-text via NVIDIA Parakeet (parakeet-mlx), running on the
     Apple-Silicon GPU through MLX. Nothing leaves the Mac.
@@ -1868,7 +1882,27 @@ class ParakeetTranscriber:
                 print(f"[flow] nothing was said (loudest moment {loudest:.0f} dBFS): "
                       "ignoring the engine's one-word guess.", flush=True)
                 return ""
-        return text
+        return self._with_pauses(text, result)
+
+    _PAUSE_SECONDS = 0.8      # word start to word start across a sentence end; talking
+                              # straight on measures 0.3-0.56, a real pause 0.8 and up
+
+    def _with_pauses(self, text: str, result) -> str:
+        """`text`, remembering the sentence ends where you paused (see _paragraphs)."""
+        try:
+            out, words = Transcript(text), []        # [text, start] per spoken word
+            for t in (t for s in result.sentences for t in s.tokens):
+                if t.text.startswith(" ") or not words:
+                    words.append([t.text, t.start])
+                else:
+                    words[-1][0] += t.text
+            out.pauses = tuple(
+                (_plain_words(a[0])[-1:], _plain_words(b[0] + " " + c[0])[:2])
+                for a, b, c in zip(words, words[1:], words[2:])
+                if a[0].rstrip()[-1:] in ".?!" and b[1] - a[1] >= self._PAUSE_SECONDS)
+            return out
+        except Exception:  # noqa: BLE001  a hint for the layout, nothing more
+            return text
 
     def _level(self, audio: np.ndarray) -> np.ndarray:
         if not self.normalize:
@@ -3651,7 +3685,8 @@ _CONTEXT_MAX_TERMS = 40
 
 def capture_dictation_context(pid: "int | None") -> dict:
     """{"field": str, "title": str} for the frontmost app — best-effort, bounded,
-    never raises. Empty strings when Accessibility is off or the app is opaque.
+    never raises. Empty strings when Accessibility is off or the app is opaque;
+    also "one_line": True for a field that surely takes a single line.
 
     Runs on a helper thread beside the transcription (see FlowApp._process), so a
     slow or hung app costs the dictation nothing: the caller stops waiting and the
@@ -3681,6 +3716,12 @@ def capture_dictation_context(pid: "int | None") -> dict:
         if err != 0 or el is None:
             return out
         AXUIElementSetMessagingTimeout(el, _AX_CONTEXT_TIMEOUT)
+        # A search or address box: a list's line breaks would be lost there. (A plain
+        # AXTextField proves nothing: Messages' own box is one and takes many lines.)
+        for name, one_line in (("AXRole", ("AXComboBox",)), ("AXSubrole", ("AXSearchField",))):
+            err, val = AXUIElementCopyAttributeValue(el, name, None)
+            if err == 0 and val in one_line:
+                out["one_line"] = True
         # Ask how long the field is BEFORE asking for its text: some editors hand
         # over an entire multi-megabyte document as the focused element's value.
         err, count = AXUIElementCopyAttributeValue(
@@ -4074,7 +4115,7 @@ _SPOKEN_GUARDED = {
         (r"dash", "-", "sep",
          frozenset("""a an the this that my your his her its our their meter
             metre yard mad quick mile em en""".split()),
-         frozenset(("of",)),
+         frozenset("of over to out off back across through into home around".split()),
          frozenset()),
     ),
     "es": (
@@ -4295,7 +4336,7 @@ def _tidy_text(text: str, lang: str = "en") -> str:
     # "#of items". Spoken "dollar sign"/"hashtag" are already glued on insertion.
     text = re.sub(r"(?<!\w)([$#])[ \t]+(?=\d)", r"\1", text)
     text = re.sub(r",+([.!?;:])", r"\1", text)           # comma yields to a stronger mark
-    text = re.sub(r"([.!?;:]),+", r"\1", text)
+    text = re.sub(r"(?<![AaPp]\.[Mm])([.!?;:]),+", r"\1", text)   # not "1 p.m., 2 p.m."
     text = re.sub(r"([?!])\.(?!\.)", r"\1", text)        # RAE: no period after ? or !
     # A period both inside AND right after a closing quote ("…camino.". ) keeps
     # only one — outside the quote in Spanish (RAE), inside in English.
@@ -4402,11 +4443,1235 @@ def basic_cleanup(text: str, language: str = "en") -> str:
         lang = "es"
     filler = _FILLER_RES.get(lang)
     if filler is not None:
-        text = filler.sub("", text)
+        # "after 3. Um, bring the keys": the sentence now starts at "bring".
+        text = filler.sub(lambda m: _CAP_MARK if m.group()[0].isupper() else "", text)
+        text = re.sub(_CAP_MARK + r"[ \t]+", _CAP_MARK, text)
     if lang == "en":
         text = _drop_stray_letters(text)
     text = _convert_spoken_punctuation(text, lang)
     return _tidy_text(text, lang)
+
+
+# ---------------------------------------------------------------------------
+# Smart formatting: lists, paragraphs, email shape, spoken corrections
+# ---------------------------------------------------------------------------
+# A long dictation used to land as one block, and a spoken list as "One, milk, two,
+# eggs". This stage lays the text out the way you would have typed it. It is string
+# rules, not the model: a 1.5B model asked for lists also rewords and invents, and
+# rules cost about a millisecond. Lists and emails are laid out BEFORE the repair
+# model, which repeats them line by line (fast: the text is its own draft) and may
+# not change the layout (_same_layout); paragraphs are cut after it.
+#
+# The rule for every rule here: when in doubt, leave the text alone. A missed list
+# is a small annoyance; "Press 1 for sales, 2 for support" chopped into lines is a
+# bug. No word is lost except the spoken markers, the "and" that joined two items,
+# and what a correction takes back.
+
+_COUNT_WORDS = {w: i + 1 for i, w in enumerate(
+    "one two three four five six seven eight nine ten eleven twelve".split())}
+_ORDINAL_WORDS = {w: i + 1 for i, w in enumerate(
+    "first second third fourth fifth sixth seventh eighth ninth tenth".split())}
+_ORDINAL_WORDS.update({w + "ly": n for w, n in list(_ORDINAL_WORDS.items())})
+_ORDINAL_WORDS.update({"1st": 1, "2nd": 2, "3rd": 3, "4th": 4, "5th": 5})
+_ITEM_MAX_CHARS = 900
+_LIST_END = 99          # "finally", "lastly": closes a list, whatever its number
+_LIST_LABELS = frozenset("number step point item reason question task issue".split())
+_LIST_FINALS = frozenset("finally lastly last".split())
+_UNITS = frozenset("""
+    p.m a.m pm am o'clock hundred thousand million billion percent dollar dollars bucks
+    cent cents inch foot feet mile meter pound ounce cup hour minute second day week
+    month year star bedroom bath x k gb mb
+""".split())                                # "at 1 p.m., 2 p.m. and 3 p.m."
+_NUMBERED_NOUNS = frozenset("""
+    page chapter exit room level version unit plan option phase part section grade gate
+    apartment suite floor lane route highway channel volume season episode week day
+    year month quarter building figure table line row column
+""".split())
+_BEFORE_A_NUMBER = frozenset(
+    "at by around before after until till since from press dial hit".split())
+_LIST_JOINERS = frozenset("and or then also plus so okay ok but".split())
+_BULLET_RE = re.compile(
+    r"(?:(?:next|new|another|first|second|third|last)[,.]?\s+)?bullet(?:\s+point)?|"
+    r"(?:next|new)\s+(?:item|point)", re.IGNORECASE)
+
+# A marker without punctuation ("1 fix the button 2 make it bigger") is told from a
+# count ("1 car 2 bikes") by the word after it: nobody counts "the", "we" or "fix".
+_ITEM_OPENERS = frozenset("""
+    a an the this that these those my your our his her its their some any every no
+    i we you he she it they i'm i'll i'd i've we're we'll we've you're you'll he's
+    she's it's they're there's there what's who's let's who what where why how
+    whether please don't do does did can could should would will is are always
+    never just not maybe
+""".split())
+_ITEM_VERBS = frozenset("""
+    accept add adjust agree allow announce answer apply approve arrange ask assign
+    attach attend avoid back be book bring build buy call cancel change charge check
+    choose clean clear click close collect come compare complete confirm connect
+    contact continue convert cook copy cover create cut decide define delete deliver
+    deploy describe design develop disable discuss download draft drag drink drive
+    drop eat edit email enable enter explain export file fill find finish fix follow
+    format get give go grab handle have help hire hold import improve include increase
+    install invite invoice join keep launch learn leave let list load lock log look
+    lower make measure meet merge message move negotiate notify offer open order
+    organize pack paint pay pick plan post prepare print publish pull push put raise
+    reach read rebuild record redo reduce refund register reinstall reject release
+    remember remind remove rename renew rent repair replace reply report request
+    reschedule research reserve reset resize respond restart return review rewrite run
+    save say schedule search select sell send set share ship show sign sort split start
+    stop submit switch take talk teach tell test text think track train transfer try
+    turn type update upgrade upload use verify visit wait walk wash watch water work
+    wrap write
+""".split())
+_ITEM_STARTERS = _ITEM_OPENERS | _ITEM_VERBS
+# After a label or an ordinal these say it is prose: "Step 1 is the hardest",
+# "number one with fries", "first of all" (that one is handled on its own).
+_NOT_AN_ITEM = frozenset("""
+    is was are were has had will would can could gets got goes went seems looks
+    of in on at for from with by to than as and or but because while after before
+""".split())
+_DETERMINERS = frozenset("""
+    a an the this that these those my your our his her its their no every each any
+    some another one's whose
+""".split())
+# "There are three things", "the plan", "I need the following".
+_ANNOUNCE_RE = re.compile(
+    r"\b(?:things?|stuff|reasons?|steps?|points?|items?|tasks?|questions?|options?|"
+    r"choices?|issues?|problems?|bugs?|ideas?|goals?|priorit(?:y|ies)|changes?|fix(?:es)?|"
+    r"rules?|topics?|notes?|updates?|requirements?|requests?|parts?|ways|people|places|"
+    r"plans?|agenda|lists?|schedule|summary|order|following|here's|here is|here are|"
+    r"needs?|wants?|do|to-?dos?|concerns?|thoughts?|comments?|suggestions?|complaints?|"
+    r"to buy|to get|to pack|below|these|include[sd]?|as follows)\b",
+    re.IGNORECASE)
+_COUNTED_RE = re.compile(
+    r"\b(?P<n>two|three|four|five|six|seven|eight|nine|ten|[2-9]|10|couple|few|several|both)\s+"
+    r"(?:of\s+)?(?:\w+\s+){0,2}?(?:\w{3,}s|people)\b", re.IGNORECASE)
+# A sentence like this after the last item talks about the whole list, not the item.
+_AFTER_LIST_RE = re.compile(
+    r"(?:after|once|when|that's|that is|that should|those|these|other than|besides|anyway|"
+    r"any ?ways?|let me|let us|thanks|thank you|if you|if that|if any|please|so\b|okay|ok\b|"
+    r"alright|all right|can you|could you|does that|do you|what do you|i think that|"
+    r"and that's|and then (?:that|we)|both|all of|everything|everybody|overall|i'll|we'll|"
+    r"talk soon|best|cheers|also|by the way|oh\b)", re.IGNORECASE)
+_LEAD_FILLER_RE = re.compile(
+    r"(?:(?:so|okay|ok|well|and|alright|all right|now|like|then|basically)\b"
+    r"[\s,.]*)+", re.IGNORECASE)
+
+_ABBREVIATION_RE = re.compile(
+    r"(?:\b(?:[ap]\.m|mr|mrs|ms|dr|st|vs|etc|inc|ltd|co|corp|jr|sr|no|approx|dept|est|ave|"
+    r"e\.g|i\.e)|\b[a-z])\.$", re.IGNORECASE)
+_SENTENCE_END_RE = re.compile(r"[.!?…]+[\"'”’)]*(?=\s)")
+
+
+def _split_sentences(text: str) -> "list[str]":
+    """Sentences of one paragraph. "at 9 a.m. on Monday" and "Mr. Hall" don't end one;
+    "at 9 a.m. We" does (the next word has a capital)."""
+    out, start = [], 0
+    for m in _SENTENCE_END_RE.finditer(text):
+        nxt = text[m.end():].lstrip()
+        head = text[start:m.end()]
+        if _ABBREVIATION_RE.search(head):
+            word = re.match(r"[\"'(]*([^\W\d_][\w'’]*)", nxt)
+            if (not re.search(r"\b(?:[ap]\.m|etc|inc)\.$", head, re.IGNORECASE)
+                    or not word or not word.group(1)[0].isupper()
+                    or word.group(1) in _DAYS_AND_MONTHS):
+                continue
+        elif nxt[:1].islower():
+            continue                         # ".NET is", "Yahoo! is"
+        out.append(head.strip())
+        start = m.end()
+    tail = text[start:].strip()
+    return out + [tail] if tail else out
+
+
+_DAYS_AND_MONTHS = frozenset(
+    "Monday Tuesday Wednesday Thursday Friday Saturday Sunday January February March "
+    "April May June July August September October November December".split())
+
+
+def _capitalized(s: str) -> str:
+    m = re.match(r"[\"'“‘(\[]*", s)
+    i = m.end()
+    if i < len(s) and s[i].islower() and _may_capitalize(s, i):
+        return s[:i] + s[i].upper() + s[i + 1:]
+    return s
+
+
+class _ListWord(NamedTuple):
+    start: int
+    end: int
+    low: str       # lowercase, without the punctuation around it
+    trail: str     # the punctuation after it
+    text: str
+
+
+class _Marker(NamedTuple):
+    value: int
+    start: int     # where the marker begins in the text ...
+    end: int       # ... and the item behind it
+    force: int     # 3 unmistakable, 2 punctuated, 1 told by the next word, 0 a guess,
+                   # -1 reads like a count ("4 questions")
+
+
+def _list_words(text: str) -> "list[_ListWord]":
+    out = []
+    for m in re.finditer(r"\S+", text):
+        raw = m.group()
+        core = raw.strip("\"'“”‘’([{")
+        low = core.rstrip(".,;:!?…)]}\"'”’")
+        out.append(_ListWord(m.start(), m.end(), low.lower().replace("’", "'"),
+                             core[len(low):], low))
+    return out
+
+
+def _opens_clause(words: list, i: int) -> bool:
+    """Does word `i` start a clause: the text's start, after a mark, or after an
+    "and"/"then" that does?"""
+    while i > 0:
+        if words[i - 1].trail:
+            return True
+        if words[i - 1].low not in _LIST_JOINERS:
+            return False
+        i -= 1
+    return True
+
+
+def _numbered_markers(words: list, family: str) -> "list[_Marker]":
+    """Every place that could be an item's number, in one family: "count" ("one",
+    "1.", "number one", "step 1"), "ordinal" ("first", "finally") or "letter"."""
+    out = []
+    n = len(words)
+    for i, w in enumerate(words):
+        clause = _opens_clause(words, i)
+        prev = words[i - 1].low if i else ""
+        last, value, labelled = i, None, False
+        if family == "count":
+            if w.low in _LIST_LABELS and not w.trail and i + 1 < n:
+                value = _small_number(words[i + 1].low)
+                last, labelled = i + 1, True
+            else:
+                value = _small_number(w.low)
+                if value and prev in _LIST_LABELS and not words[i - 1].trail:
+                    continue                 # that number belongs to its label
+        elif family == "ordinal":
+            value = _ORDINAL_WORDS.get(w.low)
+            if value is None and w.low in _LIST_FINALS:
+                value = _LIST_END
+            if value and not w.trail and i + 1 < n:
+                if words[i + 1].low == "thing" and words[i + 1].trail:
+                    last = i + 1             # "First thing, call the landlord."
+                elif (value == 1 and words[i + 1].low == "of" and i + 2 < n
+                      and words[i + 2].low == "all"):
+                    last = i + 2
+        elif len(w.text) == 1 and "A" <= w.text <= "H" and w.trail[:1] in (".", ")", ":", ","):
+            value = ord(w.text) - 64
+        if not value or last + 1 >= n:
+            continue
+        trail, nxt = words[last].trail, words[last + 1]
+        if trail and trail[0] not in ".,:;)":
+            continue
+        if trail:
+            if not clause:
+                # "We need 1. Ham and cheese, 2. Salt": the first may run on from the
+                # lead-in. "from you one, the lease" needs a "four things" besides.
+                if prev in _DETERMINERS | _NUMBERED_NOUNS | _BEFORE_A_NUMBER:
+                    continue
+                if labelled or value == 1 and trail[0] == "." and (
+                        nxt.text[:1].isupper() or words[last].low.isdigit()):
+                    force = 1
+                elif value == 1 and family == "count" and prev not in _NOT_AN_ITEM:
+                    force = 0
+                else:
+                    continue
+            elif trail[0] in ".):" and nxt.text[:1].isupper() and (
+                    labelled or words[last].low[:1].isdigit() or family == "letter"):
+                force = 3
+            else:
+                force = 3 if labelled else 2
+        else:
+            if prev in _DETERMINERS or prev in _BEFORE_A_NUMBER \
+                    or prev in _NUMBERED_NOUNS and nxt.low not in _ITEM_VERBS \
+                    or nxt.low in _NOT_AN_ITEM or nxt.low in _UNITS \
+                    or family == "letter" or value == _LIST_END:
+                continue
+            starts = nxt.low in _ITEM_STARTERS or (
+                nxt.low.endswith("ing") and len(nxt.low) > 5)
+            if labelled:
+                force = 2 if starts or nxt.text[:1].isupper() else 1 if clause else 0
+            elif starts:
+                force = 1
+            elif family == "count":
+                force = -1 if value > 1 and nxt.low.endswith("s") else 0
+            else:
+                continue
+        out.append(_Marker(value, w.start, nxt.start, force))
+    return out
+
+
+def _small_number(low: str) -> "int | None":
+    if low in _COUNT_WORDS:
+        return _COUNT_WORDS[low]
+    return int(low) if low.isdigit() and len(low) <= 2 and 0 < int(low) <= 20 else None
+
+
+def _misheard_markers(words: list, markers: "list[_Marker]") -> "list[_Marker]":
+    """"One fix the button to make it bigger three push it": in a list said without
+    pauses "two" is heard as "to" and "four" as "for". Where 1 and 3 are there, 2 is
+    not, and exactly one "to" could be it, it is."""
+    out = []
+    for number, sounds in ((2, ("to", "too")), (4, ("for",))):
+        if any(m.value == number for m in markers):
+            continue
+        before = [m for m in markers if m.value == number - 1 and m.force > 0]
+        after = [m for m in markers if m.value == number + 1 and m.force > 0]
+        if len(before) != 1 or len(after) != 1:
+            continue
+        maybe = [i for i, w in enumerate(words[:-1])
+                 if w.low in sounds and not w.trail
+                 and before[0].end < w.start < after[0].start
+                 and words[i + 1].low in _ITEM_STARTERS]
+        if len(maybe) == 1:
+            i = maybe[0]
+            out.append(_Marker(number, words[i].start, words[i + 1].start, 1))
+    return sorted(markers + out, key=lambda m: m.start)
+
+
+def _count_up(markers: "list[_Marker]") -> "list[_Marker]":
+    """The best run 1, 2, 3, ... among `markers`: each next number is the most
+    certain one before the count starts over ("1. Two buttons are missing. 2. The
+    menu": the "Two" is not item 2)."""
+    best: list = []
+    for a, first in enumerate(markers):
+        if first.value != 1:
+            continue
+        run, at = [first], a
+        while True:
+            want = run[-1].value + 1
+            pick = None
+            for k in range(at + 1, len(markers)):
+                m = markers[k]
+                if m.value == 1 and m.force >= max(1, first.force):
+                    break
+                if m.start <= run[-1].end:
+                    continue                 # an item needs at least a word
+                if m.start > run[-1].end + _ITEM_MAX_CHARS:
+                    break                    # "first" on page 1, "second" on page 3
+                if (m.value == want or (m.value == _LIST_END and len(run) >= 2)) and (
+                        pick is None or m.force > markers[pick].force):
+                    pick = k
+            if pick is None:
+                break
+            run.append(markers[pick])
+            at = pick
+            if markers[pick].value == _LIST_END:
+                break
+        if len(run) > len(best):
+            best = run
+    return best
+
+
+def _is_list(run: "list[_Marker]", text: str, family: str) -> bool:
+    """Enough evidence that `run` is a list you dictated? What counts besides the
+    markers is the sentence in front of it."""
+    lead = _last_sentence(text[:run[0].start]) if run else ""
+    if len(run) < 2:
+        return False
+    # "Table 1 the Smiths, table 2 the Halls": the word in front is what is numbered.
+    fronts = [text[:m.start].split()[-1:] for m in run]
+    if len(run) > 1 and fronts[0] and fronts[0] == fronts[1] and re.fullmatch(
+            r"[^\W\d_]+", fronts[0][0]) and fronts[0][0].lower() not in _LIST_JOINERS:
+        return False
+    weakest = min(m.force for m in run)
+    said = _COUNTED_RE.search(lead)
+    counted = bool(said)
+    if len(run) == 2:
+        return weakest >= 3 and family != "ordinal" or weakest >= 2 and counted
+    if weakest <= 0:           # "The agenda is 1 intro 2 budget review 3 hiring"
+        firsts = [text[m.end:].split()[0].lower().strip(".,;") for m in run]
+        counted_words = [w for w in firsts if w not in _ITEM_STARTERS]
+        if len(set(counted_words)) < len(counted_words):    # "1 bedroom, 2 bedroom"
+            return False
+        exact = said and _small_number(said["n"].lower()) in (None, len(run))
+        # Nobody counts "2 mint 3 peach": a number over one wants a plural.
+        return any(m.force >= 0 for m in run[1:]) and bool(exact or all(
+            m.force >= 0 for m in run) and not any(re.match(r"\S+[,;]", text[m.end:])
+                                                   for m in run) or re.search(r"(?:\b(?:is|are|do|following|include[sd]?)|:)$",
+                                         lead.rstrip(" ,"), re.IGNORECASE))
+    return True
+
+
+def _bullet_markers(text: str) -> "list[_Marker]":
+    out = []
+    for m in _BULLET_RE.finditer(text):
+        said = m.group().lower()
+        before = re.search(r"([^\W\d_][\w'’]*)[ \t]*$", text[:m.start()])
+        after = re.match(r"[ \t]*[.,:;]?[ \t]*(?=(\S+))", text[m.end():])
+        if not after or text[m.end():m.end() + 1] not in " .,:;" \
+                or (m.start() and text[m.start() - 1] not in " \t\n\"("):
+            continue                         # "bullets", "bulletproof", the last word
+        if before and before.group(1).lower() in _DETERMINERS | _NOT_AN_ITEM:
+            continue                         # "the bullet point feature", "in bullet points"
+        nxt = after.group(1).lower().strip(".,;:")
+        if after.group().strip() == "" and (
+                nxt in _NOT_AN_ITEM or "bullet" not in said or said == "bullet" and nxt in (
+                "hole", "holes", "train", "proof", "journal", "wound", "vest", "list", "lists")):
+            continue
+        out.append(_Marker(1, m.start(), m.end() + after.end(),
+                           3 if after.group().strip() or "point" in said else 2))
+    return out
+
+
+def _find_list(text: str) -> "tuple[str, list[str], list[str], str] | None":
+    """(text before, marks, items, text after) for the first spoken list in one
+    paragraph, or None."""
+    if not _LIST_HINT_RE.search(text):
+        return None
+    words = _list_words(text)
+    runs = []
+    for family in ("count", "ordinal", "letter"):
+        markers = _numbered_markers(words, family)
+        if family == "count":
+            markers = _misheard_markers(words, markers)
+        run = _count_up(markers)
+        if run and _is_list(run, text, family):
+            runs.append((run[0].start, -len(run), family, run))
+    bullets = _bullet_markers(text)
+    if len(bullets) >= 2 or bullets and bullets[0].start == 0 and bullets[0].force == 3:
+        runs.append((bullets[0].start, -len(bullets), "bullet", bullets))
+    for _start, _n, family, run in sorted(runs, key=lambda r: r[:2]):
+        ends = [m.start for m in run[1:]] + [len(text)]
+        items = [text[m.end:e].strip() for m, e in zip(run, ends)]
+        items[:-1] = [_JOINER_TAIL_RE.sub("", it) for it in items[:-1]]
+        items[-1], after = _split_last_item(items)
+        if family == "bullet":
+            for k, item in enumerate(items[:-1]):
+                parts = _split_sentences(item)
+                if len(parts) == 2 and len(parts[1].split()) < 4 and parts[1][-1] in ".:":
+                    items = [*items[:k], parts[0]]           # the next list's heading
+                    after = parts[1] + " " + text[run[k + 1].start:]
+                    break
+        if not all(re.search(r"\w", it) for it in items):
+            continue                         # "1, 2, 3, testing"
+        marks = ["- " if family == "bullet" else
+                 f"{chr(64 + n)}. " if family == "letter" else f"{n}. "
+                 for n in range(1, len(items) + 1)]
+        return text[:run[0].start], marks, items, after
+    return None
+
+
+# Cheap test first: almost every dictation has no list and stops here.
+_LIST_HINT_RE = re.compile(
+    r"\b(?:one|1|first(?:ly)?|1st|A(?=[.):,])|bullet|(?:next|new) (?:item|point))\b", re.IGNORECASE)
+_JOINER_TAIL_RE = re.compile(r"[\s,;]*(?:\b(?:and|or)(?:\s+then)?|\bthen)?[\s,;]*$", re.IGNORECASE)
+
+
+def _last_sentence(text: str) -> str:
+    parts = _split_sentences(text.strip())
+    return parts[-1] if parts else ""
+
+
+def _split_last_item(items: "list[str]") -> "tuple[str, str]":
+    """Where the last item ends. Its first sentence, when every other item is one
+    sentence; otherwise it runs on until a sentence that talks about the list."""
+    parts = _split_sentences(items[-1])
+    longest = max((len(_split_sentences(it)) for it in items[:-1]), default=1)
+    keep = 1
+    while keep < min(longest, len(parts)) and not _AFTER_LIST_RE.match(parts[keep]):
+        keep += 1
+    return " ".join(parts[:keep]), " ".join(parts[keep:])
+
+
+def _list_lines(marks: "list[str]", items: "list[str]") -> "list[str]":
+    """The items as lines: a capital first, and no period behind a single phrase.
+    One item of several sentences needs its period, and then all of them get one."""
+    several = any(len(_split_sentences(it)) > 1 for it in items)
+    out = []
+    for mark, item in zip(marks, items):
+        item = _capitalized(item.strip().rstrip(",;: "))
+        if several:
+            if item[-1:] not in ".!?…\"”":
+                item += "."
+        elif item.endswith(".") and not item.endswith("..") \
+                and not re.search(r"\b(?:[ap]\.m|[a-z]\.[a-z]|etc|inc|jr|sr)\.$", item, re.IGNORECASE):
+            item = item[:-1]
+        out.append(mark + item)
+    return out
+
+
+def _lead_in(text: str) -> str:
+    """The text in front of a list, ending in a colon when it announces it."""
+    text = text.rstrip()
+    lead = _last_sentence(text)
+    if not lead or _LEAD_FILLER_RE.fullmatch(lead):
+        return text[:len(text) - len(lead)].rstrip()     # "So first, ..." needs no "So:"
+    if lead[-1] in "!?…:" or lead.endswith(".."):
+        return text
+    if lead[-1] == "." and not (_ANNOUNCE_RE.search(lead) or _COUNTED_RE.search(lead)):
+        return text
+    return _JOINER_TAIL_RE.sub("", text.rstrip(".,;-–— ")) + ":"
+
+
+# --- a comma run behind "Here's the list:" -----------------------------------
+_COMMA_LEAD_RE = re.compile(
+    r"(?:\b(?:list|here(?:'s| is) [^.:,]*\blist\b[^.:,]*|the following\b[^.:,]*|here are\b[^.:,]*|here's what\b[^.:,]*|things to \w+|"
+    r"to ?-?do(?: today| tomorrow| this week)?))\s*(?P<mark>[:.,])\s+", re.IGNORECASE)
+_CLAUSE_START_RE = re.compile(
+    r"(?:i|we|you|he|she|it|they|there|that|this|if|but|so|because|which|who|i'm|we're|"
+    r"it's|he's|she's|they're|you're|i'll|we'll|i've|we've|since|when|while|as|not|then)\b",
+    re.IGNORECASE)
+
+
+def _find_comma_list(text: str) -> "tuple[str, list[str], list[str], str] | None":
+    """"Shopping list: milk, eggs, and bread." as bullets. Only behind a short
+    lead-in that names a list, with three or more short items."""
+    for m in _COMMA_LEAD_RE.finditer(text):
+        lead = _last_sentence(text[:m.start("mark")])
+        if len(lead.split()) > (16 if m["mark"] == ":" else 9) or lead.lower().startswith(("can ", "could ", "would ", "is ")):
+            continue
+        if m["mark"] == "," and not re.fullmatch(
+                r"(?:\w+[ -]){0,2}(?:list|to ?-?do(?: \w+)?)|here(?:'s| are) .*|"
+                r".*\b(?:bullet(?:ed)?|numbered) list", lead, re.IGNORECASE):
+            continue
+        body = _split_sentences(text[m.end():])
+        if not body or body[0][-1:] in "?!" or ";" in body[0] or ":" in body[0]:
+            continue
+        items = [p.strip() for p in re.split(r",\s+(?:(?:and|or)\s+)?|\s+(?:and|or)\s+(?=[^,]*$)",
+                                             body[0].rstrip("."))]
+        if len(items) < 3 or not all(items) or max(len(i.split()) for i in items) > 9 \
+                or sum(len(i.split()) for i in items) > 6 * len(items) \
+                or any(_CLAUSE_START_RE.match(i) for i in items):
+            continue
+        return text[:m.end()], ["- "] * len(items), items, " ".join(body[1:])
+    return None
+
+
+# --- paragraphs ---------------------------------------------------------------
+_PARAGRAPH_MIN_WORDS = 60
+_TOPIC_CUES = (
+    (3.2, re.compile(r"(?:(?:so|and|but|okay|ok|now),? )?(?:anyways?|on another note|by the way|"
+                     r"moving on|switching gears|separately|(?:the|one|another) (?:other|next|last|"
+                     r"second|third|final) (?:thing|point|issue|question|topic)|another thing|"
+                     r"one more thing|one thing i|next up|as for|other than that|"
+                     r"in other news|regarding|speaking of|last thing)\b", re.IGNORECASE)),
+    (1.7, re.compile(r"(?:also|and also|second(?:ly)?,|third(?:ly)?,|finally|lastly|overall|in the "
+                     r"meantime|meanwhile|now,|okay|ok|alright|all right|that said|for the|"
+                     r"in terms of|and then i (?:want|need)|then i (?:want|need)|next,)(?!\w)",
+                     re.IGNORECASE)),
+    (0.8, re.compile(r"(?:let me know|however|what i|i also|can you|could you|please|"
+                     r"i (?:still |really |just )?(?:want|need))\b",
+                     re.IGNORECASE)),
+)
+_LEANING_RE = re.compile(
+    r"(?:it|its|it's|that|that's|this|these|those|they|they're|he|he's|she|she's|"
+    r"which|because|but|or|and|then|otherwise|like|if so|not|just|same|either|neither|both|"
+    r"yes|no|yeah|exactly|for example|for instance)\b", re.IGNORECASE)
+
+
+def _paragraphs(text: str, pauses=()) -> "list[str]":
+    """One long stretch of prose as paragraphs. Every way to cut it at sentence ends
+    is priced, and the cheapest wins: paragraphs of 25 to 65 words, a break where the
+    topic changes ("Anyway, ...") or you paused, none before a sentence that leans
+    on the last one ("It also ...")."""
+    parts = _split_sentences(text)
+    sizes = [len(p.split()) for p in parts]
+    n = len(parts)
+    if n < 4 or sum(sizes) < _PARAGRAPH_MIN_WORDS:
+        return [text]
+    price = [0.0] * n                    # of a break in front of sentence k
+    for k in range(1, n):
+        cue = next((s for s, rx in _TOPIC_CUES if rx.match(parts[k])), 0.0)
+        price[k] = 1.0 - cue
+        if cue < 1:                      # nothing that surely opens a new topic
+            price[k] += 0 if cue else 0.5
+            if _LEANING_RE.match(parts[k]):
+                price[k] += 1.6
+            elif _POINTS_BACK_RE.search(parts[k]) or _shares_a_word(parts[k - 1], parts[k]):
+                price[k] += 0.9
+        if _paused_before(parts[k - 1], parts[k], pauses):
+            price[k] -= 1.3
+        if parts[k - 1][-1] in "?:":
+            price[k] += 0.6              # a question and what follows it belong together
+    best = [0.0] + [math.inf] * n
+    cut = [0] * (n + 1)
+    for end in range(1, n + 1):
+        words = 0
+        for start in range(end - 1, -1, -1):
+            words += sizes[start]
+            count = end - start
+            cost = best[start] + max(0, 25 - words, (words - 65) * 0.6) ** 2 / 200 + max(
+                0, count - 5) * 0.5
+            if count == 1 and words < 30:
+                cost += 2.4              # no orphans
+            if start:
+                cost += price[start]
+            if cost < best[end]:
+                best[end], cut[end] = cost, start
+            if words > 260:
+                break
+    out, end = [], n
+    while end:
+        out.append(" ".join(parts[cut[end]:end]))
+        end = cut[end]
+    return out[::-1]
+
+
+_POINTS_BACK_RE = re.compile(
+    r"^(?:\W*\w+\b){1,4}? (?:that|it|this|they|them|those|these|he|she|him|her)\b", re.IGNORECASE)
+
+
+def _shares_a_word(left: str, right: str) -> bool:
+    def content(s):
+        return {w[:5] for w in _plain_words(s) if len(w) > 3
+                and (w in ("want", "need") or w not in _STYLE_STOPWORDS)}
+    return bool(content(left) & content(right))
+
+
+def _paused_before(left: str, right: str, pauses) -> bool:
+    if not pauses:
+        return False
+    key = (_plain_words(left)[-1:], _plain_words(right)[:2])
+    return any(key == (list(a), list(b)) for a, b in pauses)
+
+
+def _plain_words(s: str) -> "list[str]":
+    return re.findall(r"[^\W_]+", s.lower())
+
+
+# --- email shape ----------------------------------------------------------------
+_NAME = r"(?:(?:Mr|Mrs|Ms|Dr|Prof)\.? )?[A-Z][\w'’\-]+(?: [A-Z][\w'’\-]+){0,2}"
+_GREETING_RE = re.compile(
+    r"(?P<hi>(?:Hi|Hello|Hey|Dear|Good (?:morning|afternoon|evening)))"
+    r"(?:(?P<mark>[,.]?) (?P<who>(?:there|all|team|everyone|everybody|guys|folks|both|"
+    r"(?i:sir or madam)|(?<=Dear )[a-z]+(?: [a-z]+)?)|" + _NAME + r"(?:(?:,| and|, and) " + _NAME + r")?))"
+    r"(?P<end>[,.!:]| [-–—]) +(?=\S)")
+_SIGN_OFF_RE = re.compile(
+    r"(?:(?<=[.!?] )|(?<=[.!?]))(?P<bye>(?:(?:Many )?[Tt]hanks(?: again| so much| a lot| in advance)?|"
+    r"Thank you(?: so much| very much| again)?|(?:All the |All my )?[Bb]est(?: regards| wishes)?|"
+    r"(?:Kind|Warm|Best) regards|Regards|Cheers|Sincerely|Yours (?:truly|sincerely)|"
+    r"Talk soon|Take care|Respectfully|Looking forward to it|(?:Lots of |With )?[Ll]ove))"
+    r"(?:[,.!]? (?P<name>" + _NAME + r"))?[.!]?\s*$")
+_NOT_A_NAME = frozenset(
+    "i i'm i'll i've i'd thanks thank yes no okay ok sorry just please can could what when where "
+    "why how did do is are the this that here there it we you so and but let good great sounds "
+    "sure quick happy hope hey hi hello monday tuesday wednesday thursday friday saturday "
+    "sunday".split())
+
+
+def _email_parts(text: str, mail: bool) -> "tuple[str, str, str] | None":
+    """(greeting, body, sign-off) when `text` is an email you dictated: a greeting
+    at the start and a sign-off with your name at the end. In a mail app one of the
+    two is enough."""
+    hi = _GREETING_RE.match(text)
+    if hi and any(w.lower() in _NOT_A_NAME for w in hi["who"].split()[:1]) \
+            and hi["who"] not in ("there",):
+        hi = None
+    bye = _SIGN_OFF_RE.search(text)
+    if bye and bye["name"] and (bye["name"].split()[0].lower() in _NOT_A_NAME
+                                or hi and bye["name"] == hi["who"]):
+        bye = None                           # "Thanks, John." said TO John
+    if not (hi and bye and bye["name"]) and not (mail and hi):
+        return None
+    body = text[hi.end():bye.start() if bye else len(text)].strip()
+    if not body or not mail and len(_split_sentences(body)) < 2:
+        return None
+    top = f"{hi['hi']} {hi['who']}" + ("!" if hi["end"] == "!" else ",")
+    end = ""
+    if bye:
+        end = bye["bye"] + (",\n" + bye["name"] if bye["name"] else text[bye.end("bye"):].strip())
+    return top, _capitalized(body), end
+
+
+# --- spoken corrections ("Tuesday, no wait, Wednesday") -------------------------
+# "wait 20 minutes" and "make it 2026" are instructions; "wait, 20" and "no, make it 20"
+# take something back.
+_CUE = (r"(?:(?:oh|uh|um|well|(?:(?<=no )|(?<=no, ))wait|wait(?=,| no\b)|no|sorry|actually|"
+        r"i mean|or rather|(?:let's )?make that|(?:(?<=actually )|(?<=no )|(?<=no, )|(?<=sorry, ))"
+        r"make it|scratch that|correction)[,.]? +)+")
+_DAY = r"(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day(?: (?:morning|afternoon|evening|night))?"
+_MONTH = (r"(?:January|February|March|April|May|June|July|August|September|October|"
+          r"November|December)(?: \d{1,2}(?:st|nd|rd|th)?)?")
+_SAID_NUMBER = (r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+                r"(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty"
+                r"(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?)"
+                r"(?: (?:hundred|thousand|million|thirty|fifteen|forty-five))?")
+_AMOUNT = (r"(?:[$€£]?\d+(?:,\d{3})*(?:[.:]\d+)?(?:[KMB]\b|%|st\b|nd\b|rd\b|th\b)?|" + _SAID_NUMBER + r")"
+           r"(?: ?[ap]\.?m\b\.?)?")
+_CORRECTION_RES = tuple(
+    (kind, re.compile(
+        r"(?P<prep>\b[^\W\d_]+ )?(?P<old>(?<![\w$€£.:,])" + what + r")(?P<unit> [^\W\d_]+)?"
+        r"(?P<gap>,|\.|\.\.\.|…| -| –|—)? +(?P<cue>" + _CUE + r")"
+        r"(?P<again>(?:on|at|by|in|for|to|from|until|till|around|about|before|after|the|next|this) |"
+        r"(?P=prep))?(?P<new>" + what + r")(?![\w:%])(?P<same>(?P=unit)\b)?(?P<shut>,?)",
+        re.IGNORECASE))
+    for kind, what in (("day", _DAY), ("month", _MONTH), ("amount", _AMOUNT)))
+_NAME_FIX_RE = re.compile(
+    r"(?<=[a-z,] )(?P<old>[A-Z][a-z'’\-]+), (?P<cue>(?i:" + _CUE.replace("actually", "actually,") +
+    r"))(?P<new>[A-Z][a-z'’\-]+)(?P<shut>,|(?=[.?!]|$))")
+_PREPOSITIONS = frozenset(
+    "on at by in for to from until till around about before after the next this".split())
+_STRONG_CUE_RE = re.compile(r"wait|sorry|i mean|rather|make (?:that|it)|scratch|correction", re.IGNORECASE)
+_CARRY_ON_RE = re.compile(
+    r"\s*(?:$|[.,?!;:]|(?:at|on|in|for|to|and|or|with|from|by|before|after|until|per|each|"
+    r"because|so|if|when|instead|then|total|dollars|percent|bucks|o'clock)\b)", re.IGNORECASE)
+_CARRY_ON_NOUN_RE = re.compile(          # "4, sorry, 5 people at 7"
+    r"\s(?!(?:is|was|are|were|has|have|had|will|would|can|too|also|either|as|of)\b)"
+    r"[^\W\d_]+(?:[.,?!]|$|\s(?:at|on|in|for|from|to|with|by|and|left)\b)", re.IGNORECASE)
+_OF_RE = re.compile(r"\s*of\b", re.IGNORECASE)
+_JOINS_ON_RE = re.compile(r"\s*(?:at|on|in|of|for|to|with|from|by|before|after|until|that|and|if)\b")
+_NEGATED_RE = re.compile(r"\b(?:not|never|no|isn't|wasn't|aren't|don't|doesn't|didn't|won't|can't)\b"
+                         r"[^.?!]*$", re.IGNORECASE)
+# "I think we should, I think we should go". Nothing ends in "the" or "to"; "whatever it
+# was, it was loud" does end in "was", so those count only where a clause starts.
+_FALSE_START_RE = re.compile(
+    r"(?:(?P<open>(?:^|[.?!,;:\n] )(?:(?:so|and|but|okay|well|yeah|like),? )?)(?P<said>(?:[^\W\d_]"
+    r"[\w'’]* ){1,5}(?:is|was|are|were|should|would|could|can|will|have|had|has|that|if|in|on|for|"
+    r"with|of|we|i|i'm|it's|gonna|wanna))(?:,|\.\.\.|…|—| -)? (?P=said)|"
+    r"\b(?P<any>(?:[^\W\d_][\w'’]* ){1,5}(?:to|the|a|an|my|your|our))(?:,|\.\.\.|…|—| -)? (?P=any)|"
+    r"\b(?P<word>the|a|an|my|your|our|to|we|i|he|she|they)(?:,|\.\.\.|…|—| -)? (?P=word))"
+    r"\b(?=\s\w)", re.IGNORECASE)
+
+
+def _drop_false_starts(text: str) -> str:
+    return _FALSE_START_RE.sub(
+        lambda m: (m["open"] or "") + (m["said"] or m["any"] or m["word"]), text)
+
+
+def _resolve_corrections(text: str) -> str:
+    """Keep only what you landed on: "at 2, actually 3" -> "at 3". Only where both
+    sides are the same kind of thing (two days, two amounts, two names), so "I don't
+    think it's Tuesday, I mean it could be" stays as you said it."""
+    if not _CUE_HINT_RE.search(text):
+        return _drop_false_starts(text)
+
+    def fix(kind):
+        def one(m):
+            before = text_now[:m.start()]
+            strong = bool(_STRONG_CUE_RE.search(m["cue"]))
+            unit, same = m["unit"] or "", m["same"] or ""
+            rest = m.string[m.end("same" if same else "new"):]
+            if m["gap"] is None and not strong or _NEGATED_RE.search(
+                    _last_clause(before + (m["prep"] or ""))):
+                return m.group()
+            if m["old"].lower() == m["new"].lower() or re.search(
+                    r"\b(?:say|said|says) $", before + (m["prep"] or ""), re.IGNORECASE):
+                return m.group()         # "When I say 10, I mean 10."
+            if unit and not same and not (strong and re.match(r"\s*(?:$|[.,?!])", rest)):
+                return m.group()         # "We met at 2 yesterday, no, 3 people came."
+            if not (_CARRY_ON_RE.match(rest) or kind == "amount" and m["gap"] != "."
+                    and _CARRY_ON_NOUN_RE.match(rest)
+                    or _OF_RE.match(rest) and re.search(r"(?:%|st|nd|rd|th)$", m["new"])):
+                # "Monday, sorry, Tuesday is a holiday", "at 2, actually 3 people came",
+                # "a good one, actually one of the best"
+                return m.group()
+            old, new = m["old"], m["new"]
+            if kind == "amount":
+                if old[0] in "$€£" and new[0].isdigit() and "%" not in new:
+                    new = old[0] + new
+                half = re.search(r" ?[ap]\.?m\b\.?$", old, re.IGNORECASE)
+                if half and not re.search(r"[ap]\.?m\b\.?$", new, re.IGNORECASE):
+                    new += half.group()
+            again, prep = m["again"] or "", m["prep"] or ""
+            if again and prep.lower() == again.lower():
+                again = ""
+            elif again and prep.lower().strip() in _PREPOSITIONS and \
+                    again.lower().strip() not in ("the", "next", "this"):
+                prep = ""
+            shut = "" if m["gap"] and _JOINS_ON_RE.match(m.string[m.end():]) else m["shut"]
+            return prep + again + new + unit + shut
+        return one
+
+    for kind, rx in _CORRECTION_RES:
+        for _ in range(2):                   # "Tuesday, no, Wednesday, no, Thursday"
+            text_now = text
+            text = rx.sub(fix(kind), text)
+            if text == text_now:
+                break
+
+    def name(m):
+        if {m["old"].lower(), m["new"].lower()} & _NOT_A_NAME \
+                or _NEGATED_RE.search(_last_clause(m.string[:m.start()])):
+            return m.group()
+        return m["new"] + ("" if _JOINS_ON_RE.match(m.string[m.end():]) else m["shut"])
+    text = _NAME_FIX_RE.sub(name, text)
+    return _drop_false_starts(text)
+
+
+_CUE_HINT_RE = re.compile(r"\b(?:no|wait|sorry|i mean|actually|rather|make (?:that|it)|scratch|"
+                          r"correction)\b", re.IGNORECASE)
+
+
+def _last_clause(s: str) -> str:
+    return re.split(r"[.?!\n]", s)[-1]
+
+
+# --- "dash milk, dash eggs" -------------------------------------------------------
+def _spoken_dashes(text: str) -> str:
+    """"Dash" before every item is a bullet. Must run before spoken punctuation turns
+    each one into " - "."""
+    if not re.match(r"dash\b", text, re.IGNORECASE) or len(_DASH_RE.findall(text)) < 2:
+        return text
+    return _DASH_RE.sub("bullet", text)
+
+
+_DASH_RE = re.compile(r"(?<!the )(?<!a )\bdash\b(?! (?:of|over|to|out|off)\b)", re.IGNORECASE)
+
+
+# --- all of it ------------------------------------------------------------------
+def _lay_out(text: str, *, mail: bool = False) -> str:
+    """The same words with lists as lines and an email in its shape. Line breaks you
+    dictated stay where you put them. (Paragraphs come later: _add_paragraphs.)"""
+    if "\n" in text:
+        lines = [_capitalized(line) for line in text.split("\n")]
+        said = [line for line in lines if line.strip()]
+        # "Milk, new line, eggs, new line, bread." The last line is a fragment too.
+        if len(said) > 2 and lines[-1].endswith(".") and all(
+                len(line.split()) < 7 for line in said) and not any(
+                line[-1] in ".,;:!?" for line in said[:-1]):
+            lines[-1] = lines[-1].rstrip(".")
+        return "\n".join(_lay_out_lists(line) if line.strip() else line for line in lines)
+    email = _email_parts(text, mail)
+    if email:
+        top, body, end = email
+        return "\n\n".join(p for p in (top, _lay_out_lists(body), end) if p)
+    return _lay_out_lists(text)
+
+
+def _lay_out_lists(text: str) -> str:
+    found = _find_list(text) or _find_comma_list(text)
+    if not found:
+        return text
+    before, marks, items, after = found
+    lead = _lead_in(before)
+    out = "\n".join(([lead] if lead else []) + _list_lines(marks, items))
+    return out + "\n\n" + _lay_out_lists(_capitalized(after)) if after else out
+
+
+def _add_paragraphs(text: str, pauses=()) -> str:
+    """Break every long line that is not a list item into paragraphs. Behind the
+    repair model, not in front of it: given a text with blank lines, that model
+    joins them up again and takes five times as long."""
+    return "\n".join(line if _LAYOUT_MARK_RE.match(line)
+                     else "\n\n".join(_paragraphs(line, pauses))
+                     for line in text.split("\n"))
+
+
+# ---------------------------------------------------------------------------
+# Numbers, English: "twenty-five dollars and fifty cents" -> "$25.50".
+# ---------------------------------------------------------------------------
+# Parakeet writes digits by itself, but for some voices it leaves a whole
+# sentence's numbers as words, and it writes times with a dot ("3.30 p.m.").
+# A wrong number is worse than a spelled-out one, so whatever can be read two
+# ways ("twelve fifty": a price or a time?) stays exactly as it came, and so
+# does a number under ten in prose. Own tables, because _NUM_UNITS also holds
+# the Spanish words and "once" is not 11 here.
+_EN_SCALE = {"hundred": 100, "thousand": 1_000, "million": 10**6, "billion": 10**9}
+_EN_VAL = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
+    "fifteen sixteen seventeen eighteen nineteen".split())} | {"oh": 0} | _EN_SCALE
+_EN_VAL.update(zip("twenty thirty forty fifty sixty seventy eighty ninety".split(), range(20, 100, 10)))
+_EN_ORD = {w: i for i, w in enumerate(
+    "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth "
+    "fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth twentieth".split(), 1)}
+_EN_ORD["thirtieth"] = 30
+_EN_MONTH = ("(?:January|February|March|April|May|June|July|August|September|October|November|"
+             "December)")
+_EN_MONTHS = frozenset(re.findall(r"[a-z]+", _EN_MONTH.lower()))
+
+# Cheap way out: no digit and no word that starts like a number, nothing to do.
+_EN_ANY_RE = re.compile(r"\d|\b(?:one|two|thr|thi|ten|twe|fou|for|fi[frv]|si|se[vc]|eig|ele|nin|zer)")
+_EN_W = r"(?:" + "|".join(sorted(_EN_VAL, key=len, reverse=True)) + r")\b"
+_EN_NEW_HUNDRED = rf"[ \t]+{_EN_W}(?:[ \t-]{_EN_W})?[ \t]+hundred"
+# One spoken run. "and" belongs to it only after a scale ("two hundred and five"),
+# and not when a new hundred follows ("between one hundred and two hundred").
+_EN_RUN = (rf"(?:\d+[ \t-]){{0,4}}{_EN_W}(?:(?:-|(?:(?<=and|ion)[ \t]+and|(?<=red)[ \t]+and"
+           rf"(?!{_EN_NEW_HUNDRED}))[ \t]+|[ \t]+point[ \t]+|[ \t]+)(?:{_EN_W}|\d+\b))*")
+# Runs joined by "to", "or", ... are decided together: "10 to 15%", but "nine or
+# ten people" and "nine to five" keep both words. "eight by ten" is such a pair,
+# "twelve by eight thirty" is not.
+_EN_CHAIN_RE = re.compile(
+    rf"(?<![\w$€£#@/\\.,:'’&+=-]){_EN_RUN}(?:[ \t]+(?:to|or|and|in|past|out[ \t]of|"
+    rf"by(?=[ \t]+{_EN_W}(?![ \t-]+{_EN_W})))[ \t]+{_EN_RUN})*")
+_EN_JOIN_RE = re.compile(
+    r"[ \t]+(to|or|in|past|out[ \t]of|by|(?<!red[ \t])(?<!and[ \t])(?<!ion[ \t])and|"
+    rf"(?<=red[ \t])and(?={_EN_NEW_HUNDRED}))[ \t]+")
+_EN_SENT_RE = re.compile(r"[.!?…][ \t]|\n")
+
+# What follows a run and decides how it is written.
+_EN_GLUED_RE = re.compile(r"[\w'’@/\\&+=-]|[.,:]\w")            # "ten-minute", "two.txt"
+_EN_PCT_RE = re.compile(r"([ \t]+and[ \t]+a[ \t]+half)?[ \t]+percent\b")
+_EN_USD_RE = re.compile(rf"([ \t]+dollars?\b)(?:,?(?:[ \t]+and)?[ \t]+({_EN_W}(?:[ \t-]{_EN_W})?)"
+                        r"[ \t]+cents?\b)?")
+_EN_K_RE = re.compile(r"[ \t]+k\b")
+# Also when am/pm comes after the second time; never the verb ("which one am I").
+_EN_AMPM_RE = re.compile(
+    rf"(?:[ \t]+(?:to|and|or|until)[ \t]+(?:\d\d?(?:\.\d\d)?|{_EN_W}(?:[ \t-]{_EN_W}){{0,2}}))?"
+    r"[ \t]?(?:[ap]\.[ \t]?m\b|pm\b|am\b(?![ \t]+i\b))")
+# "twenty first", "thirty second ad", "twenty something", "ten and a half": not a
+# plain number.
+_EN_ODD_RE = re.compile(
+    r"[ \t-]+(?:first|second|third|(?:four|fif|six|seven|eigh|nin|ten|eleven|twelf|\w{3,5}teen|"
+    r"\w{3,5}tie|hundred|thousand|million|billion)th|something|some|odd|"
+    r"and[ \t]+an?[ \t]+(?:half|quarter|third)|(?:hundred|thousand|million)s)\b")
+# A small number after "step", "page" ... is its label only if the phrase ends
+# there or goes on like this; "figure one out" and "room two people share" do not,
+# nor does "the option one has" or "on this page two are missing".
+_EN_END_RE = re.compile(
+    r"[ \t]*(?:$|[\n.,;:!?…)\"”]|(?:is|was|are|has|had|will|should|would|could|can|does|did|says?|"
+    r"shows?|needs?|looks?|and|or|but|so|then|if|when|where|because|which|that|the|in|on|for|from|"
+    r"with|before|after|again|now|today|tomorrow|please|we|you|i|it|they|not|first|instead|too)\b)")
+_EN_THE = frozenset(
+    "the a an any some every each this that what which only no next last same such".split())
+_EN_LABELS = frozenset("""
+    step page room version option exit chapter section item figure table level phase part gate
+    platform line unit suite apartment building channel episode season volume act scene lesson
+    exercise slide appendix paragraph route highway interstate terminal tier stage round revision
+""".split())
+_EN_DAY_RE = re.compile(
+    rf"\b({_EN_MONTH}[ \t]+)(?:(twenty|thirty)[ \t-]+)?({'|'.join(_EN_ORD)})\b(?![-'’]|[ \t]+"
+    r"(?:quarter|half|party|place|class|week|time|draft|round|floor)\b|"
+    rf"[ \t]*(?:,|and|or|to|through)[ \t]+(?:the[ \t]+)?(?:{'|'.join(_EN_ORD)})\b)"
+    r"([ \t]+(?=(?:nineteen|twenty)[ \t]))?")
+_EN_DATE_RE = re.compile(rf"\b{_EN_MONTH.lower()}[ \t]+(?:\d\d?|{_EN_W}(?:[ \t-]{_EN_W})?),[ \t]+$")
+_EN_YEAR_CUES = _EN_MONTHS | frozenset(
+    "in since by during until before after from year early late spring summer fall winter".split())
+_EN_MARKER_RE = re.compile(r"(?:^|[,;:])[ \t]*$")
+_EN_COUNT_RE = re.compile(rf"\b{_EN_W},[ \t]+(?:(?:and|or)[ \t]+)?{_EN_W}")
+
+# Is it a time of day? Asked for "4.30" and for "four thirty" alike.
+_EN_AT_RE = re.compile(r"\b(?:at|by|until|till|before|after|around|from|since|"
+                       r"(?:call|meeting|appointment|flight|train|lunch|dinner|breakfast|"
+                       r"reservation|class|session|slot|standup)(?:[ \t]+(?:back|up))?[ \t]+to)[ \t]+"
+                       r"(?:(?:about|around|exactly|roughly|like)[ \t]+)?$")
+_EN_LEAD_RE = re.compile(r"(?:^[ \t]*|[,;:][ \t]+|\b(?:the|an?|my|our|your|his|her|their|is|it's|that's|"
+                         r"be|for|do|say|about|me|you|us|to|and|or|make|maybe|like)[ \t]+)$")
+_EN_WHEN_RE = re.compile(
+    r"[ \t]+(?:tomorrow|tonight|sharp|(?:this|in[ \t]the)[ \t](?:morning|afternoon|evening)|"
+    r"(?:on[ \t])?(?:mon|tues|wednes|thurs|fri|satur|sun)day|train|flight|bus|ferry|meeting|"
+    r"call|show|appointment|class|game|movie|session|slot|shift|reservation|standup)\b")
+_EN_RATE_RE = re.compile(
+    r"(?:[ \t]+(?:to|or)[ \t]+\d+(?:\.\d+)?)?[ \t]*(?:%|(?:percent|per|times|x|each(?![ \t]+\w)|apiece|"
+    r"hundred|thousand|[mb]illion|(?:dollar|euro|pound|cent|point|mile|(?:kilo|centi)?meter|kilo|gram|"
+    r"ounce|ton|liter|gallon|degree|second|minute|hour|day|week|month|year|star)s?|bucks|people|men|"
+    r"women|feet|foot|inch(?:es)?|[kcm]?m|k?g|[gm]b|mph|average|an?[ \t](?:gallon|pound|share|piece|unit|"
+    r"barrel|liter|kilo|ounce|yard|foot|month|week|year|day|night|hour|minute|mile|person|bottle|box|"
+    r"pack|ton))\b)|[ \t]+to[ \t]+\d+(?:,\d|\.[6-9]\d|\.\d\b)")
+_EN_NOT_TIME_RE = re.compile(
+    r"\b(?:gr[eo]w|grown|rose|risen|fell|fallen|up|down|went|(?:increas|decreas|improv|rais)ed|"
+    r"dropped|jumped|gained|climbed|cut)(?:[ \t]+\w+ly)?[ \t]+(?:by|from)[ \t]+$|\b(?:average|"
+    r"rates?|scored?|gpa|ratio|pric\w+|costs?|stocks?|shares|trad(?:ed|ing)|s(?:old|ells?|elling)|"
+    r"paid|versions?|python|rating|yields?|mortgage|inflation|magnitude|gas)\b")
+_EN_DOT_RE = re.compile(r"(?<![\w$€£#@.,:/\\-])(0?[1-9]|1\d|2[0-3])\.([0-5]\d)"
+                        r"(?=[ap]\.?m\b|\W|$)(?![%/:\\-]|[.,]\w)")
+_EN_THEN_RE = re.compile(r"[ \t]+(?:to|or|and)[ \t]+")
+
+# "609-555-0184-89 Maple Lane": the house number ran into the phone number.
+_EN_PHONE_RE = re.compile(r"(?<![\w$.,:/\\+-])(?:(\d{3})-(\d{3})-(\d{4})-?(\d{1,5})(?=[ \t]+[A-Z][a-z])|"
+                          r"([2-9]\d\d)([2-9]\d\d)(\d{4})(?![\w%/@-]|[.,]\d))")
+_EN_PHONE_CUE_RE = re.compile(r"\b(?:call|text|phone|number|cell|reach|fax|mobile|dial)\b")
+_EN_NOT_PHONE_RE = re.compile(r"\b(?:order|tracking|account|invoice|case|serial|reference|routing|"
+                              r"confirmation|ticket|policy|member|id|code)\b")
+_EN_CODE_CUE_RE = re.compile(
+    r"\b(?:issue|number|room|code|pin|zip|passcode|password|extension|ticket|order|account|flight|"
+    r"id|suite|apartment|bug|invoice|case|serial)(?:[ \t]+(?:number|code|is|was)){0,2}:?[ \t]+$")
+
+
+def _en_back(text: str, s: int) -> str:
+    """The few words before `s` in the same sentence, lowercase."""
+    return _EN_SENT_RE.split(text[max(0, s - 60):s].lower())[-1]
+
+
+def _en_is_time(low: str, s: int, e: int) -> bool:
+    back = _en_back(low, s)
+    return bool(_EN_AMPM_RE.match(low, e) or not _EN_RATE_RE.match(low, e)
+                and not _EN_NOT_TIME_RE.search(back) and (
+                    _EN_AT_RE.search(back) or _EN_WHEN_RE.match(low, e) and _EN_LEAD_RE.search(back)))
+
+
+def _en_values(words: "list[str]") -> "list[int]":
+    """The numbers in a run: "three forty five" -> [3, 45]. Empty when it starts
+    with a bare scale ("hundred people") or the scales do not add up."""
+    out, total, cur, room, top = [], 0, -1, 0, 10**12     # room: what may still be added
+    for w in words:
+        v = int(w) if w.isdigit() else _EN_VAL[w]
+        if w == "hundred" and 0 < cur < 100:
+            cur, room = cur * 100, 100
+        elif w in _EN_SCALE:
+            if w == "hundred" or cur <= 0 or v >= top:
+                return []
+            total, cur, room, top = total + cur * v, 0, 1000, v
+        elif 0 < v < room and not w.isdigit():
+            cur, room = cur + v, 10 if v >= 20 else 0
+        else:
+            out += [total + cur] if cur >= 0 else []
+            total, cur, room, top = 0, v, 10 if v >= 20 and not w.isdigit() else 0, 10**12
+    return out + [total + cur] if words else []
+
+
+def _en_pair(v: "list[int]") -> "tuple[int, int] | None":
+    """[3, 45] and [3, 0, 5] ("three oh five") as hour+minute or century+year."""
+    if len(v) == 3 and v[1] == 0 and 0 < v[2] < 10:
+        return v[0], v[2]
+    return (v[0], v[1]) if len(v) == 2 and 10 <= v[1] < 100 else None
+
+
+def _en_quantity(v: int) -> str:
+    for word in ("billion", "million"):
+        if v % _EN_SCALE[word] == 0 and 0 < v // _EN_SCALE[word] < 1000:
+            return f"{v // _EN_SCALE[word]} {word}"
+    return f"{v:,}"
+
+
+def _en_decimal(words: "list[str]") -> "tuple[str, str]":
+    """"two point three million" -> ("2.3", " million"); "version two point one
+    point four" -> ("2.1.4", ""). Empty strings when it is not a decimal."""
+    scale = words[-1] if words[-1] in ("thousand", "million", "billion") else ""
+    parts = [p.split() for p in " ".join(words[:-1] if scale else words).split("point")]
+    vals = [_en_values(p) for p in parts]
+    if not all(vals) or len(vals[0]) > 1 or any(len(v) > 1 and max(v) > 9 for v in vals[1:]) \
+            or any(w in _EN_SCALE or w.isdigit() for p in parts[1:] for w in p):
+        return "", ""
+    return ".".join("".join(map(str, v)) for v in vals), scale and " " + scale
+
+
+def _en_convert(text: str, low: str, s: int, e: int) -> "tuple[int, int, str] | None":
+    """How the chain of runs at low[s:e] is written, as (start, end, new text),
+    or None to leave it. The end may lie further on ("percent" becomes "%")."""
+    back = _en_back(low, s)
+    before = ["", ""] + back.split()
+    if _EN_GLUED_RE.match(low, e) or before[-1][-1:].isdigit():
+        return None                                       # "3 45": part of something longer
+    prev = before[-1]
+    label = prev in _EN_LABELS or prev.rstrip("s") in _EN_LABELS or (
+        prev == "number" and before[-2] in _EN_LABELS) or (
+        prev in _EN_MONTHS and text[low.rindex(prev, 0, s)].isupper())
+    # A capital in mid-sentence or on a second word is a name ("Twenty One
+    # Pilots"); a number that opens a sentence stays a word under a hundred.
+    caps = [w[0].isupper() for w in text[s:e].replace("-", " ").split()]
+    inside = back.strip(" \t\"“‘'(") and back.rstrip()[-1] != ":"
+    if not label and (any(caps[1:]) or caps[0] and inside):
+        return None
+    floor = 100 if caps[0] and not label else 0
+
+    bits = _EN_JOIN_RE.split(low[s:e])                    # run, joiner, run, ...
+    runs = [[w for w in b.replace("-", " ").split() if w != "and"] for b in bits[::2]]
+    joins = [""] + bits[1::2]
+
+    def write(new) -> str:
+        return "".join(f" {j} {n}" if j else n for j, n in zip(joins, new))
+
+    if prev == "a" and runs[0][0] == "hundred" and " and " in bits[0] \
+            and _EN_VAL.get(runs[0][1], 0) > 9:
+        runs[0].insert(0, "one")                          # "a hundred and fifty"
+        s = low.rindex("a", 0, s)
+    pct, usd, k = (rx.match(low, e) for rx in (_EN_PCT_RE, _EN_USD_RE, _EN_K_RE))
+    half = bool(pct and pct.group(1))                     # "seven and a half percent"
+    if half and len(runs) > 1 or not pct and _EN_ODD_RE.match(low, e):
+        return None
+
+    if any("point" in r for r in runs):
+        num, scale = _en_decimal(runs[0]) if len(runs) == 1 else ("", "")
+        # "at one point two people left": a lone "one point" needs proof. And "at
+        # four point three zero", written "4.30", would be 4:30 the next time.
+        if not num or half or (usd or floor) and not scale or num.count(".") > 1 and not label \
+                or num[:2] == "1." and not (label or pct or scale or k or low[e:e + 1] in ".,;!?\n") \
+                or len(num) - num.index(".") == 3 and _en_is_time(low, s, e):
+            return None
+        if usd:
+            return s, usd.end(1), f"${num}{scale}"
+        return (s, pct.end(), num + "%") if pct else (s, e, num + scale)
+
+    vals = [_en_values(r) for r in runs]
+    if not all(vals):
+        return None
+    one = vals[0] if len(vals) == 1 else []
+    # Digits said one by one: a phone number, or a code after "room", "code is".
+    if len(one) > 1 and all(w.isdigit() or _EN_VAL[w] < 10 for w in runs[0]):
+        digits = "".join(w if w.isdigit() else str(_EN_VAL[w]) for w in runs[0])
+        alone = (len(digits) == 10 and digits[0] > "1"           # nothing but a number said
+                 and not low[:s].strip() and not low[e:].strip(" ."))
+        if alone or len(digits) in (7, 10) and _EN_PHONE_CUE_RE.search(back) \
+                and not _EN_NOT_PHONE_RE.search(back):
+            return s, e, "-".join(filter(None, (digits[:-7], digits[-7:-4], digits[-4:])))
+        if (len(digits) > 2 or digits[0] == "0") and _EN_CODE_CUE_RE.search(back) \
+                and _EN_END_RE.match(low, e):
+            return s, e, digits
+
+    pairs, ampm = [_en_pair(v) for v in vals], _EN_AMPM_RE.match(low, e)
+    if any(pairs) and not (pct or usd or k):
+        if _en_is_time(low, s, e) and all(p and 0 < p[0] < 13 and p[1] < 60 or len(v) == 1 and 0 < v[0] < 13
+                                          for p, v in zip(pairs, vals)):
+            if floor or pairs[0] in ((9, 11), (7, 11)) and not ampm:
+                return None                               # "after nine eleven"
+            return s, e, write(
+                [f"{p[0]}:{p[1]:02d}" if p else str(v[0]) if ampm or j != "and" or v[0] > 9 else b
+                 for p, v, j, b in zip(pairs, vals, joins, bits[::2])])
+        if one and 17 <= one[0] <= 20 and not _EN_RATE_RE.match(low, e):
+            # "nineteen fifty" may be $19.50, and "twenty twenty" is eyesight.
+            c, y = pairs[0]
+            clear = c > 18 and y > 9 and y % 10 and (c == 19 or y < 40) and prev != "at" and not (
+                c == 19 and (prev in ("for", "was", "only", "just") or _EN_NOT_TIME_RE.search(back)))
+            if clear or prev in _EN_YEAR_CUES or _EN_DATE_RE.search(back):
+                return s, e, f"{c}{y:02d}"
+    if any(len(v) > 1 for v in vals):
+        return None
+
+    nums = [v[0] for v in vals]
+    small, plain = min(nums), write(map(str, nums))
+    if small < floor:
+        return None
+    if pct:
+        return s, pct.end(), write(f"{n:,}" for n in nums) + ".5" * half + "%"
+    if usd and (nums != [1] or usd.group(2)):             # "one dollar" is an idiom
+        cents = _en_values((usd.group(2) or "").replace("-", " ").split()) or [100]
+        whole = write("$" + _en_quantity(n) for n in nums)
+        if one and nums[0] < 10**6 and len(cents) == 1 and cents[0] < 100:
+            return s, usd.end(), f"{whole}.{cents[0]:02d}"
+        return s, usd.end(1), whole
+    if k:
+        return s, k.end(), plain + text[k.end() - 1]      # "two K" -> "2K"
+    if ampm and 0 < small and max(nums) < 13 or label and max(nums) < 10**5 and (  # "three p.m."
+            small > 9 or _EN_END_RE.match(low, e) and before[-2] not in _EN_THE):
+        return s, e, plain
+    if small < 10 or prev == "between" and one:
+        return None
+    if one and (2000 < small < 2100 or prev == "in" and small in range(1700, 2001, 100)
+                and _EN_END_RE.match(low, e)):
+        # "two thousand eight": the year, or that many? Only "in" and co. tell.
+        return (s, e, plain) if prev in _EN_YEAR_CUES else None
+    # "ten, milk, eleven, eggs" are the markers of a spoken list, which a later
+    # stage must still see; "ten, eleven, twelve" is just counting.
+    if one and small < 100 and low[e:e + 1] in (",", ".", ":", ";") and _EN_MARKER_RE.search(back) \
+            and not _EN_COUNT_RE.search(low, max(0, s - 12), e + 20):
+        return None
+    return s, e, write(map(_en_quantity, nums))
+
+
+def _en_numbers(text: str) -> str:
+    """tidy_numbers for a stretch without `code`."""
+    def _phone(m: re.Match) -> str:
+        back = _en_back(m.string, m.start())
+        if _EN_NOT_PHONE_RE.search(back) or not (
+                m.group(1) or _EN_PHONE_CUE_RE.search(back)
+                or m.group() == m.string.strip(" .")):
+            return m.group()
+        return "{}-{}-{}, {}".format(*m.groups()) if m.group(1) else "-".join(m.group(5, 6, 7))
+
+    def _day(m: re.Match) -> str:
+        unit, tens = _EN_ORD[m.group(3)], _EN_VAL.get(m.group(2), 0)
+        if tens and unit > 9 or tens + unit > 31:
+            return m.group()
+        return f"{m.group(1)}{tens + unit}{', ' if m.group(4) else ''}"
+
+    def _dot(m: re.Match) -> str:
+        nonlocal last
+        if not (_en_is_time(low, *m.span())
+                or last >= 0 and _EN_THEN_RE.fullmatch(low, last, m.start())):
+            return m.group()
+        last = m.end()
+        return f"{m.group(1)}:{m.group(2)}"
+
+    text = _EN_DAY_RE.sub(_day, _EN_PHONE_RE.sub(_phone, text))
+    # Not text.lower(): "İ" grows by a character there, and the offsets must agree.
+    low = "".join(c.lower() if len(c.lower()) == 1 else c for c in text) if "İ" in text else text.lower()
+    last = -1                                             # end of the last clock time
+    text = _EN_DOT_RE.sub(_dot, text)                     # same length, so `low` still fits
+    out, done, at = [], 0, 0
+    while m := _EN_CHAIN_RE.search(low, at):
+        at = m.end()
+        if new := _en_convert(text, low, *m.span()):
+            out += text[done:new[0]], new[2]
+            done = at = new[1]
+    return "".join(out) + text[done:]
+
+
+def tidy_numbers(text: str) -> str:
+    """Write the numbers in a finished English transcript the way you would type
+    them. Running it twice changes nothing."""
+    if not text or not _EN_ANY_RE.search(text.lower()):
+        return text
+    if "`" not in text:
+        return _en_numbers(text)
+    return "".join(p if p.startswith("`") else _en_numbers(p) for p in re.split(r"(`[^`]*`)", text))
+
+
+# Spreadsheets turn each line of a paste into a cell, and "- milk" into a formula.
+_NO_LAYOUT_APPS = frozenset(("com.microsoft.excel", "com.apple.iwork.numbers",
+                             "com.apple.numbers", "excel.exe"))
+_NO_LAYOUT_TITLE_RE = re.compile(r"(?:Google Sheets|\.xlsx?\b)")
+_MAIL_TITLE_RE = re.compile(r"\b(?:Gmail|Outlook|Proton Mail|Fastmail|iCloud Mail|Yahoo Mail)\b")
+_LAYOUT_MARK_RE = re.compile(r"(?:\d{1,2}\. |[A-H]\. |- )(?=\S)")
+
+
+def _where_it_lands(context: "dict | None") -> "tuple[bool, bool]":
+    """(may the text take several lines there?, is it a mail app?)"""
+    context = context or {}
+    bundle = str(context.get("bundle_id") or "").lower()
+    title = str(context.get("title") or "")
+    lines = not (context.get("one_line") or bundle in _NO_LAYOUT_APPS
+                 or _NO_LAYOUT_TITLE_RE.search(title))
+    return lines, (bundle in _SUGGESTED_APP_STYLES["email"]
+                   or bool(_MAIL_TITLE_RE.search(title)))
+
+
+def _has_a_list(text: str) -> bool:
+    return any(_LAYOUT_MARK_RE.match(line) for line in text.split("\n"))
+
+
+def _in_same_layout(src: str, out: str) -> "str | None":
+    """The repaired text if it still has the lines of `src`, each with its own mark,
+    else None. A period the model put behind a list item goes again."""
+    a, b = src.split("\n"), out.split("\n")
+    if len(a) != len(b):
+        return None
+    for i, (x, y) in enumerate(zip(a, b)):
+        mark = _LAYOUT_MARK_RE.match(x)
+        if bool(x.strip()) != bool(y.strip()) or (mark and mark.group()) != (
+                (m := _LAYOUT_MARK_RE.match(y)) and m.group()):
+            return None
+        if mark:
+            b[i] = _preserve_source_terminal_punctuation(x, y)
+    return "\n".join(b)
+
+
+def _moved_a_word(src: str, out: str) -> bool:
+    """Did a word you said leave its place and turn up somewhere else? A repair
+    changes words where they stand; it never needs to reorder them."""
+    import difflib
+    a, b = _plain_words(src), _plain_words(out)
+    if a == b:
+        return False
+    gone, come = [], []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag != "equal":
+            gone.append(a[i1:i2])
+            come.append(b[j1:j2])
+    return any(len(w) > 3 and w not in _STYLE_STOPWORDS
+               for i, words in enumerate(gone) for w in words
+               if any(w in other for j, other in enumerate(come) if j != i))
+
+
+# What a repair may never add, each seen from this model: "at 7" -> "at 7 p.m.",
+# "like 40 wells" -> "at least 40 wells", "my dad" -> "your dad", "..., please?".
+_ADDED_MEANING = ("least", "most", "only", "always", "every", "all", "both", "almost",
+                  "nearly", "exactly", "also", "please", "maybe", "probably", "must")
+_PERSONS = (frozenset("i me my mine myself im ive ill id".split()),
+            frozenset("you your yours yourself youre youve youll youd".split()))
+_HALF_DAY_RE = re.compile(r"\d ?([ap])\.? ?m\b", re.IGNORECASE)
+
+
+def _new_meaning(src: str, out: str) -> bool:
+    """Does the repaired text say something you didn't: another person, a time of
+    day, a limit?"""
+    def words(s):
+        return [w.replace("'", "") for w in re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)*",
+                                                       s.lower().replace("\u2019", "'"))]
+    a, b = words(src), words(out)
+    if any(b.count(w) > a.count(w) for w in _ADDED_MEANING):
+        return True
+    if any(sum(w in who for w in a) != sum(w in who for w in b) for who in _PERSONS):
+        return True
+    halves = [h.lower() for h in _HALF_DAY_RE.findall(out)]
+    return (halves != [h.lower() for h in _HALF_DAY_RE.findall(src)]
+            and not re.search(r"\d ?m\b", src, re.IGNORECASE))     # "10 M." -> "10 AM"
 
 
 def _prompt_block_text(value, *, max_chars: int = 120) -> str:
@@ -4546,6 +5811,22 @@ _LOCAL_REPAIR_SHOTS = [
     {"role": "assistant", "content": "It's too cold to go outside"},
     {"role": "user", "content": "I read that book last night and it was great"},
     {"role": "assistant", "content": "I read that book last night and it was great"},
+]
+
+# Shown behind the others, and only for a text of several lines: without them this
+# model joins a list back into a sentence 4 times in 10. Plain dictations keep the
+# prompt they always had, and its cache.
+_LOCAL_REPAIR_LINE_SHOTS = [
+    {"role": "user", "content": "There are three things left to do:\n1. Call there office\n"
+                                "2. Send the signed contract\n3. Book a table for Friday\n\n"
+                                "Let me know when your done."},
+    {"role": "assistant", "content": "There are three things left to do:\n1. Call their office\n"
+                                     "2. Send the signed contract\n3. Book a table for Friday\n\n"
+                                     "Let me know when you're done."},
+    {"role": "user", "content": "Hi Anna,\n\nWe still need:\n- Paper\n- Two chairs\n- A lamp\n\n"
+                                "Thanks,\nPaul"},
+    {"role": "assistant", "content": "Hi Anna,\n\nWe still need:\n- Paper\n- Two chairs\n- A lamp\n\n"
+                                     "Thanks,\nPaul"},
 ]
 
 _MLX_THREAD = threading.local()
@@ -4850,6 +6131,8 @@ def _repair_output_ok(src: str, out: str, known_terms=()) -> bool:
         return False
     if not _facts_ok(src, out, known_terms)[0]:
         return False             # a number, a negation or a name changed
+    if _moved_a_word(src, out) or _new_meaning(src, out):
+        return False             # "to marketing, no, to sales" -> the two swapped
     if any(a + b in src and a + b not in out for a, b in _SPLIT_NUMBER_RE.findall(out)):
         return False             # "3.5" -> "3. 5"; "40 50" -> "40, 50" is a list
     li, lo = len(src), len(out)
@@ -5253,6 +6536,7 @@ def local_repair(text: str, cfg: dict, context: dict | None = None,
         system = _LOCAL_REPAIR_SYSTEM + _context_blocks(context)
         messages = ([{"role": "system", "content": system}]
                     + _LOCAL_REPAIR_SHOTS
+                    + (_LOCAL_REPAIR_LINE_SHOTS if "\n" in text else [])
                     + [{"role": "user", "content": text}])
         # (The Windows engine, llama-server, has no draft.)
         extra = {"draft": text} if getattr(rep, "takes_draft", False) else {}
@@ -5268,14 +6552,22 @@ def local_repair(text: str, cfg: dict, context: dict | None = None,
     # The model sometimes wraps its answer in quotes/backticks despite instructions.
     if len(out) >= 2 and out[0] in "\"'`" and out[-1] == out[0]:
         out = out[1:-1].strip()
+    # Markdown line-end spaces, and "3:30 p. m." for the "3.30 p.m." it was given.
+    out = re.sub(r"[ \t]+(?=\n)", "", out)
+    out = re.sub(r"\b([ap])\. m\b(?=\.)", r"\1.m", out)
     out = _preserve_source_terminal_punctuation(text, out)
-    if cfg.get("local_repair_strength", "full") == "light":
-        return _light_merge(text, out)
+    if "\n" not in text:
+        out = re.sub(r"\s*\n\s*", " ", out)
+    light = _in_same_layout(text, _light_merge(text, out)) or text
+    out = _in_same_layout(text, out)
+    # The lines are the point: a repair that broke them gives only its safe edits.
+    if out is None or cfg.get("local_repair_strength", "full") == "light":
+        return light
     # The spellings the prompt offered: the only names a misheard one may become.
     known = list(distinctive_terms(max_terms=60)) + list((context or {}).get("terms") or ())
     known += [ex.get("correct", "") for ex in _relevant_correction_examples(context)]
     if not _repair_output_ok(text, out, known):
-        return text
+        return light             # its commas and sound-alikes are still good
     # A quote the model glued onto a number you said ("room 4' b") is not yours.
     return re.sub(r"(?<=\d)['’](?=\s|$)", lambda m: m.group(0)
                   if re.search(r"\d['’]", text) else "", out)
@@ -5898,9 +7190,15 @@ class CleanResult(str):
     """The cleaned dictation — a plain str to every existing caller — that also
     remembers how it was made: `.style` is the writing style actually APPLIED
     ("verbatim" when none was asked for, or the guard refused the rewrite) and
-    `.verbatim` the as-spoken text a styled result was made from."""
+    `.verbatim` the as-spoken text a styled or corrected result was made from.
+    `.undone` is None, or how many EARLIER dictations a "never mind" takes back;
+    `.laid_out` says the line breaks are ours, `.corrected` that something you
+    took back ("Tuesday, no, Friday") is gone."""
     style: str
     verbatim: str
+    undone: "int | None" = None
+    laid_out: bool = False
+    corrected: bool = False
 
     def __new__(cls, text: str, style: str = "verbatim", verbatim: "str | None" = None):
         self = super().__new__(cls, text)
@@ -5910,7 +7208,11 @@ class CleanResult(str):
 
 
 def clean(text: str, cfg: dict, context: dict | None = None,
-          gpu_lock=None) -> "CleanResult":
+          gpu_lock=None, *, undo: bool = False, record: bool = False) -> "CleanResult":
+    """The transcript, tidied as far as `cfg` asks. `undo`: this is a live dictation,
+    where "never mind" is a command. `record`: this is a recording's transcript,
+    which keeps every word that was said, taken back or not."""
+    pauses = getattr(text, "pauses", ())
     if not text:
         return CleanResult(text or "")
     # Silence hallucinations ("Thanks for watching!", "Subtítulos por... Amara")
@@ -5943,46 +7245,94 @@ def clean(text: str, cfg: dict, context: dict | None = None,
                                    context_terms=ctx_terms, lang=lang)
         return s
 
+    smart = mode != "none" and lang.startswith("en") and cfg.get("smart_format", True)
+    lines, mail = _where_it_lands(context)
+    if smart and lines:
+        text = _spoken_dashes(text)
+    spoken = text if mode == "none" else basic_cleanup(text, language=lang)
+
+    # What you took back goes first, so that no model ever sees it: asked to repair
+    # "to marketing, scratch that, to sales", it once swapped the two teams.
+    # "Tuesday, scratch that, Wednesday" swaps a word; any other "scratch that" takes
+    # back the sentence before it.
+    plain = spoken
+    if smart and not record:
+        try:
+            plain = _resolve_corrections(spoken)
+        except Exception as e:  # noqa: BLE001  a correction too many beats lost words
+            print(f"[flow] spoken corrections failed ({e}).", flush=True)
+        if plain != spoken:
+            plain = _tidy_text(plain, lang)
+    corrected = plain != spoken
+    undone = None
+    if undo:
+        kept, earlier = apply_undo(plain, cfg)
+        if earlier or kept != plain:
+            undone, style, corrected = earlier, "verbatim", False
+            plain = spoken = kept if mode == "none" else _tidy_text(kept, lang)
+
+    laid = plain
+    if smart and plain:
+        try:
+            plain = tidy_numbers(plain)
+            if lines:
+                laid = _lay_out(plain, mail=mail)
+            else:
+                laid = plain
+        except Exception as e:  # noqa: BLE001  unformatted beats lost
+            print(f"[flow] smart formatting failed ({e}); typing it as it is.", flush=True)
+            laid = plain
+
+    def _result(s: str, style: str = "verbatim", verbatim: "str | None" = None):
+        if smart and lines and style not in _BLOCK_STYLES:
+            s = _add_paragraphs(s, pauses)
+        if verbatim is None and corrected:
+            verbatim = _finish(spoken)
+        out = CleanResult(s, style, verbatim)
+        out.undone, out.corrected = undone, corrected
+        out.laid_out = "\n" in s and "\n" not in spoken
+        return out
+
+    if style == "notes" and _has_a_list(laid):
+        return _result(_finish(laid), style, _finish(spoken))   # you made the notes already
     if style != "verbatim":
         # A writing style is ONE model pass that also repairs mishearings, so the
         # separate cleanup=="local" repair pass is skipped — unless the rewrite is
         # refused, when the words fall through to the verbatim path below intact.
-        tidy = text if mode == "none" else basic_cleanup(text, language=lang)
-        verbatim = _finish(tidy)
         styled = None
         try:
-            styled = local_restyle(basic_cleanup(text, language=lang), style, cfg,
-                                   gpu_lock=gpu_lock,
+            source = basic_cleanup(text, language=lang) if mode == "none" else plain
+            styled = local_restyle(source, style, cfg, gpu_lock=gpu_lock,
                                    known_terms=distinctive_terms() + list(ctx_terms or ()))
         except Exception as e:  # noqa: BLE001  fall back, never lose the words
             print(f"[flow] {STYLE_LABELS.get(style, style)} style failed ({e}); "
                   "typing your words verbatim.", flush=True)
         if styled is not None:
             styled = _finish(styled)
-        elif style == "message" and len(tidy.split()) < _STYLE_MIN_WORDS:
+            if _has_a_list(laid) and not _has_a_list(styled):
+                styled = _lay_out(styled, mail=mail)
+        elif style == "message" and len(plain.split()) < _STYLE_MIN_WORDS:
             # "Sounds good." is too short to restyle, but the one chat convention
             # that matters most needs no model.
-            styled = verbatim
+            styled = _finish(plain)
         if styled is not None:
             if style == "message":
                 styled = _strip_chat_period(styled)
-            return CleanResult(styled, style, verbatim)
-        return CleanResult(verbatim)
+            return _result(styled, style, _finish(spoken))
+        return _result(_finish(laid))
 
-    if mode == "none":
-        out = text
-    elif mode == "local":
-        # On-device context repair. basic_cleanup FIRST (deterministic fillers/punct/
-        # casing) so the model sees clean prose and does exactly ONE job: word repair.
+    if mode == "local":
+        # On-device context repair, on text that is already tidy and laid out: the
+        # model then does exactly ONE job, word repair, and the less there is to
+        # change the faster it is.
         try:
-            out = basic_cleanup(text, language=lang)
-            out = local_repair(out, cfg, context, gpu_lock=gpu_lock)
+            laid = local_repair(laid, cfg, context, gpu_lock=gpu_lock)
+            if smart and lines and "\n" not in laid:
+                # "You need too things. One, ..." is a list once it says "two things".
+                laid = _lay_out(laid, mail=mail)
         except Exception as e:  # noqa: BLE001  fall back, never lose the words
             print(f"[flow] local repair failed ({e}); using basic cleanup.")
-            out = basic_cleanup(text, language=lang)
-    else:
-        out = basic_cleanup(text, language=lang)
-    return CleanResult(_finish(out))
+    return _result(_finish(laid))
 
 
 # ---------------------------------------------------------------------------
@@ -6417,7 +7767,7 @@ def _drop_last_sentence(s: str) -> str:
     if not s:
         return ""
     core = re.sub(r"[.!?]+$", "", s).rstrip()      # ignore a trailing terminator run
-    terms = list(re.finditer(r"[.!?]+", core))
+    terms = list(re.finditer(r"[.!?]+(?=\s)", core))
     return core[:terms[-1].end()] if terms else ""
 
 
@@ -6482,7 +7832,7 @@ def apply_undo(text: str, cfg: dict):
         pos = m.end()
     kept += text[pos:]
     # Tidy the seams left by the removals (stray/leading/duplicated punctuation).
-    kept = re.sub(r"\s+", " ", kept)
+    kept = re.sub(r"[ \t]+", " ", kept)
     kept = re.sub(r"\s+([,.!?;:])", r"\1", kept)
     kept = re.sub(r"([.!?])\s*[.!?,;:—–]+", r"\1", kept)
     kept = re.sub(r"^[\s,;:.!?—–]+", "", kept)
@@ -6498,8 +7848,9 @@ def _shape_for_insert(text: str, style: str, cfg: dict) -> str:
     onto the last one; a multi-paragraph email starts flush left."""
     if style == "notes":
         return text.rstrip("\n") + "\n"
-    if style == "email" and "\n" in text:
-        return text
+    if "\n" in text and (style == "email" or _LAYOUT_MARK_RE.match(text)
+                         or re.match(r"[^\n]{1,60},\n\n", text)):
+        return text              # an email, or a list right from the start
     return (" " + text) if cfg.get("auto_space", True) else text
 
 
@@ -11158,6 +12509,8 @@ def _settings_controller_class():
         "auto_space": {True: "Adds a space first", False: "Adds no space first"},
         "restore_clipboard": {True: "Puts your clipboard back",
                               False: "Leaves the text on the clipboard"},
+        "smart_format": {True: "Formats lists and paragraphs",
+                         False: "Doesn’t format lists and paragraphs"},
         "fuzzy_correct": {True: "Corrects names", False: "Doesn’t correct names"},
         "context_awareness": {True: "Matches names on screen",
                               False: "Doesn’t match names on screen"},
@@ -11219,6 +12572,14 @@ def _settings_controller_class():
             "Every rewrite is checked before it is typed. If it answered you, or "
             "added or dropped a name or a number, you get your exact words "
             "instead. History keeps the words as you said them.")),
+        "format": ("Smart formatting", (
+            ("Lists", "“One, call the bank. Two, pay the rent.” becomes a numbered "
+                      "list. Say “bullet point” before each item for bullets."),
+            ("Paragraphs", "Long dictations are split where the topic changes. "
+                           "“New paragraph” always starts one."),
+            ("Emails", "A greeting and a sign-off get their own lines."),
+            ("Corrections", "“Tuesday, no wait, Friday” becomes “Friday”."),
+            "It works in English and needs Clean up to be on.")),
         "apps": ("Styles for different apps", (
             "früt Flow switches by itself when you dictate in one of these apps: "
             "Email in Mail, Message in Slack, Notes in Obsidian.",)),
@@ -12177,6 +13538,11 @@ def _settings_controller_class():
                          apply_name="apply_style", info="style")
             if self._cleanup_state is not None:
                 self._model_row(card)
+            self._row(card, "Smart formatting",
+                      "Lays out lists, paragraphs and emails for you.",
+                      self._switch("smart_format",
+                                   bool(self._cfg("smart_format", True))),
+                      info="format")
             self._row(card, "Match names on screen",
                       "Spells names the way they appear where you’re typing.",
                       self._switch("context_awareness",
@@ -15540,7 +16906,8 @@ class FlowApp:
             # back by the time the transcript is, the corrector goes without.
             ctx_box: dict = {}
             ctx_thread = None
-            if (cfg.get("fuzzy_correct", True) and cfg.get("context_awareness", True)
+            if (cfg.get("context_awareness", True)
+                    and (cfg.get("fuzzy_correct", True) or cfg.get("smart_format", True))
                     and app_pid and app_pid != os.getpid()):
                 ctx_thread = threading.Thread(
                     target=lambda: ctx_box.update(capture_dictation_context(app_pid)),
@@ -15568,11 +16935,28 @@ class FlowApp:
             # writing style) against a concurrent file-transcribe on the shared
             # GPU; ignored otherwise.
             stage_started = time.monotonic()
-            result = clean(raw, cfg, context, gpu_lock=self._transcribe_lock)
+            context.update(bundle_id=bundle_id, title=ctx_box.get("title", ""),
+                           one_line=bool(ctx_box.get("one_line")))
+            # Voice undo. A "never mind" phrase retracts the sentence spoken right
+            # before it — INLINE, so you can talk, say "actually never mind", and keep
+            # going in one breath (only that sentence is dropped from what's typed). If
+            # the phrase is the whole utterance or at the very start, it instead
+            # retracts the PREVIOUS pasted dictation (backspacing it away).
+            # clean() judges it on the words you SAID, before any model sees them, and
+            # a dictation that retracts something is typed as spoken.
+            result = clean(raw, cfg, context, gpu_lock=self._transcribe_lock,
+                           undo=cfg.get("undo_enabled", True))
             text = str(result)
             applied_style = getattr(result, "style", "verbatim")
             verbatim = str(getattr(result, "verbatim", text))
             cleanup_seconds = time.monotonic() - stage_started
+            undone = getattr(result, "undone", None)
+            if undone is not None:
+                self._close_menu_for_typing()
+                if result.laid_out and cfg.get("insert_method") == "type":
+                    cfg = {**cfg, "insert_method": "paste"}     # see below
+                self._apply_undo_result(text, undone, audio_duration, cfg=cfg)
+                return
             if not text:
                 peak, level = _audio_level_dbfs(audio)
                 print(f"[flow] (no speech detected) — peak {peak:.0f} dBFS, average "
@@ -15592,27 +16976,16 @@ class FlowApp:
                 return
             _log_transcript_result(text, cfg)
             self._close_menu_for_typing()
-            # Voice undo. A "never mind" phrase retracts the sentence spoken right
-            # before it — INLINE, so you can talk, say "actually never mind", and keep
-            # going in one breath (only that sentence is dropped from what's typed). If
-            # the phrase is the whole utterance or at the very start, it instead
-            # retracts the PREVIOUS pasted dictation (backspacing it away).
-            # Judged on the VERBATIM words: a writing style may reword or drop the
-            # phrase, and a dictation that retracts something is typed as spoken.
-            if cfg.get("undo_enabled", True):
-                kept, prev_delete = apply_undo(verbatim, cfg)
-                if prev_delete or kept != verbatim:
-                    self._apply_undo_result(kept, prev_delete, audio_duration, cfg=cfg)
-                    return
             to_insert = _shape_for_insert(text, applied_style, cfg)
             insert_cfg = cfg
-            if ("\n" in to_insert and applied_style != "verbatim"
-                    and cfg.get("insert_method") == "type"):
+            if ("\n" in to_insert and cfg.get("insert_method") == "type"
+                    and (applied_style != "verbatim" or getattr(result, "laid_out", False))):
                 # Typed newlines press Return — in a chat app that SENDS the half-
                 # finished message. Line breaks you dictate are yours to own; ones a
-                # style added are not, so that text is pasted instead.
+                # style or the layout added are not, so that text is pasted instead.
                 insert_cfg = {**cfg, "insert_method": "paste"}
-            original = verbatim if applied_style != "verbatim" else None
+            original = (verbatim if applied_style != "verbatim"
+                        or getattr(result, "corrected", False) else None)
             stage_started = time.monotonic()
             # The app was sampled before transcription and the model pass; if you
             # switched apps since, Cmd-V would land in the wrong one. Leave the
@@ -15747,7 +17120,7 @@ class FlowApp:
         # retraction registered when we didn't already backspace (which dinged).
         if prev_delete == 0:
             play("Bottle", self.cfg, volume=self.cfg.get("ding_volume", 0.25))
-        to_insert = (" " + kept) if cfg.get("auto_space", True) else kept
+        to_insert = _shape_for_insert(kept, "verbatim", cfg)
         if insert_text(to_insert, cfg):
             self._remember_insertion(to_insert)
             self._record_history(kept, app=_focused_app_name(), delivered=True,
@@ -16984,7 +18357,7 @@ class FlowApp:
             # styles are for text you are composing, so never apply one here.
             return str(clean(raw, {**self._in_engine_language(self.cfg),
                                    "style": "verbatim"},
-                             gpu_lock=self._transcribe_lock) or ""), None
+                             gpu_lock=self._transcribe_lock, record=True) or ""), None
         finally:
             # File transcription uses the same MLX allocator as live dictation.
             # Do not leave its transient command/cache buffers resident forever.
@@ -17645,7 +19018,7 @@ def transcribe_file(cfg: dict, path: str, *, copy: bool = False) -> int:
     try:
         raw = tb.transcribe(audio, prompt=prompt, hotwords=hotwords)
         # A transcript is a record of what was said — never restyle it.
-        text = str(clean(raw, {**cfg, "style": "verbatim"}))
+        text = str(clean(raw, {**cfg, "style": "verbatim"}, record=True))
     except Exception as e:  # noqa: BLE001  a clear message, not a traceback
         print(f"[flow] couldn't transcribe {Path(path).name}: {e}",
               file=sys.stderr)

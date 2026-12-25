@@ -200,6 +200,30 @@ Details the app handles for you:
 - Voice undo also understands Spanish: say **"borra eso"**, **"olvídalo"**,
   **"elimina eso"**, or **"deshaz eso"**.
 
+### Lists, paragraphs, emails and corrections
+
+Just talk. früt Flow lays the text out the way you would have typed it
+(`smart_format`, **Smart formatting** in Settings ▸ Writing). It is a set of
+rules, not a model, and takes about a millisecond. English only for now; it
+needs `cleanup` to be anything but `"none"`.
+
+| Say | Get |
+|---|---|
+| "I need three things. One, milk. Two, eggs. Three, bread." | `I need three things:` then `1. Milk` · `2. Eggs` · `3. Bread`, a line each |
+| "Step one, open the app. Step two, …" · "First, … second, … third, …" · "Number one, …" | the same numbered list |
+| "Shopping list, bullet point milk, bullet point eggs" | `Shopping list:` then `- Milk` · `- Eggs` |
+| "Here's the list: apples, oranges, bread." | bullets, because you called it a list; "I need apples, oranges and bread" stays a sentence |
+| a long dictation | paragraphs, split where the topic changes ("Anyway, …", "Also, …") or where you paused |
+| "Hi Sarah, thanks for … Thanks, Tom." | greeting, body and sign-off on their own lines |
+| "Let's meet at two, actually three." · "Tuesday, no wait, Friday" | `Let's meet at 3.` · `Friday` |
+| "at nine fifteen AM" · "twenty-five dollars" | `at 9:15 a.m.` · `$25` |
+
+When in doubt it leaves the text alone: "Press one for sales, two for support"
+is a sentence and stays one. In a spreadsheet or a search field everything stays
+on one line (Google Sheets and search fields are recognised through **Match names
+on screen**, so leave that on). History keeps what you said whenever a correction
+took something back, and a transcribed recording keeps every word.
+
 ## Spoken punctuation
 
 The engines already punctuate from your pauses and intonation. On top of that,
@@ -256,6 +280,7 @@ Edit `~/.flowdictate/config.json` (see `config.example.json`, or use the in-app
 | `learn_from_edits` | `true` | Auto-learn corrections by watching the field you paste into |
 | `cleanup` | `"basic"` | `"none"` (raw) · `"basic"` (fillers, spacing, caps + spoken punctuation like "quote … end quote") · `"local"` (on-device misheard-word repair — no cloud, no key) |
 | `local_repair_strength` | `"full"` | How far `cleanup: "local"` may go: `"full"` (the model's whole repair; it can reword the odd phrase) · `"light"` (only grammar, punctuation and sound-alike fixes — every other word stays as you said it). **Light** / **Full** in Settings ▸ Writing ▸ Clean up. |
+| `smart_format` | `true` | Lay out spoken lists, paragraphs, emails, numbers and "Tuesday, no wait, Friday" (see [above](#lists-paragraphs-emails-and-corrections)). **Smart formatting** in Settings ▸ Writing. |
 | `style` | `"verbatim"` | How the dictation is written: `"verbatim"` · `"polish"` · `"email"` · `"message"` · `"notes"`. See [Writing styles](#writing-styles-and-app-profiles). |
 | `app_profiles` | `[]` | Per-app overrides, e.g. `{"app": "Mail", "bundle_id": "com.apple.mail", "style": "email"}`. See [Writing styles](#writing-styles-and-app-profiles). |
 | `insert_method` | `"paste"` | `"paste"` (clipboard+Cmd-V), `"type"` (key-by-key), or `"clipboard"` (copy only — you press Cmd-V; needs **no** Accessibility permission) |
@@ -402,7 +427,7 @@ Try one without speaking:
 ### App profiles in `config.json`
 
 A profile can change more than the style. Everything read fresh per dictation is
-overridable: `style`, `cleanup`, `insert_method`, `auto_space`,
+overridable: `style`, `cleanup`, `smart_format`, `insert_method`, `auto_space`,
 `restore_clipboard`, `fuzzy_correct`, `context_awareness`, `learn_from_edits`,
 `learn_vocab`, `history_enabled`. (The engine, its model and the hotkey are
 process-wide and are not.)

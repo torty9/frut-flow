@@ -203,7 +203,8 @@ def run_transcribe(args) -> int:
     cfg = flow.load_config()
     audio = audiofile.load(args.transcribe)
     tr = engines.build_transcriber(cfg)
-    print(str(flow.clean(tr.transcribe(audio), {**cfg, "style": "verbatim"})))
+    print(str(flow.clean(tr.transcribe(audio), {**cfg, "style": "verbatim"},
+                         record=True)))
     rep = flow._LOCAL_REPAIRER
     if rep is not None:
         rep.close()
