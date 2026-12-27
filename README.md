@@ -1,10 +1,12 @@
 # früt Flow
 
-A local, private, push‑to‑talk **voice dictation** app for macOS. Hold a hotkey,
-speak, release, and your words are typed into whatever app you're focused on.
-Transcription runs **on‑device** on the Apple‑Silicon GPU (NVIDIA Parakeet via
-MLX) — no account, no subscription, no API keys, and no audio ever leaves your
-machine. It's **100% free**.
+**Free, open-source voice typing and dictation for Mac and Windows.** Hold a key,
+talk, let go, and your words are typed wherever your cursor is. The speech to text
+runs **on your own computer** (NVIDIA Parakeet), so no audio ever leaves your
+machine. No account, no subscription, no API keys, and it works offline after a
+one-time model download.
+
+**[Website and downloads: frut.energy/frutflow](https://frut.energy/frutflow)**
 
 ```
 hold ⌥ (Right Option) ─► 🎤 record ─► 🧠 transcribe on‑device (Parakeet, GPU)
