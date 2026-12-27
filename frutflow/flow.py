@@ -18857,10 +18857,10 @@ def _login_item(on: bool | None = None) -> bool:
 
 
 def _reset_permissions(services) -> None:
-    """Drop our own rows for `services` from Privacy & Security. The app has no
-    Apple Developer ID, so macOS ties a permission to one exact build: after an
-    update the switch still looks on but no longer counts, and only a removed row
-    can be granted again."""
+    """Drop our own rows for `services` from Privacy & Security. A build without
+    an Apple Developer ID (1.1.0 and older, and test builds) has its permissions
+    tied to that exact build: after an update the switch still looks on but no
+    longer counts, and only a removed row can be granted again."""
     for service in services:
         try:
             subprocess.run(["/usr/bin/tccutil", "reset", service, APP_BUNDLE_ID],

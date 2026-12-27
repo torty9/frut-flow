@@ -24,10 +24,8 @@ curl -fsSL https://raw.githubusercontent.com/torty9/frut-flow/main/install.sh | 
 ```
 
 **Mac, with the button.** Open the disk image, drag **frutflow** onto
-Applications, and open it from there. früt Flow isn't registered with Apple, so
-the first time macOS says it can't check the app: click **Done**, then
-**System Settings ▸ Privacy & Security ▸ Open Anyway**. (The one-line install
-skips this step.)
+Applications, and open it from there. The app is signed and checked by Apple; the
+first time, macOS asks whether to open something from the internet: click **Open**.
 
 Either way, the app downloads its speech models once (about 3.3 GB), then a
 Welcome window walks you through three permissions: Microphone, Accessibility
@@ -38,8 +36,8 @@ newer) and macOS 14 or newer.
 click **More info ▸ Run anyway**. More in [`windows/README.md`](windows/README.md).
 
 **To update**, install it again the same way. Your settings, history and learned
-words stay. macOS asks for the permissions again after an update, and the
-Welcome window opens to help.
+words stay. Coming from version 1.1.0 or older, macOS asks for the permissions
+once more, and the Welcome window opens to help.
 
 Once it runs, früt Flow lives in the **menu bar**: its icon shows the state (a
 waveform when idle, a red circle while listening, an ellipsis while transcribing,
@@ -87,7 +85,7 @@ There's a Windows version too, built on the same dictation core: hold
 | [`windows/`](windows/README.md) | The Windows version: a layer around `flow.py` (keyboard hook, tray, Qt windows, ONNX/llama.cpp engines). |
 | [`frutflow/README.md`](frutflow/README.md) | Running from source, permissions, and configuration docs. |
 | [`mac/`](mac/build-dmg.sh) and [`install.sh`](install.sh) | Build the Mac download, and the one-line installer. |
-| [`release.yml`](.github/workflows/release.yml) | Push a tag `v<version>` to build, test and publish both downloads. |
+| [`release.yml`](.github/workflows/release.yml) | Push a tag `v<version>` to build and test both downloads and draft the release; [`mac/publish.sh`](mac/publish.sh) then publishes it. |
 | `frutflow/*.command` / `*.sh` | Launchers, the self‑heal watchdog, and helpers. |
 | `frutflow/config.example.json` | Template for `~/.flowdictate/config.json`. |
 

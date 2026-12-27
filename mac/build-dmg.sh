@@ -7,13 +7,20 @@
 #   mac/build-dmg.sh 1.2.0        the version shown in Finder (default 0.0.0)
 #
 # Needs an Apple silicon Mac with the Command Line Tools and a network. Every
-# download is checked against a pinned SHA-256. The result is signed ad hoc, so
-# Gatekeeper asks once for "Open Anyway" when it was downloaded with a browser.
+# download is checked against a pinned SHA-256.
+#
+# By itself this makes a TEST build: signed ad hoc, which macOS blocks on every
+# other Mac ("Apple could not verify…"). mac/publish.sh makes the real one, with
+#   FRUTFLOW_SIGN_ID         a "Developer ID Application" certificate in the keychain
+#   FRUTFLOW_NOTARY_PROFILE  the notarytool login saved in the keychain (default frutflow)
+# which signs the app, has Apple check it, and attaches Apple's approval.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 VERSION="${1:-0.0.0}"
 BUNDLE_ID="${FRUTFLOW_BUNDLE_ID:-com.frutflow.app}"      # another id for a test build
+SIGN_ID="${FRUTFLOW_SIGN_ID:--}"                         # "-" is ad hoc
+NOTARY="${FRUTFLOW_NOTARY_PROFILE:-frutflow}"
 BUILD="$ROOT/build/mac"
 DIST="$ROOT/dist"
 APP="$BUILD/dmg/frutflow.app"
@@ -79,7 +86,7 @@ clang -O2 -Wall -Werror -arch arm64 -mmacosx-version-min=14.0 \
     lib-dynload/_tkinter* site-packages/bin site-packages/pip site-packages/pip-*
   find site-packages -type d \( -name tests -o -name test \) -prune -exec rm -rf {} +
 )
-find "$APP" \( -name .DS_Store -o -name __pycache__ \) -prune -exec rm -rf {} +
+find "$APP" \( -name .DS_Store -o -name __pycache__ -o -name '*.a' \) -prune -exec rm -rf {} +
 
 # Finder and System Settings show the localized name, "früt Flow"; the folder
 # keeps a plain ASCII one.
@@ -113,7 +120,49 @@ printf '"CFBundleDisplayName" = "früt Flow";\n"CFBundleName" = "früt Flow";\n'
 
 step "Sign and check"
 xattr -cr "$APP"
-codesign --force --sign - "$APP"
+# Apple approves an app only if every program file in it is signed, in the
+# "hardened" mode that forbids what mac/entitlements.plist doesn't ask for:
+#   audio-input                       the microphone
+#   allow-unsigned-executable-memory  numba compiles while it runs; without this
+#                                     the app is killed at the first dictation
+ENTITLEMENTS="$BUILD/entitlements.plist"
+cp "$ROOT/mac/entitlements.plist" "$ENTITLEMENTS"
+STAMP=--timestamp
+if [ "$SIGN_ID" = - ]; then
+  # An ad hoc signature names no team, so the app may not load its own libraries.
+  /usr/bin/plutil -insert 'com\.apple\.security\.cs\.disable-library-validation' -bool YES "$ENTITLEMENTS"
+  STAMP=--timestamp=none
+fi
+SIGN=(codesign --force --options runtime "$STAMP" --sign "$SIGN_ID")
+"$TOOL_PY" - "$RES" > "$BUILD/programs" <<'PY'
+import os, sys
+MAGIC = {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"}      # Mach-O, universal
+for folder, _, names in os.walk(sys.argv[1]):
+    for path in (os.path.join(folder, n) for n in names):
+        if not os.path.islink(path):
+            with open(path, "rb") as f:
+                if f.read(4) in MAGIC:
+                    sys.stdout.write(path + "\0")
+PY
+# Some packages' libraries still list folders of the computer they were built on
+# (/Users/runner/..., /tmp/...) as places to look for other libraries. Nothing
+# uses them, and an app shouldn't look for code outside itself. (Gatekeeper refuses
+# such an app outright if it also has library validation turned off. Ours doesn't.)
+outside_paths() {
+  otool -l "$1" | grep -A2 'cmd LC_RPATH' | sed -n 's/^ *path \(\/.*\) (offset [0-9]*)$/\1/p' |
+    grep -vE '^/(usr/lib|System)(/|$)' | sort -u || true
+}
+while IFS= read -r -d '' program; do
+  outside_paths "$program" | while IFS= read -r folder; do
+    install_name_tool -delete_rpath "$folder" "$program" 2>/dev/null
+  done
+  [ -z "$(outside_paths "$program")" ] || fail "$program still looks for libraries outside the app"
+done < "$BUILD/programs"
+xargs -0 -n 20 -P 4 "${SIGN[@]}" < "$BUILD/programs" 2> "$BUILD/codesign.log" ||
+  { grep -v "replacing existing signature" "$BUILD/codesign.log" >&2; fail "signing failed"; }
+"${SIGN[@]}" --entitlements "$ENTITLEMENTS" "$RES/python/bin/python$PY" 2>/dev/null
+"${SIGN[@]}" --entitlements "$ENTITLEMENTS" "$APP"
+echo "Signed $(tr -cd '\0' < "$BUILD/programs" | wc -c | tr -d ' ') program files and the app"
 SMOKE="$BUILD/smoke-home"
 rm -rf "$SMOKE"; mkdir "$SMOKE"
 # Everything the app loads, imported by the app's own Python with nothing of this
@@ -125,20 +174,42 @@ import faster_whisper, mlx.core, mlx_lm, parakeet_mlx, sounddevice
 home = sys.prefix
 outside = [m.__file__ for m in list(sys.modules.values())
            if getattr(m, "__file__", None) and not m.__file__.startswith(home)]
-assert not outside, outside'
+assert not outside, outside
+import numba                                  # killed here if hardened mode forbids it
+assert numba.njit(lambda x: x + 1)(41) == 42' || fail "the built app can't load or run its packages"
+# That was python3; the app's own executable needs the same rights.
+codesign -d --entitlements - --xml "$APP" 2>/dev/null | /usr/bin/plutil -convert json -o - - |
+  grep -q '"com.apple.security.cs.allow-unsigned-executable-memory":true' ||
+  fail "the app isn't allowed to run its speech engine"
 SAID="$(env -i HOME="$SMOKE" PATH=/usr/bin:/bin "$APP/Contents/MacOS/frutflow" --try "um hello there")"
 echo "$SAID"
 grep -q "^out: Hello there" <<<"$SAID" || fail "the built app didn't clean up a sentence"
 # The signature still holds, so running it wrote nothing into the bundle.
-codesign --verify --strict "$APP" || fail "running the app changed it"
+codesign --verify --deep --strict "$APP" || fail "running the app changed it"
 if grep -rlI --exclude-dir=__pycache__ "$ROOT" "$APP"; then
   fail "the files above contain this Mac's build folder"
 fi
 
 step "Disk image"
 ln -s /Applications "$BUILD/dmg/Applications"
-cp "$ROOT/mac/If macOS blocks it.txt" "$BUILD/dmg/"
+if [ "$SIGN_ID" = - ]; then cp "$ROOT/mac/If macOS blocks it.txt" "$BUILD/dmg/"; fi
 rm -f "$DMG"
 hdiutil create -quiet -volname "frut Flow" -srcfolder "$BUILD/dmg" -fs APFS -format ULFO "$DMG"
 hdiutil verify -quiet "$DMG"
+
+if [ "$SIGN_ID" = - ]; then
+  printf '\nThis is a TEST build: macOS blocks it on other Macs. Release with mac/publish.sh.\n'
+else
+  step "Apple's check (uploads the disk image; usually a few minutes)"
+  codesign --force --timestamp --sign "$SIGN_ID" "$DMG"
+  xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY" --wait \
+    --output-format json > "$BUILD/notary.json" || { cat "$BUILD/notary.json"; fail "couldn't send it to Apple"; }
+  if [ "$(/usr/bin/plutil -extract status raw "$BUILD/notary.json")" != Accepted ]; then
+    xcrun notarytool log "$(/usr/bin/plutil -extract id raw "$BUILD/notary.json")" \
+      --keychain-profile "$NOTARY" || true
+    fail "Apple didn't approve it; the reasons are above"
+  fi
+  xcrun stapler staple -q "$DMG"
+  "$ROOT/mac/check-dmg.sh" "$DMG"
+fi
 echo "Built $DMG ($(du -h "$DMG" | cut -f1 | tr -d ' '), version $VERSION)"

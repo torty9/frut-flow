@@ -227,6 +227,12 @@ class OneLineInstaller(unittest.TestCase):
             self.assertIn("nothing was installed", r.stderr)
             self.assertEqual(self.marker(), "mine")
 
+    def test_the_release_gate_refuses_an_app_apple_has_not_approved(self):
+        r = subprocess.run([str(ROOT / "mac/check-dmg.sh"), str(self.dmg)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NOT approved by Apple", r.stderr)
+
     def test_a_script_cut_off_halfway_does_nothing(self):
         text = (ROOT / "install.sh").read_text()
         r = subprocess.run(["/bin/sh"], input=text[:text.rindex('main "$@"')], text=True,

@@ -116,8 +116,9 @@ commit SHA (the tag is in the comment next to it); bump them deliberately.
 **Releasing:** set `__version__` in `frutflow_win/__init__.py` (it names the
 installer, `frutflow-setup-<version>.exe`), commit, then push the tag
 `v<version>` on that commit. `.github/workflows/release.yml` fails at once if
-the two differ; otherwise it builds and tests the Mac and Windows apps and
-publishes both on one GitHub release.
+the two differ; otherwise it builds and tests both apps and puts the Windows
+one on a draft release. `mac/publish.sh` adds the signed Mac app and makes the
+release public.
 
 Hotkey internals worth knowing: the hook ignores only events tagged with
 `winplat.FRUT_INJECT_TAG` (früt Flow's own SendInput), skips the fake Left
