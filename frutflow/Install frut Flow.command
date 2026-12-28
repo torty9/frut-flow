@@ -261,8 +261,8 @@ create_app_bundle() {
       if command -v codesign >/dev/null 2>&1; then
         codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
       fi
-      echo "(If macOS asks for the Microphone/Accessibility/Input Monitoring"
-      echo " permissions again, re-allow frutflow in Privacy & Security.)"
+      echo "(If macOS asks for one of frutflow's three permissions again, re-allow"
+      echo " frutflow in Privacy & Security.)"
     else
       echo "Using existing app bundle:"
       echo "  $APP"
@@ -430,7 +430,8 @@ echo
 echo "One-time permission step:"
 echo "Open System Settings > Privacy & Security and allow frutflow for:"
 echo "- Microphone"
-echo "- Accessibility"
+echo "- Accessibility (Device Control and Data Access in macOS 27.0 to 27.2,"
+echo "  System & App Protection Override since 27.3)"
 echo "- Input Monitoring"
 echo
 echo "If frutflow is not listed yet, press Return below to launch it once,"

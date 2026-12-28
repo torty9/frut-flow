@@ -64,15 +64,16 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\frutflow.exe"; Description: "Start früt Flow now"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM frutflow.exe"; Flags: runhidden; RunOnceId: "StopApp"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM frutflow.exe"; Flags: runhidden; RunOnceId: "StopApp"
 
 [Code]
 procedure StopRunningApp();
 var
   Code: Integer;
 begin
-  { /T also ends llama-server, which runs as the app's child }
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM frutflow.exe', '', SW_HIDE,
+  { Not /T: the browser with the download page can be the app's child, and this
+    installer the browser's. llama-server ends with the app by itself. }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM frutflow.exe', '', SW_HIDE,
        ewWaitUntilTerminated, Code);
   Sleep(500);
 end;

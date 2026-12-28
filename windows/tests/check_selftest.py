@@ -5,7 +5,8 @@
 Fails unless the frozen app ran in UTF-8 mode, transcribed the test sentence
 with the real Parakeet model, and ran the cleanup model through llama-server
 (the writing styles either applied or were refused by the faithfulness guard —
-both are correct behaviour; an exception is not).
+both are correct behaviour; an exception is not). Whether GitHub named the newest
+version is only printed; a problem with the root certificates fails.
 """
 
 import json
@@ -38,6 +39,12 @@ def main(path: str, speech: bool = True) -> int:
                 problems.append(f"no '{key}' output")
     for key in ("asr_s", "local_s", "polish_s"):
         print(f"{key}: {r.get(key)}")
+    newest_error = r.get("newest_release_error") or ""
+    print(f"newest version, says GitHub: {r.get('newest_release') or newest_error}")
+    if "CERTIFICATE_VERIFY_FAILED" in newest_error:
+        problems.append(f"the app doesn't trust GitHub's certificate: {newest_error}")
+    if r.get("certifi_error"):
+        problems.append(f"the app carries no root certificates: {r['certifi_error']}")
     if problems:
         print("SELF-TEST FAILED:\n- " + "\n- ".join(problems))
         return 1

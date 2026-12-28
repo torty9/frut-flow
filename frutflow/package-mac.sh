@@ -91,8 +91,14 @@ for a zip you received from someone you trust.
 One-time macOS permissions:
 Open System Settings > Privacy & Security and allow frutflow for:
 - Microphone
-- Accessibility
+- Accessibility (called "Device Control and Data Access" in macOS 27.0 to 27.2,
+  and "System & App Protection Override" since 27.3)
 - Input Monitoring
+
+On macOS 27.3 and later, you add frutflow to "System & App Protection Override"
+yourself: click +, choose frutflow, then click "Override System Protections", not
+"Choose Apps". If you clicked "Choose Apps", select frutflow in the list, click
+the minus button, and add it again.
 
 After changing permissions, fully quit and reopen frutflow.
 

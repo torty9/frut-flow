@@ -14,7 +14,7 @@ WIN = Path(SPECPATH).resolve().parent          # windows/
 ROOT = WIN.parent                              # repo root
 FLOW = ROOT / "frutflow"
 
-hidden = ["flow", "frutflow_win.ui.settings", "frutflow_win.ui.history",
+hidden = ["flow", "certifi", "frutflow_win.ui.settings", "frutflow_win.ui.history",
           "frutflow_win.ui.transcribe", "frutflow_win.ui.onboarding",
           "frutflow_win.ui.preview"]
 # The UI Automation wrapper comtypes generates from UIAutomationCore.dll
@@ -31,6 +31,7 @@ a = Analysis(
         (str(WIN / "data" / "frutflow.ico"), "data"),
         (str(WIN / "data" / "frutflow-256.png"), "data"),
     ] + collect_data_files("onnx_asr")
+    + collect_data_files("certifi")      # its root certificates (flow._web_opener)
     # onnx_asr reads its own version from the package metadata at import
     # ("PackageNotFoundError: onnx-asr" in the frozen app without it);
     # onnxruntime looks its metadata up too, when locating optional DLLs.

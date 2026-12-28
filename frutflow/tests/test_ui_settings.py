@@ -13,6 +13,7 @@ import plistlib
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from contextlib import ExitStack, redirect_stdout
@@ -187,6 +188,15 @@ class _SettingsCase(unittest.TestCase):
         return [str(v.stringValue()).replace("\u00a0", " ") for v in _walk(c._doc)
                 if isinstance(v, NSTextField) and not v.isHiddenOrHasHiddenAncestor()]
 
+    def assertNothingCutOff(self, c, where):
+        for v in _walk(c._doc):
+            if not isinstance(v, NSTextField) or v.isEditable():
+                continue
+            f = v.frame().size
+            if v.cell().wraps():
+                need = v.cell().cellSizeForBounds_(((0, 0), (f.width, 1e5))).height
+                self.assertLessEqual(need, f.height + 0.5, (where, str(v.stringValue())))
+
     def line(self, c, control):
         return str(c._choice_rows[int(control.tag())].sub.stringValue())
 
@@ -252,23 +262,13 @@ class PaneTests(_SettingsCase):
         c._running = c._running_engine()
         c.apply_language("es")
         c._cleanup_state = (c._download_problem(OSError(28, "x")), True)
-
-        def check(where):
-            for v in _walk(c._doc):
-                if not isinstance(v, NSTextField) or v.isEditable():
-                    continue
-                f = v.frame().size
-                if v.cell().wraps():
-                    need = v.cell().cellSizeForBounds_(((0, 0), (f.width, 1e5))).height
-                    self.assertLessEqual(need, f.height + 0.5,
-                                         (where, str(v.stringValue())))
         for name in c.PANES:
             c.show_pane(name)
-            check(name)
+            self.assertNothingCutOff(c, name)
             for tag, (choices, _key, _fn) in c._choice_meta.items():
                 for ch in choices:
                     c._set_sub(c._choice_rows[tag], ch[2])
-                    check((name, ch[1]))
+                    self.assertNothingCutOff(c, (name, ch[1]))
                     row = c._choice_rows[tag]
                     if ch[2]:                                    # one line each
                         self.assertLess(row.sub.frame().size.height, 20, ch)
@@ -863,7 +863,132 @@ class SpeechModelFilesTests(unittest.TestCase):
                 self.assertEqual(flow._downloaded_bytes("a/none"), 0)
 
 
+class UpdateCardTests(_SettingsCase):
+    """New versions, in the downloaded app only."""
+
+    INSTALL = "Install new versions automatically"
+
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.object(flow, "UPDATE_PATH", self.home.dir / "update.json"),
+                  mock.patch.object(flow, "_this_version", lambda: "1.3.1")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def general(self, can_install=True, app=None, **now):
+        app = app or _FakeApp()
+        up = app._updates = flow._Updates(app, mock.Mock())
+        up.can_install = lambda: can_install
+        up.__dict__.update(now)
+        app._menu_target = flow._menu_actions_class().alloc().initWithApp_(app)
+        app._update_ctrl, app._show_update_window = None, mock.Mock()
+        app._settings_ctrl, _app = self.ctrl("General", app)
+        return app._settings_ctrl, up
+
+    def test_it_says_what_it_knows(self):
+        now = time.time()
+        for state, want, button in (
+                ({}, "Not checked yet.", "Check Now"),
+                ({"looked": now - 86400}, "This is the newest one.", "Check Now"),
+                ({"looked": now - 4 * 86400}, "Last checked 4 days ago.", "Check Now"),
+                ({"looked": now, "unanswered": True},
+                 "GitHub didn’t answer. Check your internet connection.", "Check Now"),
+                ({"looked": now, "newest": "10.12.34"}, "Version 10.12.34 is here.", "Update…"),
+                ({"newest": "10.12.34", "state": "fetching"}, "Version 10.12.34 is on its way.",
+                 "Show…")):
+            c, _up = self.general(**state)
+            self.assertIn("Version 1.3.1", self.texts(c))
+            self.assertIn(want, self.texts(c))
+            self.assertEqual(str(self.control(c, "Version 1.3.1").title()), button)
+            self.assertNothingCutOff(c, want)
+            self.assertFalse([t for t in self.texts(c) if "'" in t])
+
+    def test_the_switches(self):
+        c, up = self.general()
+        app = c._app
+        look, by_itself = (self.control(c, t) for t in (
+            "Look for new versions", self.INSTALL))
+        self.assertEqual((look.state(), by_itself.state()), (1, 0))
+        by_itself.setState_(1)
+        c.switchToggled_(by_itself)
+        self.assertTrue(up.chosen and flow._Updates(app, None).chosen)   # it was a decision
+        look.setState_(0)
+        c.switchToggled_(look)
+        self.assertFalse(by_itself.isEnabled())          # without looking, nothing to install
+        for cfg in (app.cfg, self.saved()):
+            self.assertEqual((cfg["check_for_updates"], cfg["install_updates"]), (False, True))
+        c._refresh()
+        self.assertFalse(self.control(c, self.INSTALL).isEnabled())
+        self.assertEqual(self.control(c, self.INSTALL).state(), 1)
+
+    def test_where_it_cannot_install_there_is_no_switch_for_it(self):
+        c, _up = self.general(can_install=False)
+        self.assertNotIn(self.INSTALL, self.texts(c))
+        look = self.control(c, "Look for new versions")
+        look.setState_(0)
+        c.switchToggled_(look)
+        self.assertIs(self.saved()["check_for_updates"], False)
+
+    def test_a_script_install_has_no_card(self):
+        self.assertNotIn("Look for new versions", self.texts(self.ctrl("General")[0]))
+
+    def test_check_now_can_be_pressed_again_and_again(self):
+        c, up = self.general()
+        news = c._app._menu_target.updateNews_
+        for answers in (False, False, True):             # twice the same news
+            told = threading.Event()
+
+            def look():
+                if answers:
+                    up.looked = time.time()
+                    told.set()                           # look() tells by itself
+                else:
+                    up.unanswered = True
+                return answers
+            up.look, up.tell = mock.Mock(side_effect=look), told.set
+            button = self.control(c, "Version 1.3.1")
+            c.performSelector_withObject_(button.action(), button)
+            self.assertFalse(button.isEnabled())
+            self.assertTrue(told.wait(5))
+            up.look.assert_called_once_with()
+            news(None)
+            self.assertTrue(self.control(c, "Version 1.3.1").isEnabled())
+            self.assertIn("This is the newest one." if answers else
+                          "GitHub didn’t answer. Check your internet connection.",
+                          self.texts(c))
+
+    def test_the_open_pane_follows_and_leads_to_the_window(self):
+        c, up = self.general()
+        up.newest, up.notice_due = "1.3.2", lambda: False
+        c._app._menu_target.updateNews_(None)
+        self.assertIn("Version 1.3.2 is here.", self.texts(c))
+        button = self.control(c, "Version 1.3.1")
+        c.performSelector_withObject_(button.action(), button)
+        c._app._show_update_window.assert_called_once_with()
+        c.show_pane("Privacy")
+        up.newest = ""
+        with mock.patch.object(type(c), "_refresh") as redrawn:
+            c._app._menu_target.updateNews_(None)        # another pane is left alone
+        redrawn.assert_not_called()
+
+    def test_privacy_says_when_it_goes_online(self):
+        for version in ("", "1.3.1"):
+            with mock.patch.object(flow, "_this_version", lambda: version):
+                c, _app = self.ctrl("Privacy")
+            self.assertEqual("and for new versions of itself" in " ".join(self.texts(c)),
+                             bool(version))
+            self.assertNothingCutOff(c, version)
+
+
 class PrivacyTests(_SettingsCase):
+    def test_the_right_to_type_has_the_name_macos_gives_it(self):
+        for version, name in (((26, 4), "Accessibility"),
+                              ((27, 3), "System & App Protection Override")):
+            with mock.patch.object(flow, "_macos_version", return_value=version):
+                c, _app = self.ctrl("Privacy")
+            self.assertIn(name, self.texts(c))
+            self.assertNothingCutOff(c, name)
+
     def test_a_microphone_never_asked_for_is_asked_for_here(self):
         # früt Flow is not in that System Settings list before the first request.
         c, _app = self.ctrl("Privacy")

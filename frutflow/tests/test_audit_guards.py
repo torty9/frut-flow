@@ -537,38 +537,78 @@ class ChosenAppsOnlyTests(unittest.TestCase):
     """macOS 27.3 can trust früt Flow with chosen apps only. It then reads as trusted,
     but the keys it sends are dropped: the dictation must stay on the clipboard."""
 
-    def _trusted(self, version, *, listed=True, may_send=True):
+    def _trusted(self, version, *, some=True, every=True):
         import ApplicationServices
-        import Quartz
         with mock.patch.object(flow, "_macos_version", return_value=version), \
-                mock.patch.object(ApplicationServices, "AXIsProcessTrusted", return_value=listed), \
-                mock.patch.object(Quartz, "CGPreflightPostEventAccess",
-                                  return_value=may_send) as asked:
-            return flow._ax_trusted(), asked.called
+                mock.patch.object(ApplicationServices, "AXIsProcessTrusted", return_value=some), \
+                mock.patch.object(ApplicationServices, "AXIsProcessTrustedWithOptions",
+                                  return_value=every) as asked:
+            answer = flow._ax_trusted()
+            return answer, flow._trusted_with_some_apps(), asked.call_args
 
-    def test_the_right_to_send_keys_counts_from_27_3_on(self):
-        self.assertEqual(self._trusted((27, 3), may_send=False), (False, True))
-        self.assertEqual(self._trusted((28, 0), may_send=False), (False, True))
-        self.assertEqual(self._trusted((27, 3)), (True, True))
+    def test_from_27_3_on_all_apps_have_to_be_allowed(self):
+        all_apps = mock.call({"AXTrustedCheckOptionTargetBundleIdentifier": "*"})
+        for version in ((27, 3), (27, 4), (28, 0)):
+            self.assertEqual(self._trusted(version, every=False), (False, True, all_apps))
+            self.assertEqual(self._trusted(version), (True, False, all_apps))
+            self.assertEqual(self._trusted(version, some=False, every=False),
+                             (False, False, all_apps))
 
     def test_nothing_changes_before(self):
-        self.assertEqual(self._trusted((27, 2), may_send=False), (True, False))
-        self.assertEqual(self._trusted((14, 6), may_send=False), (True, False))
-        self.assertEqual(self._trusted((27, 3), listed=False), (False, False))
+        for version in ((14, 6), (26, 4), (27, 2)):
+            self.assertEqual(self._trusted(version, every=False), (True, False, None))
+            self.assertEqual(self._trusted(version, some=False), (False, False, None))
+
+    def test_if_macos_cannot_say_it_tries(self):
+        import ApplicationServices
+        for version, name in (((26, 4), "AXIsProcessTrusted"),
+                              ((27, 3), "AXIsProcessTrustedWithOptions")):
+            with mock.patch.object(flow, "_macos_version", return_value=version), \
+                    mock.patch.object(ApplicationServices, name, side_effect=ValueError):
+                self.assertTrue(flow._ax_trusted())
+
+    def test_a_corrected_choice_counts_without_a_restart(self):
+        import ApplicationServices
+        with mock.patch.object(flow, "_macos_version", return_value=(27, 3)), \
+                mock.patch.object(ApplicationServices, "AXIsProcessTrustedWithOptions",
+                                  side_effect=[False, False, True]):
+            self.assertEqual([flow._ax_trusted() for _ in range(3)], [False, False, True])
 
     def test_a_dropped_paste_leaves_the_words_on_the_clipboard(self):
         import ApplicationServices
-        import Quartz
         copied = []
         with mock.patch.object(flow, "_macos_version", return_value=(27, 3)), \
                 mock.patch.object(ApplicationServices, "AXIsProcessTrusted", return_value=True), \
-                mock.patch.object(Quartz, "CGPreflightPostEventAccess", return_value=False), \
+                mock.patch.object(ApplicationServices, "AXIsProcessTrustedWithOptions",
+                                  return_value=False), \
                 mock.patch.object(flow, "_pbcopy", copied.append), \
                 mock.patch.object(flow, "_send_paste") as sent, \
-                redirect_stdout(io.StringIO()):
+                redirect_stdout(io.StringIO()) as log:
             self.assertFalse(flow.insert_text("The north rows are in.", dict(flow.DEFAULT_CONFIG)))
+        self.assertIn("System & App Protection Override is NOT granted for all apps, only for "
+                      "chosen ones", log.getvalue())
         self.assertEqual(copied, ["The north rows are in."])
         sent.assert_not_called()
+
+    def test_asking_puts_the_app_into_the_list_of_27_3(self):
+        import ApplicationServices
+        import Quartz
+        for version, listed in (((26, 4), 0), ((27, 2), 0), ((27, 3), 1)):
+            with mock.patch.object(flow, "_macos_version", return_value=version), \
+                    mock.patch.object(ApplicationServices, "AXIsProcessTrustedWithOptions") as ax, \
+                    mock.patch.object(Quartz, "CGRequestPostEventAccess") as post:
+                flow._prompt_permission("ax")
+            self.assertEqual((ax.call_count, post.call_count), (1, listed), version)
+
+    def test_the_name_macos_uses(self):
+        for version, name in (((0, 0), "Accessibility"), ((14, 0), "Accessibility"),
+                              ((26, 9), "Accessibility"),
+                              ((27, 0), "Device Control and Data Access"),
+                              ((27, 2), "Device Control and Data Access"),
+                              ((27, 3), "System & App Protection Override"),
+                              ((28, 1), "System & App Protection Override")):
+            with mock.patch.object(flow, "_macos_version", return_value=version):
+                self.assertEqual(flow._typing_permission(), name)
 
     def test_version_numbers(self):
         for shown, want in (("27.3", (27, 3)), ("27.3.1", (27, 3)), ("27", (27, 0)),

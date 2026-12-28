@@ -455,6 +455,10 @@ class HoverRow(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
+    def set_title(self, title: str) -> None:
+        self._title = title
+        self.update()
+
     def set_hovered(self, on: bool) -> None:
         if on != self._hover:
             self._hover = on

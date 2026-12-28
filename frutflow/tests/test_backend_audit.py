@@ -127,6 +127,12 @@ class QuitTests(unittest.TestCase):
             self._quit(app)
         self.assertEqual(done, [flow.SAMPLE_RATE])
 
+    def test_an_update_under_way_ends_too(self):
+        app = _app()
+        app._updates = mock.Mock()
+        self._quit(app)
+        app._updates.stop.assert_called_once_with()
+
     def test_clips_already_queued_are_delivered(self):
         app = _app()
         done = []

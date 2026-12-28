@@ -129,6 +129,20 @@ def parse_args(argv):
     return p.parse_args(argv)
 
 
+def _check_updates(report: dict) -> None:
+    """For --selftest: can the built app ask GitHub for the newest version?"""
+    try:
+        import certifi
+        import ssl
+        ssl.create_default_context(cafile=certifi.where())
+    except Exception as e:  # noqa: BLE001
+        report["certifi_error"] = f"{type(e).__name__}: {e}"
+    try:
+        report["newest_release"] = flow._newest_release()
+    except Exception as e:  # noqa: BLE001
+        report["newest_release_error"] = f"{type(e).__name__}: {e}"
+
+
 def run_selftest(args) -> int:
     """CI: the whole text pipeline on a real recording, no mic, no UI."""
     import numpy as np
@@ -179,6 +193,7 @@ def run_selftest(args) -> int:
         rep = flow._LOCAL_REPAIRER
         if rep is not None:
             rep.close()
+    _check_updates(report)
     text = json.dumps(report, indent=2, ensure_ascii=False)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
@@ -218,7 +233,7 @@ def use_home(path: str) -> None:
     home.mkdir(parents=True, exist_ok=True)
     for name in ("CONFIG_PATH", "CODE_DIR_PATH", "INSTANCE_LOCK_PATH", "VOCAB_PATH",
                  "CORRECTIONS_PATH", "CORRECTION_EXAMPLES_PATH", "HISTORY_PATH",
-                 "STATS_PATH"):
+                 "STATS_PATH", "UPDATE_PATH"):
         setattr(flow, name, home / getattr(flow, name).name)
     flow.CONFIG_DIR = home
 

@@ -25,6 +25,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -162,6 +163,15 @@ def _macos_version() -> "tuple[int, int]":
 
 def _macos_major() -> int:
     return _macos_version()[0]
+
+
+def _typing_permission() -> str:
+    """What System Settings calls the right to type into other apps. Apple has renamed it
+    twice. Since 27.3 "Accessibility" is a list for screen readers and the like, where no
+    other app can be added."""
+    version = _macos_version()
+    return ("System & App Protection Override" if version >= (27, 3) else
+            "Device Control and Data Access" if version >= (27, 0) else "Accessibility")
 
 
 # Tried in a process of its own, because once a build of MLX has loaded there is no way
@@ -347,6 +357,11 @@ DEFAULT_CONFIG = {
     "appearance": "dark",      # UI theme for the app's own windows:
                                  # "system" (follow macOS) | "light" | "dark".
                                  # Applied live via NSApp.setAppearance_.
+    "check_for_updates": True,   # the downloaded app asks GitHub once a day for the
+                                 # number of the newest version, tells you, and reminds
+                                 # you once a week. Nothing about you is sent.
+    "install_updates": False,    # Mac: and installs it by itself when you haven't
+                                 # dictated for ten minutes.
     "debug": False,              # when true, log repr(key)+vk for EVERY key event
                                  # so real human keypresses are visible in flow.log
 
@@ -8805,18 +8820,30 @@ def _ax_trusted() -> bool:
 
     Since macOS 27.3 it also says yes to an app you trust with chosen apps only,
     yet drops every key that app sends, without an error: the paste would look
-    done and the words would be gone. So there the right to send keys counts too.
+    done and the words would be gone. So there we ask about all apps, with
+    kAXTrustedCheckOptionTargetBundleIdentifier and
+    kAXTrustedCheckTargetAllApplications, which only the 27.3 SDK names. (Not with
+    CGPreflightPostEventAccess: it repeats its first answer until the app restarts, so
+    who corrected a wrong choice was told for good that nothing had changed.)
     """
     try:
-        from ApplicationServices import AXIsProcessTrusted
-        if not AXIsProcessTrusted():
-            return False
+        from ApplicationServices import AXIsProcessTrusted, AXIsProcessTrustedWithOptions
         if _macos_version() < (27, 3):
-            return True
-        from Quartz import CGPreflightPostEventAccess
-        return bool(CGPreflightPostEventAccess())
+            return bool(AXIsProcessTrusted())
+        return bool(AXIsProcessTrustedWithOptions(
+            {"AXTrustedCheckOptionTargetBundleIdentifier": "*"}))
     except Exception:  # noqa: BLE001  if we can't tell, assume trusted and try
         return True
+
+
+def _trusted_with_some_apps() -> bool:
+    """macOS 27.3 and later: allowed with "Choose Apps", which is not enough to type."""
+    try:
+        from ApplicationServices import AXIsProcessTrusted
+        return (_macos_version() >= (27, 3) and bool(AXIsProcessTrusted())
+                and not _ax_trusted())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _secure_input_active() -> bool:
@@ -9176,9 +9203,9 @@ def insert_text(text: str, cfg: dict) -> bool:
         # any '\n' will submit forms; paste is the safer default.
         if not _ax_trusted() or _secure_input_active():
             _pbcopy(text)
-            print("[flow] Accessibility is unavailable or Secure Keyboard Entry "
-                  "is ON — left text on clipboard. Grant Accessibility / disable "
-                  "Secure Keyboard Entry, then try again.")
+            print(f"[flow] {_typing_permission()} is off or Secure Keyboard Entry "
+                  "is ON — left text on clipboard. Turn the one on / the other off, "
+                  "then try again.")
             return False
         from pynput.keyboard import Controller
         Controller().type(text)
@@ -9189,10 +9216,12 @@ def insert_text(text: str, cfg: dict) -> bool:
     # paste and DON'T touch/restore the clipboard beyond leaving our text on it.
     if not _ax_trusted():
         _pbcopy(text)
-        print("[flow] Accessibility NOT granted to this process — text left on "
-              "clipboard, press Cmd-V. (Grant Accessibility to Terminal, then "
-              "FULLY QUIT Terminal with Cmd-Q and relaunch — the grant is "
-              "cached per-process and won't apply to a running Terminal.)")
+        print(f"[flow] {_typing_permission()} is NOT granted"
+              + (" for all apps, only for chosen ones" if _trusted_with_some_apps() else "")
+              + " — text left on clipboard, press Cmd-V."
+              + ("" if _APP_INFO or _RUNNING_AS_APP_CHILD else
+                 " (Grant it to Terminal, then FULLY QUIT Terminal "
+                 "with Cmd-Q and relaunch.)"))
         return False
 
     # Guard 2: Secure Input blocks synthetic Cmd-V even with Accessibility.
@@ -9393,7 +9422,9 @@ def _trust_probe() -> None:
     """Log the effective TCC state so flow.log is self-diagnosing, not silent."""
     try:
         from ApplicationServices import AXIsProcessTrusted
-        print(f"[flow] AXIsProcessTrusted={AXIsProcessTrusted()}", flush=True)
+        print(f"[flow] AXIsProcessTrusted={AXIsProcessTrusted()}"
+              + (f", for all apps={_ax_trusted()}" if _macos_version() >= (27, 3) else ""),
+              flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"[flow] trust-probe (AX) unavailable: {e}", flush=True)
     try:
@@ -9571,6 +9602,54 @@ def _menu_actions_class():
         def stylesForApps_(self, sender):
             self._app._show_settings_window("Writing")
 
+        def showUpdate_(self, sender):
+            self._app._show_update_window()
+
+        # Main-thread half of _Updates.tell.
+        def updateNews_(self, _nothing):
+            app, up = self._app, self._app._updates
+            placed = up.state in ("ready", "installed")
+            try:
+                if placed:
+                    up.waiting = ""      # should the next line fail, it waits
+                    up.waiting = _what_a_restart_cuts_off(
+                        app, NSApplication.sharedApplication())
+                ctrl = app._update_ctrl
+                if ctrl is not None and ctrl._win.isVisible():
+                    ctrl.refresh()
+                elif (up.state == "failed" and up.asked        # it was hidden meanwhile
+                      or up.state in ("", "failed") and up.notice_due()):
+                    app._show_update_window(by_itself=True)
+                if up.state == "failed":
+                    up.asked = False
+                settings, news = app._settings_ctrl, (up.newest, up.state, up.looked,
+                                                      up.unanswered)
+                if news != getattr(self, "_update_news", None):
+                    self._update_news = news
+                    if settings is not None and settings._tab == "General":
+                        settings._refresh()
+            except Exception as e:  # noqa: BLE001
+                print(f"[flow] update: {e}", flush=True)
+            if placed:
+                self._finish_update(up)
+
+        @objc.python_method
+        def _finish_update(self, up):
+            """The new version lies beside the app. When a restart cuts nothing off, look
+            at it once more, swap the two and restart."""
+            if up.waiting is not None:
+                up.checked = False
+            elif up.state == "ready" and not up.checked:
+                up.check_again()         # on a thread, and then we are told again
+                return
+            elif up.state == "installed" or up.finish():
+                self.restart_(None)
+            else:
+                return
+            NSObject.cancelPreviousPerformRequestsWithTarget_selector_object_(
+                self, "updateNews:", None)
+            self.performSelector_withObject_afterDelay_("updateNews:", None, 2.0)
+
         # The standard About panel is a window like any other: when it is the last
         # one to close, the Dock icon has to go again. It stays "regular" otherwise,
         # and then the pill may not show over a full-screen app.
@@ -9677,8 +9756,8 @@ def _menu_actions_class():
             # ensure exactly one instance ends up running.
             try:
                 _relaunch_app_detached()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                print(f"[flow] couldn't start the restart: {e}", flush=True)
             NSApplication.sharedApplication().terminate_(None)
 
         def quit_(self, sender):
@@ -9742,7 +9821,7 @@ def _setup_problem(app) -> "tuple[str, str] | None":
     if not _ax_trusted() and any(
             c.get("insert_method", "clipboard") != "clipboard"
             for c in (app.cfg, *(app.cfg.get("app_profiles") or []))):
-        return "Turn On Accessibility…", "openPermissions:"
+        return f"Turn On {_typing_permission()}…", "openPermissions:"
     return None
 
 
@@ -9869,6 +9948,11 @@ def _refresh_status_menu(menu, app, target) -> None:
         if item.respondsToSelector_("setPreferredImageVisibility:"):
             item.setPreferredImageVisibility_(1)     # macOS 27 hides menu symbols
 
+    def update():
+        title = _update_menu_title(getattr(app, "_updates", None))
+        if title:
+            add(title, "showUpdate:")
+
     def dictate():
         if app.cfg.get("mode") != "hold":
             live["dictate"] = add("", "toggleDictation:")
@@ -9905,7 +9989,7 @@ def _refresh_status_menu(menu, app, target) -> None:
         add("Show Activity Log", "openLog:", to=sub)
 
     menu.removeAllItems()
-    for part in (header, setup, dictate, recent, tools, assistance):
+    for part in (header, setup, update, dictate, recent, tools, assistance):
         try:
             part()
         except Exception as e:  # noqa: BLE001
@@ -10514,6 +10598,8 @@ def _teach_controller_class():
                 ctrl._take_selection(True)
 
     class _TeachController(NSObject):
+        _open = False                    # whether its window is, maybe minimized
+
         def initWithApp_(self, app):
             self = objc.super(_TeachController, self).init()
             if self is None:
@@ -10708,6 +10794,7 @@ def _teach_controller_class():
         # -- opening --------------------------------------------------------
         @objc.python_method
         def show(self, sentence="", app="", edit=None, on_done=None):
+            self._open = True
             if (self._win.isVisible() and not self._form.isHidden()
                     and self._edit is None and not sentence and not edit):
                 # Asked for again: keep what is typed so far.
@@ -10994,6 +11081,7 @@ def _teach_controller_class():
                 self._timer = None
 
         def windowWillClose_(self, note):
+            self._open = False
             self._stop_timer()
             self._on_done = None
             NSOperationQueue.mainQueue().addOperationWithBlock_(
@@ -11251,6 +11339,8 @@ def _transcribe_controller_class():
             return bool(ctrl._handle_drop(sender))
 
     class _TranscribeController(NSObject):
+        _open = False                    # whether its window is, maybe minimized
+
         def initWithApp_(self, app):
             self = objc.super(_TranscribeController, self).init()
             if self is None:
@@ -11735,6 +11825,7 @@ def _transcribe_controller_class():
         # -- window lifecycle -----------------------------------------------
         @objc.python_method
         def show(self):
+            self._open = True
             app = NSApplication.sharedApplication()
             # ⌘O on this window itself (or "Transcribe File…" again): the
             # next step is picking the file.
@@ -11750,6 +11841,7 @@ def _transcribe_controller_class():
             # Closing the window is how most people say "stop": nothing is
             # left on screen to show the result, so don't keep the GPU busy.
             # Reopened before the part in progress ends, it says "Cancelling…".
+            self._open = False
             self.cancelTranscribe_(None)
             NSOperationQueue.mainQueue().addOperationWithBlock_(
                 lambda: _sync_activation_policy())
@@ -13682,6 +13774,10 @@ def _prompt_permission(key):
             from ApplicationServices import (AXIsProcessTrustedWithOptions,
                                              kAXTrustedCheckOptionPrompt)
             AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
+            if _macos_version() >= (27, 3):
+                # There it asks nothing. This puts früt Flow under + ▸ Recently Requested.
+                from Quartz import CGRequestPostEventAccess
+                CGRequestPostEventAccess()
         elif key == "input":
             from Quartz import CGRequestListenEventAccess
             CGRequestListenEventAccess()
@@ -13934,9 +14030,18 @@ def _settings_controller_class():
             "früt Flow swaps these every time, in every app.",
             "The app and the example help the writing model use the word "
             "correctly.")),
-        "ax": ("Accessibility", (
+        "ax": (_typing_permission(), (
             "macOS asks for this before an app may type into other apps. Without "
-            "it, früt Flow copies your text and you press ⌘V.",)),
+            "it, früt Flow copies your text and you press ⌘V.",
+            *(("Click + under the list and choose früt Flow. If it isn’t there, click "
+               "Choose App… and pick it in Applications. Then click Override System "
+               "Protections, OK beside each of the five warnings, and Allow, and enter "
+               "your password.",
+               "With Choose Apps it can’t type. If you clicked that, select früt Flow, "
+               "click − and add it again.",
+               "While früt Flow types, macOS may show a small mark with a number in the "
+               "menu bar. That is normal.")
+              if _macos_version() >= (27, 3) else ()))),
         "input": ("Input Monitoring", (
             "macOS asks for this before an app may notice a key while you work "
             "in another app. früt Flow uses it for your dictation key.",)),
@@ -14872,6 +14977,40 @@ def _settings_controller_class():
             self._choice(card, "Appearance", THEMES,
                          self._cfg("appearance", "system"),
                          apply_name="apply_appearance", segmented=True)
+            up = getattr(self._app, "_updates", None)
+            if not isinstance(up, _Updates):             # a script install
+                self._close(card, PANE_BOTTOM)
+                return
+            self._close(card)
+
+            card = self._card()
+            self._row(card, f"Version {_this_version()}",
+                      f"Version {up.newest} is on its way." if up.state in up.BUSY else
+                      f"Version {up.newest} is here." if up.newest else
+                      "GitHub didn’t answer. Check your internet connection."
+                      if up.unanswered else
+                      "Not checked yet." if not up.looked else
+                      "This is the newest one."
+                      if 0 <= time.time() - up.looked < 2 * up.LOOK_EVERY else
+                      f"Last checked {relative_time(up.looked)}.",
+                      self._button("Show…" if up.state in up.BUSY else "Update…",
+                                   "showUpdate:") if up.newest else
+                      self._button("Check Now", "checkForUpdate:"))
+            looks = bool(self._cfg("check_for_updates", True))
+            self._row(card, "Look for new versions",
+                      "Once a day, früt Flow asks GitHub for the newest version number. "
+                      "Nothing about you is sent.",
+                      self._switch("check_for_updates", looks,
+                                   apply_name="apply_check_for_updates"))
+            self._by_itself = None
+            if up.can_install():
+                self._by_itself = self._switch(
+                    "install_updates", bool(self._cfg("install_updates", False)),
+                    apply_name="apply_install_updates")
+                self._by_itself.setEnabled_(looks)
+                self._row(card, "Install new versions automatically",
+                          "When you haven’t dictated for a while. früt Flow restarts "
+                          "for a few seconds.", self._by_itself)
             self._close(card, PANE_BOTTOM)
 
         @objc.python_method
@@ -14995,7 +15134,8 @@ def _settings_controller_class():
             card = self._card()
             self._row(card, "Your voice and text stay on this Mac",
                       "There is no account and no cloud. früt Flow goes online only "
-                      "to download its speech and writing models.",
+                      "to download its speech and writing models"
+                      + (", and for new versions of itself." if _this_version() else "."),
                       icon=_symbol_image("lock.shield", 18.0))
             self._close(card)
 
@@ -15003,7 +15143,7 @@ def _settings_controller_class():
             card = self._card()
             self._perm_row(card, "mic", "Microphone", "To hear you while you dictate.",
                            "mic", "Privacy_Microphone")
-            self._perm_row(card, "ax", "Accessibility",
+            self._perm_row(card, "ax", _typing_permission(),
                            "To put the text into the app you’re using.",
                            "accessibility", "Privacy_Accessibility")
             self._perm_row(card, "input", "Input Monitoring",
@@ -15236,6 +15376,16 @@ def _settings_controller_class():
                 subprocess.Popen([OPEN, url])
             except Exception:  # noqa: BLE001
                 pass
+
+        def showUpdate_(self, _sender):
+            self._app._show_update_window()
+
+        def checkForUpdate_(self, sender):
+            sender.setEnabled_(False)            # until the answer redraws the pane,
+            self._app._menu_target._update_news = None       # even the same one again
+            up = self._app._updates
+            up.unanswered = False
+            threading.Thread(target=lambda: up.look() or up.tell(), daemon=True).start()
 
         def restartNow_(self, _sender):
             self._app._menu_target.restart_(None)
@@ -16131,6 +16281,17 @@ def _settings_controller_class():
                 self._show_hotkey()
 
         @objc.python_method
+        def apply_check_for_updates(self, on):
+            if self._by_itself is not None:
+                self._by_itself.setEnabled_(on)      # without looking, nothing to install
+
+        @objc.python_method
+        def apply_install_updates(self, _on):
+            up = self._app._updates
+            up.chosen = True                         # the update window asks no more
+            up._save()
+
+        @objc.python_method
         def apply_indicator(self, on):
             # Switched off during a recording, it goes now, not when the key is let go.
             hud = getattr(self._app, "_hud", None)
@@ -16371,7 +16532,7 @@ def _onboarding_controller_class():
     PERMS = (
         ("mic", "mic.fill", "Microphone",
          "So it can hear you while you dictate."),
-        ("ax", "accessibility", "Accessibility",
+        ("ax", "accessibility", _typing_permission(),
          "So it can put your words where you’re typing."),
         ("input", "keyboard.fill", "Input Monitoring",
          "So it notices when you press your dictation key."),
@@ -16921,8 +17082,8 @@ def _onboarding_controller_class():
                 return "Now try it", do, ""
             # Without Accessibility nothing can be pasted: every dictation lands
             # on the clipboard. Don't pretend that is finished.
-            return ("Almost there", do, "Until Accessibility is on, your words are "
-                                        "copied. Press ⌘V to paste.")
+            return ("Almost there", do, f"Until {_typing_permission()} is on, your "
+                                        "words are copied. Press ⌘V to paste.")
 
         @objc.python_method
         def _try_mode_for(self, on, key_works):
@@ -17074,7 +17235,7 @@ def _onboarding_controller_class():
                 if self._copies_only:
                     words = "That’s it. Press ⌘V in any app."
                 elif not self._ax_ok:
-                    words = ("That’s it. Once Accessibility is on, your words "
+                    words = (f"That’s it. Once {_typing_permission()} is on, your words "
                              "appear by themselves.")
                 else:
                     words = "That’s it. It works in any app."
@@ -17196,7 +17357,8 @@ def _onboarding_controller_class():
             here = state == "current"
             asks = key == "mic" and here and _mic_status() in (0, None)
             tried = here and key in self._back_from and not asks
-            look = (state, asks, tried, self._repair)
+            some_apps = here and key == "ax" and _trusted_with_some_apps()
+            look = (state, asks, tried, self._repair, some_apps)
             if row["state"] == look:
                 return
             row["state"] = look
@@ -17217,6 +17379,20 @@ def _onboarding_controller_class():
                     "Turn on früt Flow in the list. If it’s already on, turn it off "
                     "and on again, or restart früt Flow." if self._repair else
                     "Turn on früt Flow in the list, then come back.")
+                if key == "ax" and _macos_version() >= (27, 3):
+                    # No switch any more: it has to be added, macOS highlights the button
+                    # that isn't enough, and what is in the list can't be added again.
+                    row["how"].setStringValue_(
+                        "früt Flow can’t type with Choose Apps. Select it in the list and "
+                        "click\u00a0−. Then click\u00a0+, choose it again, and click Override "
+                        "System Protections, every OK, and Allow." if some_apps else
+                        ("It’s still off. " if tried else "") + "If früt Flow is in the list, "
+                        "select it and click\u00a0−. Click\u00a0+, choose it, then Override "
+                        "System Protections, not Choose Apps. Scroll down, click every OK, "
+                        "then Allow." if tried or self._repair else
+                        "Click + and choose früt Flow, or pick it from Applications. Click "
+                        "Override System Protections, not Choose Apps. Scroll down, click "
+                        "every OK, then Allow. The red warning is normal for apps that type.")
             row["name"].setTextColor_(G.TEXT_2 if state == "waiting" else G.TEXT_1)
             row["icon"].setContentTintColor_(ACCENT if here else G.TEXT_2)
             row["box"].setBorderColor_(ACCENT if here else G.SEPARATOR)
@@ -17545,6 +17721,8 @@ class FlowApp:
         # "Transcribe an audio file" window (built lazily on first open).
         self._transcribe_ctrl = None
         self._teach_ctrl = None       # the Teach a Word panel, built on first use
+        self._update_ctrl = None      # the window about a newer version, likewise
+        self._updates = None          # looks for one; None in a script install
         # "History" window — the app's home page (built lazily on first open).
         self._history_ctrl = None
         # Onboarding window (built lazily on first open).
@@ -18819,7 +18997,8 @@ class FlowApp:
         # Deleting uses synthetic keystrokes, same as paste: needs Accessibility and
         # is blocked by Secure Input.
         if not _ax_trusted() or _secure_input_active():
-            return _refuse("can't undo — Accessibility not granted or Secure Input on.")
+            return _refuse(f"can't undo — {_typing_permission()} not granted or Secure "
+                           "Input on.")
 
         # SAFETY: if the app exposes its text to Accessibility, confirm the words we
         # inserted are STILL the tail of the field (some fields trim the leading/
@@ -19698,6 +19877,9 @@ class FlowApp:
 
     def _shutdown_runtime(self) -> None:
         """Release lifecycle resources that otherwise survive until hard exit."""
+        updates = getattr(self, "_updates", None)
+        if updates is not None:
+            updates.stop()
         timer = self._learn_timer
         self._learn_timer = None
         if timer is not None:
@@ -19813,11 +19995,9 @@ class FlowApp:
         if self.cfg["insert_method"] == "paste":
             if not _ax_trusted():
                 who = "frutflow" if self._app_mode else "the app running this (Terminal)"
-                print(f"[flow] WARNING: Accessibility is NOT granted to {who} — "
+                print(f"[flow] WARNING: {_typing_permission()} is NOT granted to {who} — "
                       "auto-paste will fail and dictation will be left on the "
-                      "clipboard. Grant Accessibility in System Settings ▸ "
-                      "Privacy & Security ▸ Accessibility, then Restart the app "
-                      "(the grant is cached per-process).",
+                      "clipboard. Allow it in System Settings ▸ Privacy & Security.",
                       flush=True)
             if _secure_input_active():
                 print("[flow] WARNING: Secure Keyboard Entry is ON in some app — "
@@ -20174,6 +20354,17 @@ class FlowApp:
         except Exception as e:  # noqa: BLE001
             print(f"[flow] couldn't open Teach a Word: {e}", flush=True)
 
+    def _show_update_window(self, by_itself: bool = False) -> None:
+        """Open the window about a newer version; `by_itself`: without taking the
+        keyboard from the app in front."""
+        try:
+            self._updates.was_told()
+            if self._update_ctrl is None:
+                self._update_ctrl = _update_controller_class().alloc().initWithApp_(self)
+            self._update_ctrl.show(by_itself)
+        except Exception as e:  # noqa: BLE001
+            print(f"[flow] couldn't open the update window: {e}", flush=True)
+
     def _show_transcribe_window(self) -> None:
         """Open (or re-focus) the 'Transcribe an audio file' window. Built lazily."""
         try:
@@ -20219,6 +20410,10 @@ class FlowApp:
 
         target = _menu_actions_class().alloc().initWithApp_(self)
         self._menu_target = target
+        if _this_version():
+            self._updates = _MacUpdates(self, lambda: (
+                target.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "updateNews:", None, False))).start()
         # Make `target` the app delegate too, so clicking the app's Dock/Finder
         # icon (a "reopen" while it's already running) opens the History window.
         app.setDelegate_(target)
@@ -20598,13 +20793,859 @@ def _reset_permissions(services) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Updates
+#
+# The downloaded app looks once a day whether there is a newer version and says so: with a
+# notice, again a week after "Later", and in the menu. On a Mac it installs it when asked,
+# or by itself if you chose that. A script install is updated by whoever installed it:
+# nothing here runs there.
+# ---------------------------------------------------------------------------
+
+UPDATE_PATH = CONFIG_DIR / "update.json"      # when it looked, what it found and has said
+_RELEASES = "https://github.com/torty9/frut-flow/releases"
+_DOWNLOAD_PAGE = "https://frut.energy/frutflow"
+_UPDATE_DMG = "frut-Flow-macOS.dmg"
+_UPDATE_FOLDER = ".frutflow-update-"          # beside the app: only there can it be swapped
+
+
+def _this_version() -> str:
+    """The version of the downloaded app; "" for a script install or a test build."""
+    version = str(_APP_INFO.get("CFBundleShortVersionString", ""))
+    return version if SELF_CONTAINED_APP is not None and version != "0.0.0" else ""
+
+
+def _version_tuple(text) -> tuple:
+    found = re.fullmatch(r"(\d{1,4})\.(\d{1,4})\.(\d{1,4})", str(text))
+    return tuple(map(int, found.groups())) if found else ()
+
+
+def _web_opener(*handlers):
+    """For urllib: through the proxy set on this computer, trusting certifi's root
+    certificates besides the system's. A fresh Windows fetches some of its own only when
+    a program asks Windows for them, and Python doesn't."""
+    import ssl
+    import urllib.request
+    trusted = ssl.create_default_context()
+    # Python 3.13 refuses the root certificates of some virus scanners and company
+    # networks over a formality. Chain, dates and names are still checked.
+    trusted.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    try:
+        import certifi
+        trusted.load_verify_locations(certifi.where())
+    except (ImportError, OSError):
+        pass
+    return urllib.request.build_opener(urllib.request.HTTPSHandler(context=trusted), *handlers)
+
+
+def _newest_release() -> str:
+    """The number of the newest release. GitHub answers this one small request with the
+    address of that release. Nothing about this computer or its user is in it."""
+    import urllib.error
+    import urllib.request
+
+    class Stay(urllib.request.HTTPRedirectHandler):        # the address is the answer
+        def redirect_request(self, *_args):
+            return None
+    ask = urllib.request.Request(_RELEASES + "/latest", method="HEAD",
+                                 headers={"User-Agent": "frut-flow"})
+    try:
+        answer = _web_opener(Stay).open(ask, timeout=20.0)
+    except urllib.error.HTTPError as e:
+        answer = e
+    with answer:
+        found = re.fullmatch(re.escape(_RELEASES) + r"/tag/v([0-9.]+)",
+                             answer.headers.get("Location") or "")
+        if not found or not _version_tuple(found[1]):
+            raise OSError(f"GitHub named no release (answer {answer.status})")
+    return found[1]
+
+
+def _network_now() -> str:
+    """"good", "none", or "metered": online through a phone, or saving data (Low Data
+    Mode). macOS tells by refusing a request that may not use such a network, so this
+    makes one."""
+    try:
+        from Foundation import (NSURL, NSMutableURLRequest, NSURLSession,
+                                NSURLErrorNetworkUnavailableReasonKey,
+                                NSURLSessionConfiguration)
+        ask = NSMutableURLRequest.requestWithURL_(NSURL.URLWithString_(_RELEASES + "/latest"))
+        ask.setHTTPMethod_("HEAD")
+        ask.setTimeoutInterval_(20.0)
+        ask.setAllowsExpensiveNetworkAccess_(False)
+        ask.setAllowsConstrainedNetworkAccess_(False)
+        # macOS would name its version and your languages here.
+        ask.setValue_forHTTPHeaderField_("frut-flow", "User-Agent")
+        ask.setValue_forHTTPHeaderField_("en", "Accept-Language")
+        answers = queue.Queue()
+
+        def answer(_data, _response, error):
+            answers.put("good" if error is None else "metered" if error.userInfo().get(
+                NSURLErrorNetworkUnavailableReasonKey) is not None else "none")
+        session = NSURLSession.sessionWithConfiguration_(
+            NSURLSessionConfiguration.ephemeralSessionConfiguration())
+        session.dataTaskWithRequest_completionHandler_(ask, answer).resume()
+        session.finishTasksAndInvalidate()
+        return answers.get(timeout=30.0)
+    except queue.Empty:
+        return "none"
+    except Exception as e:  # noqa: BLE001
+        print(f"[flow] couldn't tell what kind of network this is: {e}", flush=True)
+        return "good"
+
+
+class _UpdateProblem(Exception):
+    """Why a version can't be installed, in words for the window, and what to do then.
+    `lasting`: another try would only fetch it for nothing."""
+
+    TRY = "You can try again, or get the new version from the download page."
+    LATER = "Please try again later."
+    # It may not be ours, and the download page has the same file.
+    DONT = "Please don’t install this version by hand either. Try again in a few days."
+
+    def __init__(self, words: str, advice: str = TRY, lasting: bool = False):
+        super().__init__(words)
+        self.advice, self.lasting = advice, lasting
+
+
+class _Updates:
+    """Looks for a newer version. The menu, the notice and Settings show `newest` ("" when
+    there is none), `state`, `done` and `total` bytes, and `problem`. `tell()` is called,
+    from any thread, whenever one of them has changed. Windows uses this as it is.
+    _MacUpdates can also install: `state` then goes from "" over "fetching" and "ready" to
+    "installed", or to "failed"."""
+
+    LOOK_EVERY = 24 * 3600.0
+    REMIND_AFTER = 7 * 24 * 3600.0       # "Later" is not "never"
+    GIVE_UP = 3                          # tries to install one version by itself
+    BUSY = ("fetching", "ready", "installed")
+
+    def __init__(self, app, tell):
+        self.app, self.tell = app, tell
+        saved = _read_json(UPDATE_PATH, {})
+        saved = saved if isinstance(saved, dict) else {}
+
+        def number(key):
+            value = saved.get(key)
+            return float(value) if isinstance(value, (int, float)) and abs(value) < 1e12 else 0.0
+        self.looked, self.told_at = number("looked"), number("told_at")
+        self.told = str(saved.get("told", ""))
+        self.chosen = saved.get("chosen") is True      # whether to install by itself
+        self.newest = self._if_newer(saved.get("newest", ""))
+        self.failures = int(number("failures"))        # tries by itself, for `newest`
+        # The highest version that ever ran here: whoever goes back from it has a reason.
+        self.ran = max(str(saved.get("ran", "")), _this_version(), key=_version_tuple)
+        self.state, self.problem, self.done, self.total = "", "", 0, 0
+        self.asked = False               # someone clicked Update, so don't wait for long
+        self.waiting = None              # what a restart would cut off now, in words
+        self.checked = False             # the new version, just now
+        self.advice = ""                 # what to do about `problem`
+        self.metered = False             # it would go through a phone, so it asks first
+        self.unanswered = False          # the last look got no answer
+        self._next_try, self._checking = 0.0, False
+        self._child = self._new = self._work = None
+        self._lock, self._over = threading.Lock(), threading.Event()
+
+    @staticmethod
+    def _if_newer(version) -> str:
+        version = str(version)
+        return version if _version_tuple(version) > _version_tuple(_this_version()) else ""
+
+    def _save(self) -> None:
+        try:
+            _write_private_json(UPDATE_PATH, {
+                "looked": self.looked, "newest": self.newest, "failures": self.failures,
+                "told": self.told, "told_at": self.told_at, "chosen": self.chosen,
+                "ran": self.ran})
+        except OSError as e:
+            print(f"[flow] couldn't save {UPDATE_PATH.name}: {e}", flush=True)
+
+    # --- looking ------------------------------------------------------------
+    def start(self) -> "_Updates":
+        threading.Thread(target=self._run, name="frutflow-updates", daemon=True).start()
+        return self
+
+    def stop(self) -> None:
+        """früt Flow quits, and with it whatever is under way."""
+        self._over.set()
+        child = self._child
+        if child is not None:
+            child.kill()
+        if self.asked and self.state in ("fetching", "ready"):
+            self.told_at = 0.0           # wanted, but not in yet: say so again next time
+            self._save()
+
+    def _run(self) -> None:
+        self._save()                     # the version that runs here now
+        if self._over.wait(60.0):        # let the app start in peace
+            return
+        self._tidy_up()
+        while True:
+            try:
+                self._tick()
+            except Exception as e:  # noqa: BLE001  never worth more than a line
+                print(f"[flow] updates: {e}", flush=True)
+            if self._over.wait(60.0):
+                return
+
+    def _tick(self) -> None:
+        if self.state in self.BUSY:
+            return
+        if (self.app.cfg.get("check_for_updates", True) and time.monotonic() >= self._next_try
+                and not 0 <= time.time() - self.looked < self.LOOK_EVERY):
+            self.look()
+        if self.by_itself() and self.state != "failed" and self.quiet(600.0):
+            network = self._network()    # that takes a moment
+            self.metered = network == "metered"
+            if network == "good" and self.by_itself():
+                self.install(asked=False)
+                return
+        if self.notice_due():
+            self.tell()
+
+    def look(self) -> bool:
+        """Ask GitHub now. False if there was no answer."""
+        try:
+            newest = self._if_newer(_newest_release())
+        except Exception as e:  # noqa: BLE001  offline, usually
+            self._next_try, self.unanswered = time.monotonic() + 3600.0, True
+            print(f"[flow] couldn't look for a newer version: {e}", flush=True)
+            return False
+        self.looked, self.unanswered = time.time(), False
+        with self._lock:
+            if self.state not in self.BUSY:            # else that one goes in first
+                if newest != self.newest:
+                    self.newest, self.failures, self.state = newest, 0, ""
+                    if newest:
+                        print(f"[flow] version {newest} is available.", flush=True)
+                if self.state == "failed":
+                    self.state = ""                    # another day, another try
+        self._save()
+        self.tell()
+        return True
+
+    def quiet(self, seconds: float) -> bool:
+        """No dictation now, nor in the last `seconds`."""
+        app = self.app
+        if _dictation_active(app) or getattr(app, "_last_glyph", None) not in (None, "🎙️", "⚠️"):
+            return False
+        try:                             # it counts every dictation
+            return not 0 <= time.time() - STATS_PATH.stat().st_mtime < seconds
+        except OSError:
+            return True
+
+    def notice_due(self) -> bool:
+        return bool(self.newest and self.app.cfg.get("check_for_updates", True)
+                    and (self.metered or not self.by_itself())
+                    and (self.told != self.newest
+                         or not 0 <= time.time() - self.told_at < self.REMIND_AFTER)
+                    and self.quiet(60.0))
+
+    def was_told(self) -> None:
+        self.told, self.told_at = self.newest, time.time()
+        self._save()
+
+    def can_install(self) -> bool:
+        return False
+
+    def switched_on(self) -> bool:
+        """Whether new versions are to go in by themselves."""
+        return bool(self.app.cfg.get("install_updates", False)
+                    and self.app.cfg.get("check_for_updates", True))
+
+    def by_itself(self) -> bool:
+        """Whether `newest` goes in without a question. Not if it already ran here:
+        someone went back from it. Nor if it has failed too often."""
+        return bool(self.newest and self.switched_on() and self.failures < self.GIVE_UP
+                    and _version_tuple(self.newest) > _version_tuple(self.ran)
+                    and self.can_install())
+
+    # What only _MacUpdates does. (Nothing above may need one of macOS's tools.)
+    def _tidy_up(self) -> None:
+        pass
+
+    def _network(self) -> str:
+        return "good"
+
+    def install(self, asked: bool = True) -> None:
+        pass
+
+
+class _MacUpdates(_Updates):
+    """Also fetches the new version, checks it and puts it in the old one's place."""
+
+    def __init__(self, app, tell):
+        super().__init__(app, tell)
+        # Only what an earlier run left. Whatever this one makes it also clears away.
+        self._leftovers = _update_folders()
+
+    def _tidy_up(self) -> None:
+        _clear_update_folders(self._leftovers)
+
+    def _network(self) -> str:
+        return _network_now()
+
+    def can_install(self) -> bool:
+        here = SELF_CONTAINED_APP
+        return (here is not None and not _opened_from_the_download()
+                and os.access(here.parent, os.W_OK)
+                and os.access(here, os.W_OK))          # not if another user put it there
+
+    def install(self, asked: bool = True) -> None:
+        """Fetch and check the new version on a thread. Once `state` is "ready", the main
+        thread swaps the two and restarts when that cuts nothing off. Asked for while
+        this is under way, it no longer waits for ten quiet minutes."""
+        with self._lock:
+            busy = self.state in self.BUSY
+            if busy:
+                self.asked = self.asked or asked
+            elif not self.newest:
+                return
+            else:
+                self.asked, self.state, self.problem = asked, "fetching", ""
+                self.done, self.total, self.waiting = 0, 0, None
+        self.tell()
+        if not busy:
+            threading.Thread(target=self._install, args=(self.newest,),
+                             name="frutflow-update", daemon=True).start()
+
+    def _install(self, version: str) -> None:
+        import tempfile
+        try:
+            home = SELF_CONTAINED_APP.parent
+            if shutil.disk_usage(home).free < 3 * 10 ** 9:
+                raise _UpdateProblem(self.NO_SPACE)
+            self._work = work = Path(tempfile.mkdtemp(prefix=_UPDATE_FOLDER, dir=home))
+            # Not every disk can exchange two folders. Better to know before 400 MB.
+            one, two = work / "one", work / "two"
+            one.mkdir()
+            two.mkdir()
+            try:
+                _swap_folders(one, two)
+            except OSError as e:
+                print(f"[flow] no folders can be swapped in {home}: {e}", flush=True)
+                raise _UpdateProblem("früt Flow can’t replace itself on this disk.",
+                                     lasting=True) from None
+            self._new = self._fetch(version, work)
+            self.checked, self.state = True, "ready"
+            self.tell()
+        except Exception as e:  # noqa: BLE001
+            self._failed(e)
+
+    def _failed(self, why: Exception) -> None:
+        if self._over.is_set():          # früt Flow is quitting: that's why
+            return
+        print(f"[flow] couldn't install version {self.newest}: {why}", flush=True)
+        if not isinstance(why, _UpdateProblem):
+            why = _UpdateProblem("Something went wrong. früt Flow is unchanged.")
+        self.problem, self.advice = str(why), why.advice
+        if why.lasting:
+            self.failures = self.GIVE_UP
+        elif not self.asked:
+            self.failures += 1
+        work, self._work = self._work, None
+        self.state = "failed"
+        self._save()
+        self.tell()
+        if work is not None:             # a gigabyte takes a moment
+            threading.Thread(target=shutil.rmtree, args=(work, True), daemon=True,
+                             name="frutflow-update").start()
+
+    NO_SPACE = "There isn’t enough free space. It takes about 3 GB."
+    BROKEN = "The download is damaged. früt Flow is unchanged."
+    NO_UPDATES = "This copy of früt Flow can’t update itself."
+
+    def _run_tool(self, problem: _UpdateProblem, *cmd, seconds: float = 300.0) -> str:
+        """The output of one of macOS's tools; `problem` is raised if it says no."""
+        if self._over.is_set():
+            raise problem
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              errors="replace") as child:
+            self._child = child
+            if self._over.is_set():      # it quit just now
+                child.kill()
+            try:
+                out, err = child.communicate(timeout=seconds)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                raise
+            finally:
+                self._child = None
+        if child.returncode:
+            print(f"[flow] {Path(cmd[0]).name}: {(err or out).strip()[-300:]}", flush=True)
+            raise problem
+        return out
+
+    def _fetch(self, version: str, work: Path) -> Path:
+        """The app of release `version`, unpacked in `work`. It has to prove that it is
+        ours before anything is touched: complete, signed by whoever signed the running
+        app, approved by Apple, made for this macOS, and the version it is said to be."""
+        import hashlib
+        import plistlib
+        dont = _UpdateProblem.DONT
+        broken = _UpdateProblem(self.BROKEN, dont)
+        foreign = _UpdateProblem("The download isn’t from früt Flow’s maker. It wasn’t installed.",
+                                 dont, lasting=True)
+        rule = self._our_signature()
+        base = os.environ.get("FRUTFLOW_RELEASE_URL") or f"{_RELEASES}/download/v{version}"
+        dmg = work / _UPDATE_DMG
+        self._download(f"{base}/SHA256SUMS", work / "sums", most=100_000)
+        self._download(f"{base}/{_UPDATE_DMG}", dmg, most=2 * 10 ** 9, show=True)
+        want = [line.split()[0] for line in (work / "sums").read_text().splitlines()
+                if line.split()[1:] == [_UPDATE_DMG]]
+        digest = hashlib.sha256()
+        with open(dmg, "rb") as f:
+            while block := f.read(4 << 20):
+                digest.update(block)
+        if want != [digest.hexdigest()]:
+            raise broken
+
+        # The disk image has our signature, too, under its own name. Nobody else's is
+        # opened: that alone would let its maker's data into macOS.
+        self._run_tool(foreign, "/usr/bin/codesign", "--verify", "--strict",
+                       "-R", "=" + rule.partition(" and ")[2], str(dmg))
+        disk, new = work / "disk", work / "new" / SELF_CONTAINED_APP.name
+        disk.mkdir()
+        self._run_tool(broken, "/usr/bin/hdiutil", "attach", "-quiet", "-noverify", "-nobrowse",
+                       "-readonly", "-noautoopen", "-mountpoint", str(disk), str(dmg))
+        try:
+            app = disk / "frutflow.app"
+            self._run_tool(foreign, "/usr/bin/codesign", "--verify", "--deep", "--strict",
+                           "-R", "=" + rule, str(app))
+            self._run_tool(_UpdateProblem("Apple hasn’t approved the download. It wasn’t installed.",
+                                          dont, lasting=True),
+                           "/usr/sbin/spctl", "--assess", "--type", "execute", str(app))
+            with open(app / "Contents/Info.plist", "rb") as f:
+                needs = str(plistlib.load(f).get("LSMinimumSystemVersion", "0"))
+            if tuple(map(int, re.findall(r"\d+", needs)[:2])) > _macos_version():
+                raise _UpdateProblem(f"It needs macOS {needs} or later.",
+                                     "To get the new version, update macOS first.", lasting=True)
+            self._run_tool(_UpdateProblem("The new version couldn’t be copied. "
+                                          "früt Flow is unchanged."),
+                           "/usr/bin/ditto", str(app), str(new))
+        finally:
+            _eject(disk)
+        dmg.unlink()
+        self._check_copy(new, rule, version)
+        _to_disk(new)
+        return new
+
+    def _check_copy(self, new: Path, rule: str, version: str) -> None:
+        """What lies beside the app is what will run: whole, ours, the promised version,
+        and with the program that restarts früt Flow in its usual place."""
+        import plistlib
+        broken = _UpdateProblem(self.BROKEN, _UpdateProblem.DONT)
+        self._run_tool(broken, "/usr/bin/codesign", "--verify", "--deep", "--strict",
+                       "-R", "=" + rule, str(new))
+        with open(new / "Contents/Info.plist", "rb") as f:
+            info = plistlib.load(f)
+        if (info.get("CFBundleShortVersionString"), info.get("CFBundleIdentifier")) != (
+                version, APP_BUNDLE_ID):
+            raise broken
+        python = Path(sys.executable)
+        python = python.parent.resolve() / python.name
+        if (python.is_relative_to(SELF_CONTAINED_APP)
+                and not os.access(new / python.relative_to(SELF_CONTAINED_APP), os.X_OK)):
+            raise _UpdateProblem(self.NO_UPDATES, lasting=True)
+
+    def _our_signature(self) -> str:
+        """The rule by which macOS recognizes this app: its id, and its maker's team at
+        Apple. Whatever replaces it has to meet it, and so keeps its permissions."""
+        cannot = _UpdateProblem(self.NO_UPDATES, lasting=True)
+        said = self._run_tool(cannot, "/usr/bin/codesign", "-d", "-r-", str(SELF_CONTAINED_APP))
+        rule = said.partition("designated => ")[2].strip()
+        if (not rule.startswith(f'identifier "{APP_BUNDLE_ID}" and anchor apple generic and ')
+                or "certificate leaf[subject.OU] = " not in rule):
+            raise cannot                 # a test build
+        return rule
+
+    def _download(self, url: str, to: Path, most: int, show: bool = False) -> None:
+        import urllib.request
+        offline = _UpdateProblem("The download stopped. Check your internet connection.")
+        proxy = urllib.request.getproxies().get("https")       # curl doesn't look for it
+        curl = ["/usr/bin/curl", "-q",   # first: without your ~/.curlrc
+                "-fsSL", "--proto", "=https,file", "--proto-redir", "=https",
+                "--connect-timeout", "20", "--max-filesize", str(most), "-A", "frut-flow",
+                *(["--proxy", proxy]
+                  if proxy and not urllib.request.proxy_bypass("github.com") else [])]
+        if show:
+            head = self._run_tool(offline, *curl, "-I", url, seconds=90.0)
+            sizes = re.findall(r"(?im)^content-length:\s*(\d+)", head)
+            self.total = int(sizes[-1]) if sizes else 0
+        for attempt in range(5):         # each goes on where the last one stopped
+            if self._over.is_set():
+                break
+            with subprocess.Popen(
+                    [*curl, "--retry", "3", "--speed-limit", "1000", "--speed-time", "60",
+                     "-C", "-", "-o", str(to), url],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as child:
+                self._child = child
+                if self._over.is_set():  # it quit just now
+                    child.kill()
+                while child.returncode is None:
+                    try:
+                        child.wait(0.5)
+                    except subprocess.TimeoutExpired:
+                        if show and to.exists():
+                            self.done = to.stat().st_size
+                            self.tell()
+                said = child.stderr.read().decode(errors="replace").strip()
+            self._child = None
+            if child.returncode == 0:
+                if show:
+                    self.done = self.total = to.stat().st_size
+                    self.tell()
+                return
+            print(f"[flow] download interrupted: {said[-200:]}", flush=True)
+            if child.returncode == 23:   # it couldn't be written
+                raise _UpdateProblem(self.NO_SPACE)
+            if child.returncode in (22, 37, 63):       # it isn't there, or far too large
+                raise _UpdateProblem("GitHub couldn’t deliver the download.",
+                                     _UpdateProblem.LATER)
+            if self._over.wait(2.0 ** attempt):
+                break
+        raise offline
+
+    def check_again(self) -> None:
+        """The new version may have lain there for hours. Look at it once more, on a
+        thread, right before it takes the old one's place; then `checked` is set."""
+        with self._lock:
+            if self._checking:
+                return
+            self._checking = True
+
+        def look():
+            try:
+                self._check_copy(self._new, self._our_signature(), self.newest)
+                self.checked, self._checking = True, False
+                self.tell()
+            except Exception as e:  # noqa: BLE001
+                self._checking = False
+                self._failed(e)
+        threading.Thread(target=look, name="frutflow-update", daemon=True).start()
+
+    def finish(self) -> bool:
+        """Put the new version in the old one's place. True: restart now."""
+        try:
+            _swap_folders(self._new, SELF_CONTAINED_APP)
+        except OSError as e:
+            print(f"[flow] couldn't replace {SELF_CONTAINED_APP}: {e}", flush=True)
+            self._failed(_UpdateProblem("macOS didn’t let früt Flow replace itself.",
+                                        lasting=True))
+            return False
+        self.state = "installed"
+        print(f"[flow] version {self.newest} is in place; restarting.", flush=True)
+        return True
+
+
+def _swap_folders(a: Path, b: Path) -> None:
+    """Exchange two folders of one volume in a single step, so that there is never a
+    moment without an app, or with half of one."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renamex_np(os.fsencode(a), os.fsencode(b), 2) != 0:       # RENAME_SWAP
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def _to_disk(path: Path) -> None:
+    """Return once everything written to this disk is really on it: a power cut right
+    after the swap must not leave an app of empty files."""
+    import ctypes
+    ctypes.CDLL(None).sync_volume_np(os.fsencode(path), 1 | 2)     # FULLSYNC | WAIT
+
+
+def _eject(disk: Path) -> None:
+    try:
+        subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", "-force", str(disk)],
+                       capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"[flow] couldn't eject the download: {e}", flush=True)
+
+
+def _update_folders() -> "list[Path]":
+    """What updates have left beside the app: the version before, or half a download."""
+    found = []
+    if SELF_CONTAINED_APP is not None:
+        for old in SELF_CONTAINED_APP.parent.glob(_UPDATE_FOLDER + "*"):
+            try:
+                if old.stat().st_uid == os.getuid():
+                    found.append(old)
+            except OSError:
+                pass
+    return found
+
+
+def _clear_update_folders(folders: "list[Path]") -> None:
+    for old in folders:
+        if os.path.ismount(old / "disk"):              # quit while it was being checked
+            _eject(old / "disk")
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def _update_menu_title(updates) -> str:
+    """The update's line in the menu, or "" while there is none."""
+    if updates is None or not updates.newest:
+        return ""
+    if updates.state in ("ready", "installed") and not updates.asked:
+        return f"Restart to Update to früt Flow {updates.newest}…"
+    if updates.state in updates.BUSY:
+        return f"Installing früt Flow {updates.newest}…"
+    return f"Update to früt Flow {updates.newest}…"
+
+
+def _update_words(updates) -> "tuple[str, str, str]":
+    """(headline, text, status line) of the update window."""
+    head, have = f"früt Flow {updates.newest} ", _this_version()
+    stays = "Your settings, history and learned words stay."
+    if updates.state == "failed":
+        return (head + "wasn’t installed",
+                f"You still have {have}, and it works as before. {updates.advice}",
+                updates.problem)
+    if updates.state in ("ready", "installed"):
+        if not updates.asked:
+            return (head + "is ready", "It restarts by itself when you haven’t dictated for "
+                    "ten minutes and no früt Flow window is open." if updates.switched_on()
+                    else "It goes in when you click Restart Now.", "")
+        return (head + "is on its way",
+                updates.waiting or "früt Flow restarts in a moment.", "Almost done…")
+    if updates.state == "fetching":
+        text = "You can keep dictating. früt Flow restarts by itself when " + (
+            "it’s done." if updates.asked else "you haven’t dictated for ten minutes.")
+        return (head + "is on its way", text,
+                ("Checking the new version…" if updates.done else "Connecting…")
+                if not updates.total or updates.done >= updates.total else
+                f"{updates.done / 1e6:.0f} of {updates.total / 1e6:.0f} MB")
+    if not updates.can_install():
+        return (head + "is here", f"You have {have}. Click Download, quit früt Flow, then drag "
+                f"the new one onto Applications. {stays}", "")
+    return head + "is here", f"You have {have}. This usually takes a few minutes. {stays}", ""
+
+
+def _what_a_restart_cuts_off(app, ns) -> "str | None":
+    """In words for the update window, or "" while you dictate; None: nothing. `ns` is the
+    NSApplication."""
+    def there(ctrl):                     # minimized, or hidden with the app: still there
+        return ctrl is not None and ctrl._open and (
+            ctrl._win.isVisible() or ctrl._win.isMiniaturized() or ns.isHidden())
+    updates, file, teach = app._updates, app._transcribe_ctrl, app._teach_ctrl
+    if file is not None and file._busy:
+        return "früt Flow restarts once your audio file is transcribed."
+    if there(file) and file._state == "done":
+        return "früt Flow restarts once you close the transcript."
+    if there(teach):
+        return "früt Flow restarts once you close Teach a Word."
+    windows = ns.windows()
+    if ns.modalWindow() is not None or any(w.attachedSheet() for w in windows):
+        return "früt Flow restarts once you close the open dialog."    # macOS insists
+    if updates.asked or updates.state == "installed":      # then the sooner the better
+        return None if updates.quiet(2.0) else ""
+    if not updates.switched_on():
+        return ""                        # not any more: it waits for Restart Now
+    ours = app._update_ctrl              # by itself: under no open window, either
+    return None if updates.quiet(600.0) and not any(
+        w.styleMask() & 1 and (w.isVisible() or w.isMiniaturized())
+        and (ours is None or w != ours._win) for w in windows) else ""
+
+
+_UPDATE_CTRL_CLASS = None
+
+
+def _update_controller_class():
+    """Lazily build the controller of the update window: it says there is a newer version,
+    installs it when asked, and shows how far that is. When it comes up by itself, it
+    doesn't take the keyboard from the app you are in."""
+    global _UPDATE_CTRL_CLASS
+    if _UPDATE_CTRL_CLASS is not None:
+        return _UPDATE_CTRL_CLASS
+    import AppKit
+    import objc
+    from Cocoa import (NSApplication, NSApplicationActivationPolicyRegular,
+                       NSBackingStoreBuffered, NSButton, NSImageView, NSMakeRect, NSObject,
+                       NSOperationQueue, NSProgressIndicator, NSTextAlignmentCenter,
+                       NSTextField, NSWindow, NSWindowStyleMaskClosable,
+                       NSWindowStyleMaskFullSizeContentView, NSWindowStyleMaskTitled)
+    G = _glass()
+    W, H, EDGE = 440.0, 308.0, 20.0
+
+    class _UpdateController(NSObject):
+        def initWithApp_(self, app):
+            self = objc.super(_UpdateController, self).init()
+            if self is None:
+                return None
+            self._app, self._said = app, ""
+            self._build()
+            return self
+
+        @objc.python_method
+        def _build(self):
+            win = NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+                NSMakeRect(0, 0, W, H),
+                NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                | NSWindowStyleMaskFullSizeContentView, NSBackingStoreBuffered, False)
+            win.setTitle_("früt Flow Update")
+            win.setTitleVisibility_(1)               # hidden: the headline says it
+            win.setTitlebarAppearsTransparent_(True)
+            win.setReleasedWhenClosed_(False)
+            win.setDelegate_(self)
+            _apply_appearance(win)
+            self._win, body = win, win.contentView()
+
+            icon = NSImageView.alloc().initWithFrame_(NSMakeRect((W - 72) / 2, H - 112, 72, 72))
+            icon.setImage_(_app_icon())
+            icon.setImageScaling_(3)
+            icon.setAccessibilityElement_(False)
+            body.addSubview_(icon)
+
+            def label(y, h, font, color):
+                lbl = NSTextField.wrappingLabelWithString_("")
+                lbl.setFrame_(NSMakeRect(36, y, W - 72, h))
+                lbl.setSelectable_(False)
+                lbl.setAlignment_(NSTextAlignmentCenter)
+                lbl.setFont_(font)
+                lbl.setTextColor_(color)
+                body.addSubview_(lbl)
+                return lbl
+            self._head = label(H - 152, 28, G.font(G.DISPLAY, G.SEMIBOLD), G.TEXT_1)
+            self._text = label(H - 206, 50, G.font(G.BODY), G.TEXT_2)
+
+            # Ticked until you have decided. It counts once you click Update Now.
+            always = NSButton.checkboxWithTitle_target_action_(
+                "Install new versions automatically from now on", None, None)
+            always.sizeToFit()
+            always.setFrameOrigin_(((W - always.frame().size.width) / 2, 72))
+            body.addSubview_(always)
+            self._always = always
+            bar = NSProgressIndicator.alloc().initWithFrame_(NSMakeRect(60, 84, W - 120, 12))
+            bar.setStyle_(0)
+            bar.setMaxValue_(1.0)
+            bar.setAccessibilityLabel_("Update progress")
+            body.addSubview_(bar)
+            self._bar = bar
+            self._status = label(62, 18, G.font(G.SECONDARY), G.TEXT_2)
+
+            self._later = G.button("Later", self, "later:", large=True)
+            self._later.setKeyEquivalent_("\x1b")
+            self._page = G.button("What’s New", self, "page:", large=True)
+            self._go = G.button("Update Now", self, "go:", primary=True, large=True)
+            for btn in (self._later, self._page, self._go):
+                body.addSubview_(btn)
+
+        @objc.python_method
+        def refresh(self):
+            up = self._app._updates
+            if not up.newest:
+                self._win.close()
+                return
+            failed = up.state == "failed"
+            ready = up.state in ("ready", "installed") and not up.asked
+            working = up.state in up.BUSY and not ready
+            # Only the buttons that the words lead to.
+            page = not (working or ready or failed and up.advice != _UpdateProblem.TRY)
+            go = not (working or failed and up.advice not in (_UpdateProblem.TRY,
+                                                              _UpdateProblem.LATER))
+            head, text, status = _update_words(up)
+            self._head.setStringValue_(head)
+            self._text.setStringValue_(text)
+            self._status.setStringValue_(status)
+            self._always.setHidden_(working or ready or failed or not up.can_install())
+            self._bar.setHidden_(not working)
+            known = working and up.total and up.done < up.total
+            if bool(known) == bool(self._bar.isIndeterminate()):
+                self._bar.setIndeterminate_(not known)
+            if known:
+                self._bar.setDoubleValue_(up.done / up.total)
+            else:
+                (self._bar.startAnimation_ if working else self._bar.stopAnimation_)(None)
+            self._later.setTitle_("Hide" if working else "Later" if go else "Close")
+            self._page.setTitle_("Download Page" if failed else "What’s New")
+            self._page.setHidden_(not page)
+            self._go.setTitle_("Try Again" if failed else "Restart Now" if ready else
+                               "Update Now" if up.can_install() else "Download…")
+            self._go.setHidden_(not go)
+            right = W - EDGE
+            for btn in (self._go, self._page):
+                btn.sizeToFit()
+                right -= btn.frame().size.width
+                btn.setFrameOrigin_((right, 18))
+                right -= 8.0
+            self._later.sizeToFit()
+            self._later.setFrameOrigin_((EDGE, 18))
+            said, self._said = self._said, f"{head}. {text} {up.problem if failed else ''}"
+            if said != self._said and self._win.isVisible():
+                self._announce(self._said)
+
+        @objc.python_method
+        def _announce(self, words):
+            """Have VoiceOver say what changed, or came up away from its cursor."""
+            AppKit.NSAccessibilityPostNotificationWithUserInfo(
+                NSApplication.sharedApplication(),
+                AppKit.NSAccessibilityAnnouncementRequestedNotification,
+                {AppKit.NSAccessibilityAnnouncementKey: words,
+                 AppKit.NSAccessibilityPriorityKey: 50})
+
+        @objc.python_method
+        def show(self, by_itself=False):
+            self.refresh()
+            if not self._win.isVisible():
+                self._win.center()
+                self._always.setState_(int(
+                    not self._app._updates.chosen
+                    or bool(self._app.cfg.get("install_updates", False))))
+            if by_itself:
+                self._win.orderFrontRegardless()     # seen, but typing goes on elsewhere
+                self._announce(self._said)
+                return
+            app = NSApplication.sharedApplication()
+            app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
+            self._win.makeKeyAndOrderFront_(None)
+            app.activateIgnoringOtherApps_(True)
+
+        def go_(self, _sender):
+            up = self._app._updates
+            if not up.can_install():
+                self._open(_DOWNLOAD_PAGE)
+                return
+            if not self._always.isHidden():
+                on = bool(self._always.state())
+                _settings_config_save("install_updates", on)
+                self._app.cfg["install_updates"], up.chosen = on, True
+                up._save()
+            up.install()
+            self.refresh()
+
+        def page_(self, _sender):
+            up = self._app._updates
+            self._open(_DOWNLOAD_PAGE if up.state == "failed"
+                       else f"{_RELEASES}/tag/v{up.newest}")
+
+        @objc.python_method
+        def _open(self, url):
+            subprocess.Popen([OPEN, url])
+
+        def later_(self, _sender):
+            self._win.close()
+
+        def windowWillClose_(self, _note):
+            if self._app._updates.newest:
+                self._app._updates.was_told()        # the week begins now
+            NSOperationQueue.mainQueue().addOperationWithBlock_(
+                lambda: _sync_activation_policy())
+
+    _UPDATE_CTRL_CLASS = _UpdateController
+    return _UPDATE_CTRL_CLASS
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 PERMISSIONS_HELP = """
 macOS permissions (System Settings ▸ Privacy & Security):
   • Microphone        — allow the app running this (Terminal / iTerm / VS Code)
-  • Accessibility     — required to paste/type into other apps
+  • Accessibility     — required to paste/type into other apps (called Device
+                        Control and Data Access in macOS 27.0 to 27.2, and System &
+                        App Protection Override since 27.3: there, click +, choose the
+                        app, then Override System Protections, not Choose Apps)
   • Input Monitoring  — required for the global hotkey to be detected
 
 Grant these to whatever program launches flow.py (e.g. "Terminal"). After

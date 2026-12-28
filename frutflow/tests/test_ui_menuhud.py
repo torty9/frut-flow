@@ -328,11 +328,9 @@ class MenuTests(_CocoaCase):
 
 
 class MenuBarTests(_CocoaCase):
-    def test_the_icon_opens_the_menu_and_remembers_a_missing_permission(self):
-        # The real start-up, minus what would reach the screen or ask for access.
+    def _start(self, app):
+        """The real start-up, minus what would reach the screen or ask for access."""
         import Cocoa
-        app = _app(onboarding_done=True)
-        app._tap_ok = False
         bar, ns_app = mock.Mock(), mock.Mock()
         item = bar.systemStatusBar().statusItemWithLength_()
         with mock.patch.object(Cocoa, "NSStatusBar", bar), \
@@ -342,6 +340,35 @@ class MenuBarTests(_CocoaCase):
                 mock.patch.object(flow, "_set_appearance_pref"), \
                 mock.patch.object(flow, "_setup_problem", return_value=None):
             app._run_menubar()
+        return ns_app, item
+
+    def test_only_the_downloaded_app_looks_for_new_versions(self):
+        for version in ("", "1.3.1"):                    # "": a script install
+            app = _app(onboarding_done=True)
+            app._updates = None
+            with mock.patch.object(flow, "_this_version", return_value=version), \
+                    mock.patch.object(flow, "_MacUpdates") as updates:
+                self._start(app)
+            if not version:
+                updates.assert_not_called()
+                self.assertIsNone(app._updates)
+        updates.return_value.start.assert_called_once_with()
+        self.assertIs(app._updates, updates.return_value.start.return_value)
+        of, tell = updates.call_args.args
+        self.assertIs(of, app)
+        app._settings_ctrl = app._update_ctrl = None
+        t = threading.Thread(target=tell, daemon=True)   # its thread never waits for the
+        t.start()                                        # main one, which does the work
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertIsNone(getattr(app._menu_target, "_update_news", None))
+        _spin(0.05)
+        self.assertIsNotNone(getattr(app._menu_target, "_update_news", None))
+
+    def test_the_icon_opens_the_menu_and_remembers_a_missing_permission(self):
+        app = _app(onboarding_done=True)
+        app._tap_ok = False
+        ns_app, item = self._start(app)
         ns_app.run.assert_called_once_with()
         item.setMenu_.assert_called_once_with(app._menu)
         self.assertIsNotNone(app._menu.itemWithTitle_("Quit früt Flow"))
@@ -375,7 +402,10 @@ class SetupProblemTests(_CocoaCase):
         self.assertEqual(self._problem(tap=False),
                          ("Restart to Finish Setup", "restart:"))
         self.assertEqual(self._problem(mic=2, ax=False)[0], "Turn On Microphone…")
-        self.assertEqual(self._problem(ax=False)[0], "Turn On Accessibility…")
+        for version, name in (((26, 4), "Accessibility"),
+                              ((27, 3), "System & App Protection Override")):
+            with mock.patch.object(flow, "_macos_version", return_value=version):
+                self.assertEqual(self._problem(ax=False)[0], f"Turn On {name}…")
 
     def test_copying_needs_no_accessibility(self):
         self.assertIsNone(self._problem(ax=False, insert_method="clipboard"))

@@ -27,6 +27,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import flow
+
 
 def models_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
@@ -235,7 +237,7 @@ def _download_file(spec, f: ModelFile, final: Path, done_before: int, total: int
                     "User-Agent": "frutflow-windows",
                     **({"Range": f"bytes={have}-"} if have else {}),
                 })
-                with urllib.request.urlopen(req, timeout=30) as resp:
+                with flow._web_opener().open(req, timeout=30) as resp:
                     if have and resp.status != 206:
                         have = 0          # server ignored the range: start over
                     mode = "ab" if have else "wb"

@@ -2,6 +2,8 @@
   "hotkey": "alt_r",
   "mode": "hold",
   "appearance": "dark",
+  "check_for_updates": true,
+  "install_updates": false,
   "debug": false,
   "transcribe_backend": "parakeet",
   "parakeet_model": "mlx-community/parakeet-tdt-0.6b-v2",

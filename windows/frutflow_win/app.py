@@ -521,6 +521,7 @@ class WinFlowApp(flow.FlowApp):
     _settle_in_after_install = _mac_only
     _apply_saved_appearance = _show_history_window = _show_settings_window = _mac_only
     _show_transcribe_window = _show_onboarding_window = _show_teach_window = _mac_only
+    _show_update_window = _mac_only              # the shell says it with a balloon
 
     def _shutdown_runtime(self) -> None:
         """FlowApp._shutdown_runtime minus the macOS wake observers and App Nap

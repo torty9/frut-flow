@@ -38,9 +38,9 @@ Four layers stack so you rarely have to fix anything — all **on-device, automa
    stricter than your own vocabulary: a higher match score, and it only replaces
    a token that isn't an ordinary word ("Austin" is never rewritten to the
    "Austen" on screen). No model involved, so it works in every cleanup mode. The
-   text is read through the Accessibility permission paste already needs, used
-   in memory, and never stored or logged (`"context_awareness": false` turns it
-   off; so does Settings ▸ Writing ▸ **Match names on screen**).
+   text is read through the permission paste already needs, used in memory, and
+   never stored or logged (`"context_awareness": false` turns it off; so does
+   Settings ▸ Writing ▸ **Match names on screen**).
 4. **Automatic learning from your edits.** When you fix a word right after it's
    pasted, früt Flow notices, confirms it's a genuine mis-hear (not a change of
    mind) by how similar the two words *sound*, and learns it — so it never gets
@@ -154,8 +154,22 @@ In **System Settings ▸ Privacy & Security**, grant these to the program that
 launches `flow.py` (Terminal, iTerm, or VS Code):
 
 - **Microphone** — to hear you
-- **Accessibility** — to paste/type into other apps
+- **Accessibility** — to paste/type into other apps. It is called *Device Control and
+  Data Access* in macOS 27.0 to 27.2, and *System & App Protection Override* since 27.3
 - **Input Monitoring** — to detect the global hotkey
+
+**On macOS 27.3 and later**, *System & App Protection Override* has no switch to turn on.
+You add the app instead:
+
+1. Click **+** under the list and choose the app.
+2. Click **Override System Protections**, not **Choose Apps** (the one macOS highlights).
+   With Choose Apps it can't type.
+3. Scroll down, click every **OK**, then **Allow**. The red warning is normal for apps
+   that type.
+
+An app that is already in the list can't be added again. If you clicked Choose Apps,
+select the app in the list, click **−**, and start again with **+**. While the app
+types, macOS may show a small mark with a number in the menu bar. That is normal.
 
 After granting, **fully quit and reopen** that program.
 
@@ -284,13 +298,15 @@ Edit `~/.flowdictate/config.json` (see `config.example.json`, or use the in-app
 | `smart_format` | `true` | Lay out spoken lists, paragraphs, emails, numbers and "Tuesday, no wait, Friday" (see [above](#lists-paragraphs-emails-and-corrections)). **Smart formatting** in Settings ▸ Writing. |
 | `style` | `"verbatim"` | How the dictation is written: `"verbatim"` · `"polish"` · `"email"` · `"message"` · `"notes"`. See [Writing styles](#writing-styles-and-app-profiles). |
 | `app_profiles` | `[]` | Per-app overrides, e.g. `{"app": "Mail", "bundle_id": "com.apple.mail", "style": "email"}`. See [Writing styles](#writing-styles-and-app-profiles). |
-| `insert_method` | `"paste"` | `"paste"` (clipboard+Cmd-V), `"type"` (key-by-key), or `"clipboard"` (copy only — you press Cmd-V; needs **no** Accessibility permission) |
+| `insert_method` | `"paste"` | `"paste"` (clipboard+Cmd-V), `"type"` (key-by-key), or `"clipboard"` (copy only — you press Cmd-V; needs **no** permission to type into other apps) |
 | `restore_clipboard` | `true` | Put your previous clipboard back after pasting the dictation |
 | `auto_space` | `true` | Prepend a space so dictation merges naturally with existing text |
 | `undo_phrases` | `["never mind", …]` | Whole-utterance phrases that delete the previous dictation instead of typing |
 | `history_enabled` | `true` | Store the last 10 dictations locally for the History window. Set `false` for private mode. |
 | `show_hud` | `true` | Floating waveform pill near the bottom of the screen while recording; it also says so when your words did not simply appear (copied instead, nothing heard, no microphone). **Show recording indicator** in Settings ▸ General. |
 | `appearance` | `"dark"` | UI theme for the app's own windows (`"dark"`, `"light"`, `"system"`; **Dark** / **Light** / **Automatic** in Settings ▸ General). The recording pill is always dark. |
+| `check_for_updates` | `true` | The downloaded app only: once a day it asks GitHub for the number of the newest version (one small request, nothing about you in it). If there is a new one it tells you, and reminds you once a week. **Look for new versions** in Settings ▸ General. |
+| `install_updates` | `false` | The downloaded Mac app only: install new versions automatically, once you haven't dictated for ten minutes and no früt Flow window is open. Through a phone's hotspot or in Low Data Mode it asks first. Every download is checked before it goes in: signed by früt Flow's maker and approved by Apple. Needs `check_for_updates`. The update window has a box for this, ticked until you decide; later it is **Install new versions automatically** in Settings ▸ General. |
 | `max_record_seconds` | `120` | Safety cap that auto-stops a runaway capture (a warning sound plays ~10 s before) |
 
 ### Accuracy vs. speed
@@ -460,7 +476,7 @@ Writing edits the style and leaves the other keys alone.
 | The wrong name got "fixed" from the screen | Turn off Settings ▸ Writing ▸ **Match names on screen** (or `"context_awareness": false`), globally or for that one app via `app_profiles`. |
 | No früt Flow icon (a waveform) in the menu bar | Check that `frutflow` is switched on in System Settings ▸ Menu Bar ▸ **Allow in the Menu Bar**. On a MacBook with a notch, icons that don't fit beside it are hidden, so quit a few other menu-bar apps. |
 | Hotkey does nothing | Grant **Input Monitoring** to `frutflow` (or the terminal used for a manual launch), then restart it (menu bar ▸ Help ▸ **Restart früt Flow**). A warning in the menu names what is missing. |
-| Nothing gets pasted | Grant **Accessibility**. Try `"insert_method": "type"`. |
+| Nothing gets pasted | Allow `frutflow` (or the terminal used for a manual launch) to type into other apps: System Settings ▸ Privacy & Security ▸ **Accessibility**, called **Device Control and Data Access** in macOS 27.0 to 27.2 and **System & App Protection Override** since 27.3. There, **Choose Apps** is not enough: see [how to add it](#grant-macos-permissions-one-time). If it is allowed and still nothing comes, try `"insert_method": "type"`. |
 | `PortAudioError` / no audio | `brew install portaudio`; check `python flow.py --list-devices`. |
 | First run is slow | It's downloading the speech model once; subsequent launches load it from the local cache. |
 | First dictation is slow after opening the lid | The current build automatically coalesces closed-lid maintenance wakes, refreshes audio once, and warms the model after a visible wake. Open `~/.flowdictate/flow.log` if this still repeats. |
@@ -474,16 +490,22 @@ Writing edits the style and leaves the other keys alone.
 
 ## Privacy
 
-**Nothing ever leaves your computer** — with any setting. There are no cloud
-back-ends and no API keys anywhere in this app; all transcription and cleanup
-runs on-device. First setup can download Python packages and model weights; after
-the supported models are cached, dictation itself does not send audio or text to
-a server. Your learned vocabulary, corrections, optional history, and logs live
-in `~/.flowdictate` and are written owner-only. Live dictation logs redact the
-transcript unless `debug` is enabled.
+**Your voice and your text never leave your computer** — with any setting. There
+are no cloud back-ends and no API keys anywhere in this app; all transcription and
+cleanup runs on-device. Your learned vocabulary, corrections, optional history, and
+logs live in `~/.flowdictate` and are written owner-only. Live dictation logs redact
+the transcript unless `debug` is enabled.
+
+früt Flow goes online only to download what it runs on (the speech and writing
+models, and Python packages when you install from source) and, if you use the
+downloaded app, to look for new versions. For that it asks GitHub once a day for the
+newest version number. It sends nothing about you; like every website, GitHub sees
+the internet address the question comes from. You can switch it off: **Look for new
+versions** in Settings ▸ General. The Mac app also downloads the new version, when you
+click **Update Now** or have chosen to have new versions installed automatically.
 
 Two features read text that is already on your screen, both through the
-Accessibility permission paste needs anyway and both on-device: *learn from my
+permission paste needs anyway and both on-device: *learn from my
 edits* re-reads the field you dictated into, and *use names on screen* reads the
 focused field and window title to spell names correctly. That text is used in
 memory for one dictation and is never written to disk or to the log. Neither

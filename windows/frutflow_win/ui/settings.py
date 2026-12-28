@@ -559,8 +559,9 @@ class _RestartNote(QWidget):
 
 # ---- Help --------------------------------------------------------------------------
 
-HELP_INTRO = ("What each setting does. Everything below runs entirely on your PC — "
-              "there's no account and nothing to configure online.")
+HELP_INTRO = ("What each setting does. Your voice and your text stay on this PC, and "
+              "there's no account. früt Flow goes online only to download its speech and "
+              "cleanup models, and to look for new versions of itself.")
 
 HELP_GROUPS = (
     ("General", (
@@ -576,6 +577,12 @@ HELP_GROUPS = (
          "Shows a small floating pill with a live waveform while you talk, so you can "
          "see it's listening. The pill never takes keyboard focus, so it won't "
          "interrupt whatever you're typing into."),
+        ("Look for new versions",
+         "Once a day früt Flow asks GitHub for the number of the newest version and "
+         "tells you when there is a newer one. It sends nothing about you. A click on "
+         "the message, or on “Download früt Flow…” at the tray icon, opens the download "
+         "page: get the new version there and run it. Your settings, history and "
+         "learned words stay."),
         ("Theme",
          "Switches früt Flow's own windows between light and dark. “System” follows "
          "the light or dark app mode chosen in Windows."),
@@ -940,6 +947,11 @@ class SettingsWindow(QWidget):
                            self._switch("play_sounds", True)))
         card.add(self._row("Show recording HUD", "Floating waveform pill while you talk",
                            self._switch("show_hud", True)))
+        have = flow._this_version()
+        card.add(self._row("Look for new versions",
+                           "Asks GitHub once a day and sends nothing about you"
+                           + (f". You have version {have}." if have else ""),
+                           self._switch("check_for_updates", True)))
         pane.gap(SECTION_GAP)
         pane.section("Appearance")
         card = pane.card()

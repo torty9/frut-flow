@@ -7,10 +7,12 @@ packages, e.g. the built app's own:
 import json
 import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,6 +20,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "frutflow"))
 import flow  # noqa: E402
+
+DONT = flow._UpdateProblem.DONT
 
 
 def _fake_app(folder: Path, bundle_id="com.example.test", marker="new") -> Path:
@@ -30,6 +34,28 @@ def _fake_app(folder: Path, bundle_id="com.example.test", marker="new") -> Path:
     with open(app / "Contents/Info.plist", "wb") as f:
         plistlib.dump({"CFBundleIdentifier": bundle_id, "CFBundleVersion": "7"}, f)
     return app
+
+
+def _sign_image(dmg: Path, name="frut-Flow-macOS") -> None:
+    """An ad hoc signature: it names the image, and nobody as its maker."""
+    subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", name, str(dmg)],
+                   check=True, capture_output=True)
+
+
+def _make_image(payload: Path, dmg: Path) -> None:
+    for last in (False, False, True):    # "Resource busy", now and then
+        done = subprocess.run(
+            ["hdiutil", "create", "-quiet", "-ov", "-volname", "frut Flow test", "-srcfolder",
+             str(payload), "-format", "UDZO", str(dmg)], check=last)
+        if done.returncode == 0:
+            return
+        time.sleep(3)
+
+
+def _write_sums(folder: Path) -> None:
+    with open(folder / "SHA256SUMS", "wb") as f:
+        subprocess.run(["shasum", "-a", "256", "frut-Flow-macOS.dmg"], cwd=folder, stdout=f,
+                       check=True)
 
 
 class KnowsWhichAppItIs(unittest.TestCase):
@@ -276,8 +302,418 @@ class TwoBuildsOfMlx(unittest.TestCase):
                 self.assertNotEqual(self._trial(tmp).returncode, 0, broken)
 
 
+class InstallsAnUpdate(unittest.TestCase):
+    """The app replaces itself, with real disk images and signatures (ad hoc ones: Apple's
+    verdict is played). Whatever is wrong with the download, the app in use stays."""
+
+    ID = "com.example.test"
+    # As in the real rule, the part after the first " and " is asked of the disk image, too.
+    RULE = f'identifier "{ID}" and (identifier "{ID}" or identifier "frut-Flow-macOS")'
+    OUR_REAL_RULE = (f'identifier "{ID}" and anchor apple generic and '
+                     "certificate leaf[subject.OU] = J69SPGYZMU")
+
+    @classmethod
+    def setUpClass(cls):
+        cls._dir = tempfile.TemporaryDirectory()
+        cls.base = Path(cls._dir.name).resolve()
+        cls.good = cls.release("good", "9.9.9")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._dir.cleanup()
+
+    @classmethod
+    def release(cls, name, version, change=None):
+        payload, out = cls.base / name / "payload", cls.base / name / "release"
+        payload.mkdir(parents=True)
+        out.mkdir()
+        cls.bundle(payload, version, "new")
+        if change is not None:
+            change(payload / "frutflow.app")
+        _make_image(payload, out / "frut-Flow-macOS.dmg")
+        shutil.copy(out / "frut-Flow-macOS.dmg", out.parent / "unsigned.dmg")
+        _sign_image(out / "frut-Flow-macOS.dmg")
+        _write_sums(out)
+        return out
+
+    @classmethod
+    def bundle(cls, folder, version, marker):
+        app = _fake_app(folder, cls.ID, marker)
+        shutil.copy("/usr/bin/true", app / "Contents/MacOS/frutflow")
+        with open(app / "Contents/Info.plist", "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": cls.ID, "CFBundleExecutable": "frutflow",
+                           "CFBundlePackageType": "APPL",
+                           "CFBundleShortVersionString": version,
+                           "LSMinimumSystemVersion": "14.0"}, f)
+        subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True,
+                       capture_output=True)
+        return app
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        (self.home / "Apps").mkdir()
+        self.app = self.bundle(self.home / "Apps", "1.3.1", "old")
+        for patch in (mock.patch.object(flow, "SELF_CONTAINED_APP", self.app),
+                      mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=1e12)),
+                      mock.patch.object(flow, "APP_BUNDLE_ID", self.ID),
+                      mock.patch.object(flow, "UPDATE_PATH", self.home / "update.json"),
+                      mock.patch.object(flow, "_this_version", lambda: "1.3.1"),
+                      mock.patch("builtins.print")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _updates(self, rule=RULE, apple=0, tell=lambda: None):
+        """A _MacUpdates that keeps in `tools` what it has started."""
+        up = flow._MacUpdates(mock.Mock(cfg={}), tell)
+        up.newest, up.failures, up.tools = "9.9.9", 0, []
+        real = up._run_tool
+
+        def tool(problem, *cmd, **kw):
+            up.tools.append(cmd)
+            if cmd[0].endswith("spctl"):
+                cmd = ("/usr/bin/true" if apple == 0 else "/usr/bin/false",)
+            return real(problem, *cmd, **kw)
+        up._run_tool = tool
+        if rule is not None:
+            up._our_signature = lambda: rule
+        return up
+
+    def _install(self, release, version="9.9.9", asked=False, **kw):
+        """Run it to the end, as the thread does. Returns the _MacUpdates."""
+        up = self._updates(**kw)
+        up.newest, up.asked = version, asked
+        with mock.patch.dict(os.environ, {"FRUTFLOW_RELEASE_URL": release.as_uri()}):
+            up._install(version)
+        return up
+
+    @staticmethod
+    def _wait_for_its_threads():
+        while some := [t for t in threading.enumerate() if t.name == "frutflow-update"]:
+            for thread in some:          # the last thing one does may be to start another
+                thread.join(60)
+
+    def _now(self):
+        with open(self.app / "Contents/Info.plist", "rb") as f:
+            return (plistlib.load(f)["CFBundleShortVersionString"],
+                    (self.app / "Contents/Resources/marker").read_text())
+
+    def _alone(self):
+        """Nothing but the app is in its folder."""
+        self.assertEqual([p.name for p in self.app.parent.iterdir()], ["frutflow.app"])
+
+    def _refused(self, words, *args, advice=flow._UpdateProblem.TRY, lasting=False, **kw):
+        up = self._install(*args, **kw)
+        self._wait_for_its_threads()
+        self.assertEqual(up.state, "failed")
+        self.assertIn(words, up.problem)
+        self.assertEqual(up.advice, advice)
+        self.assertEqual(up.failures, up.GIVE_UP if lasting else 1)
+        self.assertEqual(self._now(), ("1.3.1", "old"))
+        self._alone()
+        return up
+
+    def test_the_new_version_takes_the_old_ones_place(self):
+        up = self._install(self.good)
+        self.assertEqual((up.state, up.problem), ("ready", ""))
+        self.assertEqual(self._now(), ("1.3.1", "old"))          # nothing touched so far
+        self.assertEqual(up.done, up.total)
+        self.assertTrue(up.finish())
+        self.assertEqual(self._now(), ("9.9.9", "new"))
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(self.app)], check=True)
+        self.assertEqual(len(list(self.app.parent.iterdir())), 2)       # the old one, hidden
+        self._updates()._tidy_up()                                      # at the next start
+        self._alone()
+
+    def test_what_it_asks_of_curl_and_of_the_copy(self):
+        flushed = []
+        with mock.patch.object(flow, "_to_disk", lambda new: flushed.append((new, up.state))):
+            up = self._updates()
+            with mock.patch.dict(os.environ, {"FRUTFLOW_RELEASE_URL": self.good.as_uri()}):
+                up._install("9.9.9")
+        curl = up.tools[0]
+        self.assertEqual(curl[:7], ("/usr/bin/curl", "-q", "-fsSL", "--proto", "=https,file",
+                                    "--proto-redir", "=https"))
+        self.assertEqual(curl[curl.index("--max-filesize") + 1], str(2 * 10 ** 9))
+        self.assertEqual(up.tools[-1], ("/usr/bin/codesign", "--verify", "--deep", "--strict",
+                                        "-R", "=" + self.RULE, str(up._new)))
+        self.assertEqual((flushed, up.state), ([(up._new, "")], "ready"))
+
+    def test_where_a_version_is_fetched_from(self):
+        up, asked = self._updates(), []
+
+        def download(url, *_args, **_kw):
+            asked.append(url)
+            if len(asked) == 2:
+                raise OSError("far enough")
+        with mock.patch.object(up, "_download", download), \
+                mock.patch.dict(os.environ), self.assertRaisesRegex(OSError, "far enough"):
+            os.environ.pop("FRUTFLOW_RELEASE_URL", None)
+            up._fetch("9.9.9", self.home)
+        release = "https://github.com/torty9/frut-flow/releases/download/v9.9.9/"
+        self.assertEqual(asked, [release + "SHA256SUMS", release + "frut-Flow-macOS.dmg"])
+
+    def test_it_tells_the_window_the_end_and_keeps_no_disk_image(self):
+        told = []
+        up = self._install(self.good, tell=lambda: told.append(1))
+        self.assertGreaterEqual(len(told), 2)                    # the download, and the end
+        self.assertEqual([p.name for p in up._work.glob("*.dmg")], [])
+        self.assertFalse(os.path.ismount(up._work / "disk"))
+
+    def test_a_damaged_download_is_refused(self):
+        broken = self.home / "release"
+        shutil.copytree(self.good, broken)
+        with open(broken / "frut-Flow-macOS.dmg", "r+b") as f:
+            f.seek(5000)
+            f.write(b"xxxx")
+        self._refused("damaged", broken, advice=DONT)
+
+    def test_checksums_for_another_file_are_refused(self):
+        other = self.home / "release"
+        shutil.copytree(self.good, other)
+        sums = (other / "SHA256SUMS").read_text()
+        (other / "SHA256SUMS").write_text(sums.replace("macOS.dmg", "Windows.exe"))
+        self._refused("damaged", other, advice=DONT)
+
+    def test_someone_elses_app_is_refused(self):
+        self._refused("isn’t from früt Flow’s maker", self.good, advice=DONT, lasting=True,
+                      rule='identifier "com.someone.else" and identifier "frut-Flow-macOS"')
+
+    def test_a_disk_image_that_is_not_ours_is_never_opened(self):
+        unsigned, other = self.home / "unsigned", self.home / "other"
+        for folder in (unsigned, other):
+            shutil.copytree(self.good, folder)
+        shutil.copy(self.good.parent / "unsigned.dmg", unsigned / "frut-Flow-macOS.dmg")
+        _sign_image(other / "frut-Flow-macOS.dmg", "someone-else")
+        for release, rule in ((unsigned, self.RULE), (other, self.RULE),
+                              (self.good, self.OUR_REAL_RULE)):
+            _write_sums(release)
+            up = self._refused("isn’t from früt Flow’s maker", release, rule=rule,
+                               advice=DONT, lasting=True)
+            self.assertEqual([Path(c[0]).name for c in up.tools], ["curl", "codesign"])
+            self.assertEqual(up.tools[-1][-2], "=" + rule.partition(" and ")[2])
+            self.assertTrue(up.tools[-1][-1].endswith("/frut-Flow-macOS.dmg"))
+
+    def test_an_app_changed_after_signing_is_refused(self):
+        def change(app):
+            (app / "Contents/Resources/marker").write_text("evil")
+        self._refused("isn’t from früt Flow’s maker", self.release("changed", "9.9.9", change),
+                      advice=DONT, lasting=True)
+
+    def test_an_app_apple_has_not_approved_is_refused(self):
+        up = self._refused("Apple hasn’t approved", self.good, apple=1, advice=DONT, lasting=True)
+        self.assertEqual(up.tools[-1][:4], ("/usr/sbin/spctl", "--assess", "--type", "execute"))
+        self.assertTrue(up.tools[-1][-1].endswith("/disk/frutflow.app"))
+
+    def test_another_version_or_app_than_promised_is_refused(self):
+        self._refused("damaged", self.good, "9.9.10", advice=DONT)
+        with mock.patch.object(flow, "APP_BUNDLE_ID", "com.example.other"):
+            self._refused("damaged", self.good, advice=DONT)
+
+    def test_an_app_that_needs_a_newer_macos_is_refused_for_good(self):
+        with mock.patch.object(flow, "_macos_version", return_value=(13, 6)):
+            up = self._refused("It needs macOS 14.0 or later", self.good, lasting=True,
+                               advice="To get the new version, update macOS first.")
+        up.app.cfg.update(check_for_updates=True, install_updates=True)
+        self.assertFalse(up.by_itself())
+        up.failures = 0
+        self.assertTrue(up.by_itself())
+
+    def test_a_copy_that_is_not_whole_is_refused(self):
+        real = flow._eject
+
+        def eject(disk):
+            real(disk)
+            (disk.parent / "new/frutflow.app/Contents/Resources/marker").write_text("cut short")
+        with mock.patch.object(flow, "_eject", eject):
+            self._refused("damaged", self.good, advice=DONT)
+
+    def test_a_version_that_could_not_open_itself_again_is_refused(self):
+        """The helper that opens the app again runs the Python of the version just put in."""
+        python = self.app / "Contents/Resources/python/bin/python3"
+        with mock.patch.object(sys, "executable", str(python)):
+            self._refused("can’t update itself", self.good, lasting=True)
+
+    def test_a_copy_changed_while_it_waited_is_refused(self):
+        up = self._install(self.good)
+        self.assertTrue(up.checked)
+        up.checked = False
+        up.check_again()
+        self._wait_for_its_threads()
+        self.assertEqual((up.state, up.checked), ("ready", True))
+        up.checked = False
+        (up._new / "Contents/Resources/marker").write_text("evil")
+        up.check_again()
+        self._wait_for_its_threads()
+        self.assertEqual((up.state, up.checked), ("failed", False))
+        self.assertIn("damaged", up.problem)
+        self.assertEqual(self._now(), ("1.3.1", "old"))
+        self._alone()
+
+    def test_an_older_version_put_in_its_place_meanwhile_is_refused(self):
+        up = self._install(self.good)
+        shutil.rmtree(up._new)
+        self.bundle(up._new.parent, "1.0.0", "older")            # ours as well, and whole
+        up.checked = False
+        up.check_again()
+        self._wait_for_its_threads()
+        self.assertEqual((up.state, up.checked, self._now()), ("failed", False, ("1.3.1", "old")))
+
+    def test_a_copy_without_a_maker_cannot_update_itself(self):
+        self._refused("can’t update itself", self.good, rule=None, lasting=True)  # signed ad hoc
+
+    def test_only_a_rule_that_names_this_app_and_its_maker_will_do(self):
+        up, cannot = self._updates(rule=None), flow._UpdateProblem
+        for rule in ('identifier "com.other" and anchor apple generic and '
+                     "certificate leaf[subject.OU] = J69SPGYZMU",
+                     f'identifier "{self.ID}" and anchor apple generic',
+                     f'identifier "{self.ID}" and certificate leaf[subject.OU] = J69SPGYZMU',
+                     'cdhash H"00"', ""):
+            with mock.patch.object(up, "_run_tool", return_value=f"designated => {rule}\n"), \
+                    self.assertRaises(cannot):
+                up._our_signature()
+        with mock.patch.object(up, "_run_tool",
+                               return_value=f"designated => {self.OUR_REAL_RULE}\n"):
+            self.assertEqual(up._our_signature(), self.OUR_REAL_RULE)
+
+    def test_no_release_no_space_no_right_to_write(self):
+        self._refused("GitHub couldn’t deliver", self.home / "nowhere",
+                      advice=flow._UpdateProblem.LATER)
+        up = self._updates()
+        with mock.patch.dict(os.environ, {"FRUTFLOW_RELEASE_URL": "https://127.0.0.1:9"}), \
+                mock.patch.object(up._over, "wait", return_value=False) as pause:
+            up._install("9.9.9")                                 # nobody answers there
+        self._wait_for_its_threads()
+        self.assertIn("Check your internet connection", up.problem)
+        self.assertEqual([c.args for c in pause.call_args_list], [(2.0 ** n,) for n in range(5)])
+        with mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=2.9e9)):
+            self._refused("enough free space", self.good)
+        up = self._updates()
+        for folder in (self.app.parent, self.app):
+            self.assertTrue(up.can_install())
+            folder.chmod(0o555)
+            self.addCleanup(folder.chmod, 0o755)
+            self.assertFalse(up.can_install(), folder.name)
+            folder.chmod(0o755)
+
+    def test_a_disk_that_cannot_swap_folders_is_noticed_before_anything_is_fetched(self):
+        with mock.patch.object(flow, "_swap_folders", side_effect=OSError(45, "not supported")):
+            up = self._refused("can’t replace itself on this disk", self.good, lasting=True)
+        self.assertEqual((up.tools, up.total), ([], 0))
+
+    def test_a_try_that_was_asked_for_is_not_counted(self):
+        up = self._install(self.home / "nowhere", asked=True)
+        self.assertEqual((up.state, up.failures), ("failed", 0))
+        with mock.patch.object(flow._MacUpdates, "_fetch", side_effect=OSError("[Errno 5] x")):
+            self._refused("Something went wrong", self.good)
+        self.assertEqual(json.loads(flow.UPDATE_PATH.read_text())["failures"], 1)
+
+    def test_a_swap_that_fails_leaves_the_app(self):
+        up = self._install(self.good)
+        with mock.patch.object(flow, "_swap_folders", side_effect=PermissionError(1, "no")):
+            self.assertFalse(up.finish())
+        self._wait_for_its_threads()
+        self.assertEqual((up.state, up.failures, self._now()),
+                         ("failed", up.GIVE_UP, ("1.3.1", "old")))
+        self._alone()
+
+    def test_quitting_stops_the_tool_that_runs_and_is_no_failure(self):
+        up = self._updates()
+        real, begun = up._run_tool, threading.Event()
+
+        def tool(problem, *cmd, **kw):
+            if cmd[0].endswith("codesign"):
+                begun.set()
+                cmd = ("/bin/sleep", "60")
+            return real(problem, *cmd, **kw)
+        up._run_tool = tool
+        with mock.patch.dict(os.environ, {"FRUTFLOW_RELEASE_URL": self.good.as_uri()}):
+            up.install(asked=False)
+            self.assertTrue(begun.wait(30))
+            for _ in range(1000):
+                sleeping = up._child
+                if sleeping is not None:
+                    break
+                flow.time.sleep(0.01)
+            up.stop()
+            self._wait_for_its_threads()
+        self.assertEqual(sleeping.returncode, -9)
+        self.assertEqual((up.state, up.failures, up.problem), ("fetching", 0, ""))
+        self.assertFalse(flow.UPDATE_PATH.exists())
+        self.assertNotIn("attach", [c[1] for c in up.tools])
+        self._updates()._tidy_up()                                      # at the next start
+        self._alone()
+
+    def test_a_download_goes_on_where_it_stopped(self):
+        up, whole = self._updates(), self.home / "whole"
+        whole.write_bytes(b"n" * 300_000)
+        part = self.home / "part"
+        part.write_bytes(b"o" * 120_000)                        # told apart from a new start
+        up._download(whole.as_uri(), part, most=10 ** 6, show=True)
+        self.assertEqual(part.read_bytes(), b"o" * 120_000 + b"n" * 180_000)
+        self.assertEqual((up.done, up.total), (300_000, 300_000))
+
+    def test_your_own_curl_settings_change_nothing(self):
+        (self.home / ".curlrc").write_text('range = "0-9"\nmax-filesize = 5\n')
+        whole = self.home / "whole"
+        whole.write_bytes(b"n" * 1000)
+        for name in ("CURL_HOME", "XDG_CONFIG_HOME", "HOME"):
+            with mock.patch.dict(os.environ, {name: str(self.home)}):
+                self._updates()._download(whole.as_uri(), self.home / name, most=10 ** 6)
+            self.assertEqual((self.home / name).read_bytes(), whole.read_bytes())
+
+    def test_a_download_that_cannot_be_written_says_the_disk_is_full(self):
+        with self.assertRaises(flow._UpdateProblem) as caught:      # curl's exit 23, too
+            self._updates()._download((self.good / "SHA256SUMS").as_uri(),
+                                      self.home / "gone/sums", most=10 ** 6)
+        self.assertIn("enough free space", str(caught.exception))
+        self.assertFalse(caught.exception.lasting)
+
+    def test_only_our_own_leftovers_are_removed(self):
+        ours, other = (self.app.parent / n for n in (".frutflow-update-abc", "Other.app"))
+        ours.mkdir()
+        other.mkdir()
+        with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+            self._updates()._tidy_up()                              # another user's
+        self.assertTrue(ours.exists())
+        self._updates()._tidy_up()
+        self.assertEqual((ours.exists(), other.exists(), self.app.exists()), (False, True, True))
+
+    def test_the_first_minute_spares_an_update_that_began_in_it_and_ejects_an_old_one(self):
+        old = self.app.parent / ".frutflow-update-old"              # it quit while checking
+        (old / "disk").mkdir(parents=True)
+        self.addCleanup(subprocess.run, ["hdiutil", "detach", "-quiet", "-force",
+                                         str(old / "disk")], capture_output=True)
+        subprocess.run(["hdiutil", "attach", "-quiet", "-nobrowse", "-readonly", "-noautoopen",
+                        "-mountpoint", str(old / "disk"), str(self.good / "frut-Flow-macOS.dmg")],
+                       check=True)
+        self.assertTrue(os.path.ismount(old / "disk"))
+        up, minutes = self._updates(), []
+
+        class Over(threading.Event):
+            def wait(self, timeout=None):
+                if timeout != 60.0:
+                    return super().wait(timeout)
+                minutes.append(old.exists())
+                if len(minutes) == 1:                               # the first minute
+                    up._install("9.9.9")
+                    return False
+                return True
+        up._over = Over()
+        with mock.patch.dict(os.environ, {"FRUTFLOW_RELEASE_URL": self.good.as_uri()}):
+            up._run()
+        self.assertEqual(minutes, [True, False])
+        self.assertFalse(os.path.ismount(old / "disk"))
+        self.assertEqual(up.state, "ready")
+        self.assertTrue(up.finish())
+        self.assertEqual(self._now(), ("9.9.9", "new"))
+
+
 class OneLineInstaller(unittest.TestCase):
     """install.sh against a small local release, in a throwaway home folder."""
+
+    RULE = "anchor apple generic and certificate leaf[subject.OU] = J69SPGYZMU"
 
     @classmethod
     def setUpClass(cls):
@@ -288,9 +724,10 @@ class OneLineInstaller(unittest.TestCase):
         payload.mkdir()
         _fake_app(payload)
         cls.dmg = cls.release / "frut-Flow-macOS.dmg"
-        subprocess.run(["hdiutil", "create", "-quiet", "-volname", "frut Flow test",
-                        "-srcfolder", str(payload), "-format", "UDZO", str(cls.dmg)],
-                       check=True)
+        _make_image(payload, cls.dmg)
+        cls.unsigned = cls.dmg.read_bytes()
+        _sign_image(cls.dmg)
+        cls.signed = cls.dmg.read_bytes()
 
     @classmethod
     def tearDownClass(cls):
@@ -301,13 +738,19 @@ class OneLineInstaller(unittest.TestCase):
         self.addCleanup(self._home.cleanup)
         self.home = Path(self._home.name).resolve()
         self.apps = self.home / "Apps"
-        self.sums(subprocess.run(["shasum", "-a", "256", self.dmg.name], cwd=self.release,
-                                 capture_output=True, text=True, check=True).stdout)
+        self.dmg.write_bytes(self.signed)
+        _write_sums(self.release)
 
     def sums(self, text):
         (self.release / "SHA256SUMS").write_text(text)
 
-    def install(self, **env):
+    def script(self, rule='identifier "frut-Flow-macOS"'):
+        """install.sh, asking for the test image's ad hoc signature instead of ours."""
+        text = (ROOT / "install.sh").read_text()
+        self.assertEqual(text.count(f"-R '={self.RULE}' "), 1)
+        return text.replace(self.RULE, rule)
+
+    def install(self, script=None, **env):
         # Piped into sh with no terminal, as `curl … | sh` in a script would be.
         # launchctl is a stub: the login agent's name is the same for every home.
         stubs = self.home / "stubs"
@@ -315,7 +758,7 @@ class OneLineInstaller(unittest.TestCase):
         (stubs / "launchctl").write_text("#!/bin/sh\nexit 0\n")
         (stubs / "launchctl").chmod(0o755)
         return subprocess.run(
-            ["/bin/sh"], input=(ROOT / "install.sh").read_text(), text=True,
+            ["/bin/sh"], input=script or self.script(), text=True,
             capture_output=True, start_new_session=True, timeout=60,
             env={"HOME": str(self.home), "PATH": f"{stubs}:/usr/bin:/bin:/usr/sbin:/sbin",
                  "FRUTFLOW_RELEASE_URL": self.release.as_uri(), "FRUTFLOW_NO_OPEN": "1",
@@ -343,6 +786,59 @@ class OneLineInstaller(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("nothing was installed", r.stderr)
             self.assertEqual(self.marker(), "mine")
+
+    def test_an_image_from_someone_else_changes_nothing(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.apps / "frutflow.app/Contents/Resources/marker").write_text("mine")
+        old, agent = self._old_install()
+        stubs = self.home / "stubs"                     # nor is it opened
+        for name in ("hdiutil", "codesign"):            # this codesign isn't macOS's
+            (stubs / name).write_text(f"#!/bin/sh\necho {name} >>{self.home}/used\n")
+            (stubs / name).chmod(0o755)
+
+        def refused(script=None):
+            _write_sums(self.release)
+            r = self.install(script, FRUTFLOW_REPLACE_OLD="1")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("isn't signed by früt Flow's maker, so nothing was installed", r.stderr)
+            self.assertEqual(self.marker(), "mine")
+            self.assertEqual([p.name for p in self.apps.iterdir()], ["frutflow.app"])
+            self.assertTrue(old.exists() and agent.exists())
+        refused((ROOT / "install.sh").read_text())      # the real rule: this image isn't ours
+        _sign_image(self.dmg, "someone-else")
+        refused()
+        self.dmg.write_bytes(self.unsigned)
+        refused()
+        # Only the clean-up at the end has used it.
+        self.assertEqual(set((self.home / "used").read_text().split()), {"hdiutil"})
+
+    def _stub(self, name, text):
+        (self.home / "stubs").mkdir(exist_ok=True)
+        (self.home / "stubs" / name).write_text("#!/bin/sh\n" + text)
+        (self.home / "stubs" / name).chmod(0o755)
+
+    def test_the_running_app_is_asked_to_quit_wherever_it_is(self):
+        apps = self.home / "My (new) [apps]"
+        self.assertEqual(self.install(FRUTFLOW_INSTALL_DIR=str(apps)).returncode, 0)
+        program = str(apps / "frutflow.app/Contents/MacOS/frutflow")
+        with subprocess.Popen([program, "60"], executable="/bin/sleep") as running:
+            self.assertEqual(self.install(FRUTFLOW_INSTALL_DIR=str(apps)).returncode, 0)
+            running.kill()
+        self.assertEqual(running.returncode, -15)       # TERM came first
+
+    def test_a_disk_image_that_is_still_busy_spoils_nothing(self):
+        self._stub("hdiutil", 'case "$*" in *-force*) ;; detach*) exit 16 ;; esac\n'
+                              'exec /usr/bin/hdiutil "$@"\n')
+        (self.home / "tmp").mkdir()
+        r = self.install(TMPDIR=str(self.home / "tmp"))
+        self.assertEqual((r.returncode, r.stderr.count("rm:")), (0, 0), r.stderr[-500:])
+        self.assertEqual(list((self.home / "tmp").iterdir()), [])
+
+    def test_stopped_during_the_copy_it_leaves_no_half_of_one(self):
+        self._stub("ditto", 'mkdir -p "$2/Contents"\nkill -INT $PPID\nexit 1\n')
+        r = self.install()
+        self.assertIn(r.returncode, (1, 130), r.stderr)          # whichever sh sees first
+        self.assertEqual(list(self.apps.iterdir()), [])
 
     def test_the_release_gate_refuses_an_app_apple_has_not_approved(self):
         r = subprocess.run([str(ROOT / "mac/check-dmg.sh"), str(self.dmg)],

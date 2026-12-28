@@ -549,7 +549,7 @@ class OnboardingTests(_CocoaCase):
         for mode in ("hold", "toggle"):
             head, _do, note = ctrl._done_copy(mode, "⌥ Right Option", False)
             self.assertNotEqual(head, ready)
-            self.assertIn("Accessibility", note)
+            self.assertIn(flow._typing_permission(), note)
             self.assertIn("⌘V", note)
 
     def test_last_step_is_reworded_when_shown(self):

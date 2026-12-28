@@ -2,9 +2,10 @@
 
 326 px wide, always dark: the app badge, "früt Flow" and a status capsule; the
 push-to-talk card (key chip + "Hold Ctrl + Win to dictate", and a Start/Stop
-button in toggle mode); History, Transcribe Audio File…, Teach a Word…,
-Settings…; then Restart and Quit früt Flow. It opens above the tray icon and
-closes on any click outside, like the Mac popover closes on a click elsewhere.
+button in toggle mode); Download früt Flow X… while there is a newer version;
+History, Transcribe Audio File…, Teach a Word…, Settings…; then Restart and
+Quit früt Flow. It opens above the tray icon and closes on any click outside,
+like the Mac popover closes on a click elsewhere.
 """
 
 from __future__ import annotations
@@ -165,6 +166,7 @@ class Popover(QWidget):
             root.addWidget(wrap)
             return r
 
+        self.update_row = row("", "tray-arrow-down", self._shell.open_download_page)
         row("History", "clock-counter-clockwise", self._shell.show_history, chevron=True)
         row("Transcribe Audio File…", "waveform", self._shell.show_transcribe)
         row("Teach a Word…", "graduation-cap", self._shell.teach_word)
@@ -175,8 +177,8 @@ class Popover(QWidget):
         row("Restart", "arrow-clockwise", self._shell.restart, height=28, quiet=True)
         row("Quit früt Flow", "power", self._shell.quit, height=28, quiet=True, danger=True)
         self.setFixedWidth(PW)
-        self.adjustSize()
         self.refresh()
+        self.adjustSize()
 
     # -- behaviour ----------------------------------------------------------------
 
@@ -189,6 +191,10 @@ class Popover(QWidget):
             self.toggle_btn.setText("Stop" if rec else "Start")
             self.toggle_btn.setEnabled(shell.app is not None)
             self.toggle_btn.update()
+        if not self.isVisible():     # while it is open, no row moves under the mouse
+            title = shell.update_title()
+            self.update_row.set_title(title)
+            self.update_row.parentWidget().setVisible(bool(title))
 
     def _run(self, action) -> None:
         # Close first, so a window the action opens isn't fighting the popup.

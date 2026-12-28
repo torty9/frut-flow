@@ -15,6 +15,7 @@ onboarding.py) rely on:
     shell.bridge.*             signals: status, setup, models_changed, history_changed
     shell.model_state()        what's installed / downloading, for Settings ▸ Model
     shell.download_model(spec) fetch a model in the background
+    shell.update_title()       the menu's line about a newer version, or ""
     shell.restart(), shell.quit(), shell.show_*()
 """
 
@@ -47,6 +48,7 @@ class Bridge(QObject):
     invalidate = Signal()
     models_changed = Signal()
     history_changed = Signal()
+    update_news = Signal()                     # flow._Updates has something to show
 
 
 def signal_running_instance(command: str = "show") -> None:
@@ -82,6 +84,8 @@ class Shell(QObject):
         self._hud = None
         self._last_external_hwnd = None
         self._quitting = False
+        self._updates = None                # flow._Updates, once the app runs
+        self._balloon = ""                  # what a click on the last one is about
 
         b = self.bridge
         b.status.connect(self._on_status)
@@ -90,6 +94,7 @@ class Shell(QObject):
         b.failed.connect(self._on_failed)
         b.notification.connect(self._on_notification)
         b.invalidate.connect(self._on_invalidate)
+        b.update_news.connect(self._on_update_news)
         engines.on_model_missing = self.download_model
 
         T.set_preference(self.cfg.get("appearance", "dark"))
@@ -210,6 +215,9 @@ class Shell(QObject):
         except Exception as e:  # noqa: BLE001
             self._on_failed(f"couldn't start the dictation hotkey: {e}")
             return
+        if flow._this_version():
+            self._updates = flow._Updates(app, self.bridge.update_news.emit).start()
+            self._show_update_line()        # what it found before the last restart
         self.bridge.models_changed.emit()
         ob = self._windows.get("onboarding")
         if ob is not None and hasattr(ob, "on_ready"):
@@ -267,7 +275,40 @@ class Shell(QObject):
         if glyph == "🎙️":
             self.bridge.history_changed.emit()
 
+    def update_title(self) -> str:
+        """The line about a newer version in the menu and the pop-up; "" for none."""
+        newest = self._updates.newest if self._updates is not None else ""
+        return f"Download früt Flow {newest}…" if newest else ""
+
+    def _show_update_line(self) -> None:
+        title = self.update_title()
+        self._update_action.setText(title)
+        self._update_action.setVisible(bool(title))
+
+    def _on_update_news(self) -> None:
+        """There is a newer version: a line in the menu, and one balloon. The installer
+        isn't signed, so nothing here could tell a real one from a false one: the
+        download is left to the browser and to you."""
+        up = self._updates
+        self._show_update_line()
+        if up.notice_due():
+            self._on_notification(f"früt Flow {up.newest} is here",
+                                  "Click here to download it. Your settings stay.")
+            self._balloon = "update"
+            up.was_told()
+
+    def _on_balloon_clicked(self) -> None:
+        if self._balloon == "update":
+            self.open_download_page()
+
+    def open_download_page(self) -> None:
+        try:
+            winplat.open_uri(flow._DOWNLOAD_PAGE)
+        except Exception as e:  # noqa: BLE001
+            print(f"[flow] couldn't open the download page: {e}", flush=True)
+
     def _on_notification(self, title: str, message: str) -> None:
+        self._balloon = ""
         self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 12000)
 
     def _on_invalidate(self) -> None:
@@ -288,8 +329,13 @@ class Shell(QObject):
         self.tray = QSystemTrayIcon(self._tray_icon("⏬"), self)
         self.tray.setToolTip("früt Flow — starting…")
         self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(self._on_balloon_clicked)
         menu = QMenu()
         self._menu = menu
+        self._update_action = QAction("", menu)
+        self._update_action.triggered.connect(self.open_download_page)
+        self._update_action.setVisible(False)       # until there is one
+        menu.addAction(self._update_action)
         for title, fn in (("History…", self.show_history),
                           ("Transcribe Audio File…", self.show_transcribe),
                           ("Teach a Word…", self.teach_word),
@@ -528,6 +574,8 @@ class Shell(QObject):
             return
         self._quitting = True
         print("[flow] quitting.", flush=True)
+        if self._updates is not None:
+            self._updates.stop()
         try:
             if self.app is not None:
                 self.app.stop()

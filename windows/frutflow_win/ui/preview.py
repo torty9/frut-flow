@@ -139,6 +139,11 @@ class FakeShell:
         self.cfg[key] = value
         return True
 
+    newest = ""
+
+    def update_title(self):
+        return f"Download früt Flow {self.newest}…" if self.newest else ""
+
     def model_state(self):
         from .. import models
         out = {}
@@ -195,6 +200,9 @@ def render(qapp, outdir: str, names=None, theme_name: str = "dark") -> int:
                     cfg["mode"] = mode
                     _grab(Popover(shell), out / f"popover-{mode}.png")
                 cfg["mode"] = "hold"
+                shell.newest = "9.9.9"
+                _grab(Popover(shell), out / "popover-update.png")
+                shell.newest = ""
             elif name == "hud":
                 from .hud import Hud
                 hud = Hud(shell)

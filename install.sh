@@ -3,16 +3,16 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/torty9/frut-flow/main/install.sh | sh
 #
-# Downloads the latest release, checks it against the release's SHA256SUMS, puts
-# frutflow.app in Applications and opens it. No password, no Homebrew. Run it
-# again to update. A download that fails the check stops it before anything on
-# this Mac changes.
+# Downloads the latest release, checks it against the release's SHA256SUMS and for
+# the signature of früt Flow's maker, puts frutflow.app in Applications and opens
+# it. No password, no Homebrew. Run it again to update. A download that fails a
+# check is never opened, and früt Flow on this Mac stays as it is.
 #
 # Optional, as environment variables:
 #   FRUTFLOW_INSTALL_DIR    where frutflow.app goes (default /Applications)
 #   FRUTFLOW_NO_OPEN=1      don't open it afterwards
 #   FRUTFLOW_REPLACE_OLD=1  replace an older Terminal install without asking
-#   FRUTFLOW_RELEASE_URL    fetch the release files from here (a mirror, the tests)
+#   FRUTFLOW_RELEASE_URL    fetch the release files from here (a mirror; same checks)
 set -eu
 
 BASE="${FRUTFLOW_RELEASE_URL:-https://github.com/torty9/frut-flow/releases/latest/download}"
@@ -20,21 +20,25 @@ DMG=frut-Flow-macOS.dmg
 OLD_APP="$HOME/Applications/frutflow.app"
 OLD_AGENT="$HOME/Library/LaunchAgents/com.frutflow.dictation.plist"
 TMP=""
+new=""
 
 say() { printf '%s\n' "$*"; }
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 cleanup() {
   [ -n "$TMP" ] || return 0
-  hdiutil detach -quiet "$TMP/dmg" >/dev/null 2>&1 || true
-  rm -rf "$TMP"
+  # -force: a virus scanner may still be reading it.
+  hdiutil detach -quiet -force "$TMP/dmg" >/dev/null 2>&1 || true
+  rm -rf "$TMP" 2>/dev/null || true
+  [ -z "$new" ] || rm -rf "$new"            # half a copy, if this was interrupted
 }
 
 # quit <path inside an app bundle>: ask what runs from there to quit, and wait.
 quit() {
-  pkill -TERM -f "^$1" 2>/dev/null || return 0
+  here=$(printf '%s' "$1" | sed 's/[][(){}.*+?^$|\\]/\\&/g')      # pkill reads it as a pattern
+  pkill -TERM -f "^$here" 2>/dev/null || return 0
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    pgrep -f "^$1" >/dev/null 2>&1 || return 0
+    pgrep -f "^$here" >/dev/null 2>&1 || return 0
     sleep 0.5
   done
   fail "früt Flow is still running. Quit it from the menu bar, then run this again."
@@ -96,6 +100,11 @@ main() {
   got=$(shasum -a 256 "$TMP/$DMG" | awk '{ print $1 }')
   [ -n "$want" ] && [ "$want" = "$got" ] ||
     fail "the download doesn't match its checksum, so nothing was installed"
+  # The checksum comes from the same place as the download. This tells who made it:
+  # J69SPGYZMU is our team at Apple. codesign is part of macOS itself.
+  /usr/bin/codesign --verify --strict \
+    -R '=anchor apple generic and certificate leaf[subject.OU] = J69SPGYZMU' "$TMP/$DMG" 2>/dev/null ||
+    fail "the download isn't signed by früt Flow's maker, so nothing was installed"
 
   mkdir "$TMP/dmg"
   hdiutil attach -quiet -nobrowse -readonly -noautoopen -mountpoint "$TMP/dmg" "$TMP/$DMG" ||
@@ -104,12 +113,14 @@ main() {
   new="$dest/.frutflow.app.installing"
   rm -rf "$new"
   ditto "$TMP/dmg/frutflow.app" "$new" || { rm -rf "$new"; fail "couldn't copy the app to $dest"; }
-  xattr -dr com.apple.quarantine "$new" 2>/dev/null || true     # it passed the check above
+  xattr -dr com.apple.quarantine "$new" 2>/dev/null || true     # it passed the checks above
 
   retire_old_install
   quit "$dest/frutflow.app/Contents/MacOS/"
+  whole=$new
+  new=""                                    # from here on it is the app, and stays
   rm -rf "$dest/frutflow.app"
-  mv "$new" "$dest/frutflow.app"
+  mv "$whole" "$dest/frutflow.app"
   say "Installed $dest/frutflow.app"
   if [ "${FRUTFLOW_NO_OPEN:-0}" != 1 ]; then
     open "$dest/frutflow.app"

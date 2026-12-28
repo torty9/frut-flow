@@ -7,6 +7,8 @@ patched out. Skipped where Cocoa is unavailable.
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
 import tempfile
 import threading
@@ -67,7 +69,7 @@ class _OnboardingCase(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
-        self.on = {"mic": 3, "ax": True, "input": True}
+        self.on = {"mic": 3, "ax": True, "input": True}     # ax "some": Choose Apps (27.3)
         self.said = []
         mic = mock.Mock()
         mic.authorizationStatusForMediaType_.side_effect = lambda _m: self.on["mic"]
@@ -76,7 +78,9 @@ class _OnboardingCase(unittest.TestCase):
                 mock.patch.object(flow, "CONFIG_PATH", home / "config.json"),
                 mock.patch.object(AVFoundation, "AVCaptureDevice", mic),
                 mock.patch.object(ApplicationServices, "AXIsProcessTrusted",
-                                  lambda: self.on["ax"]),
+                                  lambda: bool(self.on["ax"])),
+                mock.patch.object(ApplicationServices, "AXIsProcessTrustedWithOptions",
+                                  lambda _options: self.on["ax"] is True),
                 mock.patch.object(Quartz, "CGPreflightListenEventAccess",
                                   lambda: self.on["input"])):
             patch.start()
@@ -115,11 +119,11 @@ class PermissionStepTests(_OnboardingCase):
         self.on["mic"] = 3
         ctrl.tick_(None)
         self.assertEqual(self._states(ctrl), ["on", "current", "waiting"])
-        self.assertEqual(self.said, ["Microphone is on. Next: Accessibility."])
+        self.assertEqual(self.said, [f"Microphone is on. Next: {flow._typing_permission()}."])
         self.on.update(ax=True, input=True)
         ctrl.tick_(None)
         self.assertEqual(self._states(ctrl), ["on"] * 3)
-        self.assertIn("Accessibility and Input Monitoring are on.", self.said[-1])
+        self.assertIn(f"{flow._typing_permission()} and Input Monitoring are on.", self.said[-1])
         self.assertTrue(ctrl._primary.isEnabled())
         self.assertTrue(ctrl._later.isHidden())
 
@@ -179,6 +183,9 @@ class PermissionStepTests(_OnboardingCase):
 
     def test_lost_permission_opens_here_with_advice_for_a_long_time_user(self):
         self.on["ax"] = False
+        patch = mock.patch.object(flow, "_macos_version", return_value=(26, 4))
+        patch.start()
+        self.addCleanup(patch.stop)
         ctrl, app = self._ctrl()
         ctrl._start_over(1)                           # what show(step=1) does
         self.assertFalse(ctrl._pages[1].isHidden())
@@ -190,6 +197,11 @@ class PermissionStepTests(_OnboardingCase):
         ctrl.primaryClicked_(None)
         self.assertEqual(str(ctrl._perm_head.stringValue()), "Turn on three permissions")
         self.assertTrue(row["restart"].isHidden())
+        with mock.patch.object(flow, "_macos_version", return_value=(27, 3)):
+            ctrl, _app = self._ctrl()                 # no switch there: out, and in again
+            ctrl._start_over(1)
+        self.assertTrue(str(ctrl._perm_rows["ax"]["how"].stringValue()).startswith(
+            "If früt Flow is in the list, select it and click"))
 
     def test_headline_stays_put_while_the_cards_change(self):
         self.on.update(mic=0, ax=False, input=False)
@@ -226,6 +238,87 @@ class PermissionStepTests(_OnboardingCase):
         ctrl.laterClicked_(None)
         heights.append(height())
         self.assertEqual(heights, [600.0] * 3)
+
+
+def settings_info(key):
+    """What the info button beside a setting shows."""
+    app = types.SimpleNamespace(cfg=dict(flow.DEFAULT_CONFIG), transcriber=None)
+    ctrl = flow._settings_controller_class().alloc().initWithApp_(app)
+    return " ".join(str(v.stringValue()) for v in ctrl._info_view(key).subviews()
+                    if v.respondsToSelector_("stringValue"))
+
+
+@unittest.skipUnless(HAVE_COCOA, "needs AppKit")
+class RenamedPermissionTests(unittest.TestCase):
+    """Apple renamed the right to type in macOS 27 and again in 27.3, where früt Flow has to
+    be added to the list, and with the button macOS suggests ("Choose Apps") can't type."""
+
+    # The window's class is made once per process, for the macOS it runs on.
+    CODE = """if True:
+        import json, sys
+        sys.path.insert(0, sys.argv[1])
+        from tests import test_ui_onboarding as t
+        t.flow._macos_version = lambda: tuple(json.loads(sys.argv[2]))
+        t._OnboardingCase.setUpClass()
+        case = t._OnboardingCase()
+        case.setUp()
+        case.on["ax"] = False
+        ctrl, _app = case._ctrl(step=1)
+        row = ctrl._perm_rows["ax"]
+        how = [str(row["how"].stringValue())]
+        for change in ("back", "some", True):
+            if change == "back":
+                ctrl._back_from.add("ax")
+            else:
+                case.on["ax"] = change
+            ctrl._refresh_perms()
+            how.append(str(row["how"].stringValue()) if not row["how"].isHidden() else "done")
+        case.on["input"] = False
+        ctrl._refresh_perms()
+        print(json.dumps([str(row["name"].stringValue()), how,
+                          ctrl._done_copy("hold", "Option", False)[2],
+                          str(ctrl._perm_rows["input"]["how"].stringValue()),
+                          t.settings_info("ax")]))
+        case.doCleanups()
+    """
+
+    def _texts(self, *version):
+        done = subprocess.run([sys.executable, "-c", self.CODE, str(ROOT), json.dumps(version)],
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout.splitlines()[-1])
+
+    def test_before_27_3_it_is_a_switch_in_a_list(self):
+        for version, want in (((26, 4), "Accessibility"),
+                              ((27, 2), "Device Control and Data Access")):
+            name, (first, back, _some, done), note, other, info = self._texts(*version)
+            self.assertIn(want, info)
+            self.assertNotIn("Click +", info)
+            self.assertEqual(name, want)
+            for text in (first, other):
+                self.assertIn("Turn on früt Flow in the list", text)
+            self.assertIn("turn it off and on again", back)
+            self.assertEqual(done, "done")
+            self.assertIn(f"Until {want} is on", note)
+
+    def test_from_27_3_on_it_has_to_be_added(self):
+        name, (first, back, some, done), note, other, info = self._texts(27, 3)
+        self.assertIn(name, info)                                        # in Settings
+        self.assertIn("Then click Override System Protections", info)
+        self.assertIn("With Choose Apps it can’t type", info)
+        self.assertIn("Turn on früt Flow in the list", other)            # Input Monitoring
+        self.assertEqual(name, "System & App Protection Override")
+        self.assertIn("Click + and choose früt Flow", first)
+        self.assertIn("click every OK, then Allow", first)
+        for text in (first, back):
+            self.assertIn("Override System Protections, not Choose Apps", text)
+        self.assertTrue(back.startswith("It’s still off. If früt Flow is in the list"), back)
+        self.assertIn("can’t type with Choose Apps", some)               # that was chosen
+        for text in (back, some):        # what is in the list can't be added a second time
+            self.assertIn("select it", text.lower())
+            self.assertLess(text.index("−"), text.index("+"))
+        self.assertEqual(done, "done")                                   # and put it right
+        self.assertIn("Until System & App Protection Override is on", note)
 
 
 class ClosingTests(_OnboardingCase):
@@ -431,7 +524,7 @@ class TryItTests(_OnboardingCase):
         self.assertIn("⌘V", self._line(ctrl))
         ctrl._tv.insertText_replacementRange_(" Pasted.", (0, 0))
         self.assertTrue(ctrl._worked)
-        self.assertIn("Accessibility", self._line(ctrl))   # not "in any app" yet
+        self.assertIn(flow._typing_permission(), self._line(ctrl))   # not "in any app" yet
 
     def test_the_app_passes_its_notices_on(self):
         ctrl, app = self._ctrl(step=2, show_hud=False)

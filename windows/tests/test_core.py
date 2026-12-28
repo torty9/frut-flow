@@ -9,9 +9,12 @@ FlowApp methods staying platform-neutral, model pins, sounds, chunking.
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib.util
 import inspect
 import io
+import json
+import os
 import re
 import sys
 import tempfile
@@ -934,6 +937,220 @@ class AutostartWithoutARunKey(unittest.TestCase):
             self.assertTrue(winplat.set_autostart(False))   # no Run key at all
 
 
+class SaysThereIsANewerVersion(unittest.TestCase):
+    """The shell needs Qt; the methods that matter run here on a stand-in."""
+
+    def _shell(self, updates):
+        tree = ast.parse((WIN_PKG / "ui/shell.py").read_text(encoding="utf-8"))
+        names = ("update_title", "_show_update_line", "_on_update_news",
+                 "_on_balloon_clicked", "_on_ready")
+        found = [n for n in ast.walk(tree)
+                 if isinstance(n, ast.FunctionDef) and n.name in names]
+        self.assertEqual(sorted(n.name for n in found), sorted(names))
+        space = {"flow": flow}
+        exec("from __future__ import annotations\n" + "\n".join(map(ast.unparse, found)), space)
+        shell = type("Shell", (), {n: space[n] for n in names})()
+        shell._updates, shell._balloon, shell._windows = updates, "", {}
+        shell.app, shell.bridge, shell._update_action = mock.Mock(), mock.Mock(), mock.Mock()
+        shell._on_notification, shell.open_download_page = mock.Mock(), mock.Mock()
+        return shell
+
+    def test_only_the_installed_app_looks(self):
+        from frutflow_win import __version__
+        with mock.patch.object(sys, "frozen", False, create=True):
+            self.assertEqual(flow._this_version(), "")
+        with mock.patch.object(sys, "frozen", True, create=True):
+            self.assertEqual(flow._this_version(), __version__)
+
+    def test_after_a_restart_the_line_is_there_and_no_balloon(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(flow, "UPDATE_PATH", Path(d) / "update.json"), \
+                mock.patch.object(flow, "_this_version", return_value="1.3.1"), \
+                mock.patch.object(flow._Updates, "start", lambda self: self):
+            for saved, line in (("1.3.2", "Download früt Flow 1.3.2…"), ("1.3.1", ""), ("", "")):
+                flow.UPDATE_PATH.write_text(json.dumps(
+                    {"newest": saved, "told": saved, "told_at": 1.0}), encoding="utf-8")
+                shell = self._shell(None)
+                shell._on_ready()
+                shell._update_action.setText.assert_called_once_with(line)
+                shell._update_action.setVisible.assert_called_once_with(bool(line))
+                self.assertEqual(shell.update_title(), line)
+                shell._on_notification.assert_not_called()
+
+    def test_no_line_before_the_app_runs(self):
+        self.assertEqual(self._shell(None).update_title(), "")
+
+    def test_one_balloon_and_a_click_on_it_leads_to_the_download(self):
+        updates = mock.Mock(newest="9.9.9")
+        updates.notice_due.side_effect = [True, False]
+        shell = self._shell(updates)
+        shell._on_update_news()
+        shell._on_update_news()
+        shell._on_notification.assert_called_once()
+        updates.was_told.assert_called_once_with()
+        shell._update_action.setVisible.assert_called_with(True)
+        shell._on_balloon_clicked()
+        shell.open_download_page.assert_called_once_with()
+        shell._balloon = ""                              # the balloon of another matter
+        shell._on_balloon_clicked()
+        shell.open_download_page.assert_called_once_with()
+
+    def test_the_switches_write_keys_the_app_reads(self):
+        source = (WIN_PKG / "ui/settings.py").read_text(encoding="utf-8")
+        keys = re.findall(r'self\._switch\("(\w+)"', source)
+        self.assertIn("check_for_updates", keys)
+        for key in keys:
+            self.assertIn(key, flow.DEFAULT_CONFIG)
+
+    def test_the_help_page_knows_the_switch_and_that_it_goes_online(self):
+        space = {"flow": flow}
+        for node in ast.parse((WIN_PKG / "ui/settings.py").read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]).startswith("HELP_"):
+                exec(ast.unparse(node), space)
+        self.assertIn("look for new versions", space["HELP_INTRO"])
+        self.assertIn("Look for new versions", dict(dict(space["HELP_GROUPS"])["General"]))
+
+    def test_a_test_folder_gets_every_file(self):
+        from frutflow_win import main
+        # app_build is written by the Mac app only.
+        paths = [n for n, v in vars(flow).items() if n.endswith("_PATH") and n != "APP_BUILD_PATH"
+                 and isinstance(v, Path) and v.parent == flow.CONFIG_DIR]
+        self.assertIn("UPDATE_PATH", paths)
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
+                flow, CONFIG_DIR=flow.CONFIG_DIR, **{n: getattr(flow, n) for n in paths}):
+            main.use_home(d)
+            self.assertEqual([n for n in paths if getattr(flow, n).parent != Path(d)], [])
+
+
+@unittest.skipUnless(importlib.util.find_spec("PySide6"), "needs PySide6 (Windows CI)")
+class NewerVersionInTheWindows(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        if sys.platform != "win32":
+            os.environ["QT_QPA_PLATFORM"] = "offscreen"
+        from PySide6.QtWidgets import QApplication
+        cls.qapp = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from frutflow_win.ui.preview import FakeShell
+        self.shell = FakeShell(dict(flow.DEFAULT_CONFIG))
+
+    def _keep(self, widget):
+        from shiboken6 import delete
+        self.addCleanup(delete, widget)
+        return widget
+
+    def test_the_popup_shows_the_row_only_while_there_is_one(self):
+        from frutflow_win.ui.popover import Popover
+        pop = self._keep(Popover(self.shell))
+        row, without = pop.update_row, pop.height()
+
+        def reopened():
+            pop.refresh()
+            pop.adjustSize()
+            return not row.parentWidget().isHidden(), pop.height() - without
+        self.assertEqual(reopened(), (False, 0))
+        self.shell.newest = "9.9.9"
+        with mock.patch.object(pop, "isVisible", return_value=True):
+            self.assertEqual(reopened(), (False, 0))     # not while it is open
+        self.assertEqual(reopened(), (True, row.height()))
+        self.assertEqual(row._title, "Download früt Flow 9.9.9…")
+        self.shell.newest = ""
+        self.assertEqual(reopened(), (False, 0))
+
+    def test_a_click_on_the_row_opens_the_download_page(self):
+        from frutflow_win.ui.popover import Popover
+        self.shell.newest = "9.9.9"
+        self.shell.open_download_page = mock.Mock()
+        pop = self._keep(Popover(self.shell))
+        pop.update_row.clicked.emit()
+        self.shell.open_download_page.assert_called_once_with()
+
+    def test_settings_say_which_version_this_is(self):
+        from frutflow_win.ui.settings import SettingsWindow
+        for version in ("1.3.1", ""):
+            with mock.patch.object(flow, "_this_version", return_value=version):
+                window = self._keep(SettingsWindow(self.shell))
+                rows = []
+                window._row = lambda title, subtitle="", control=None, **kw: (
+                    rows.append((title, subtitle))
+                    or SettingsWindow._row(window, title, subtitle, control, **kw))
+                self._keep(window._pane_general())
+            caption = dict(rows)["Look for new versions"]
+            self.assertEqual("You have version" in caption, bool(version), caption)
+            self.assertIn(version, caption)
+
+
+class Certificates(unittest.TestCase):
+    """A fresh Windows lacks some root certificates, so the app brings its own."""
+
+    def test_the_app_carries_the_ones_the_mac_app_has(self):
+        def pin(path):
+            return re.search(r"^certifi==[\d.]+", path.read_text(encoding="utf-8"), re.M)[0]
+        self.assertEqual(pin(WIN / "requirements.txt"),
+                         pin(WIN.parent / "frutflow/requirements.lock"))
+        self.assertIn('collect_data_files("certifi")',
+                      (WIN / "packaging/frutflow.spec").read_text(encoding="utf-8"))
+        self.assertIn("certifi", (WIN / "packaging/THIRD-PARTY-NOTICES.txt").read_text(
+            encoding="utf-8"))
+
+    def test_a_download_uses_them_and_goes_on_where_it_stopped(self):
+        data = bytes(range(256)) * 40
+        spec = models.ModelSpec("k", "Test model", "asr", "some/model", "0" * 40, (
+            models.ModelFile("a.bin", len(data), hashlib.sha256(data).hexdigest()),))
+        asked = []
+
+        def open_(req, timeout):
+            asked.append((req.full_url, req.get_header("Range")))
+            answer = io.BytesIO(data[4000:])
+            answer.status = 206
+            return answer
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict("os.environ", {"LOCALAPPDATA": d}), \
+                mock.patch.object(flow, "_web_opener") as opener, \
+                mock.patch("urllib.request.urlopen", side_effect=AssertionError):
+            opener.return_value.open = open_
+            spec.directory.mkdir(parents=True)
+            (spec.directory / "a.bin.part").write_bytes(data[:4000])
+            models.ensure(spec, log=lambda _line: None)
+            self.assertEqual((spec.directory / "a.bin").read_bytes(), data)
+            self.assertTrue(models.is_installed(spec))
+        self.assertEqual(asked, [(f"https://huggingface.co/some/model/resolve/{'0' * 40}/a.bin",
+                                  "bytes=4000-")])
+
+    def _verdict(self, **report):
+        """What check_selftest.py says of a build whose --selftest reported this."""
+        spec = importlib.util.spec_from_file_location("check_selftest",
+                                                      WIN / "tests/check_selftest.py")
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sys, "stdout", out):
+            path = Path(d) / "selftest.json"
+            path.write_text(json.dumps({"frozen": True, "utf8_mode": True, **report}),
+                            encoding="utf-8")
+            return check.main(str(path), speech=False), out.getvalue()
+
+    def test_only_a_certificate_error_fails_the_build(self):
+        from frutflow_win import main
+        refused = OSError("[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer")
+        for answer, code, says in (("1.3.1", 0, "1.3.1"),
+                                   (OSError("timed out"), 0, "timed out"),
+                                   (refused, 1, "doesn't trust GitHub's certificate")):
+            report = {}
+            with mock.patch.object(flow, "_newest_release", side_effect=[answer]), \
+                    mock.patch.dict(sys.modules, {"certifi": mock.Mock(where=lambda: None)}):
+                main._check_updates(report)
+            got, text = self._verdict(**report)
+            self.assertEqual(got, code, text)
+            self.assertIn(says, text)
+        with mock.patch.object(flow, "_newest_release", return_value="1.3.1"), \
+                mock.patch.dict(sys.modules, {"certifi": None}):
+            main._check_updates(report := {})
+        self.assertEqual(self._verdict(**report)[0], 1)
+
+
 class SilentUninstallNeverAsks(unittest.TestCase):
     """/SUPPRESSMSGBOXES silences SuppressibleMsgBox only; a plain MsgBox in
     the installer's [Code] left the CI's silent uninstall waiting an hour."""
@@ -946,3 +1163,11 @@ class SilentUninstallNeverAsks(unittest.TestCase):
         self.assertNotRegex(code, r"(?<!Suppressible)\bMsgBox\s*\(")
         for call in re.findall(r"SuppressibleMsgBox\((.*?)\)\s*=", code, re.S):
             self.assertRegex(call, r",\s*ID(NO|YES|OK|CANCEL)\s*$", call)  # silent answer given
+
+    def test_it_ends_only_the_app_itself(self):
+        """taskkill /T also ends what the app has started: the browser with the download
+        page, and with it the installer that was opened from there."""
+        iss = (Path(__file__).resolve().parents[1] / "packaging" / "installer.iss").read_text(
+            encoding="utf-8-sig")
+        ends = re.findall(r"/F[^'\"]*/IM frutflow\.exe", iss)
+        self.assertEqual(ends, ["/F /IM frutflow.exe"] * 2)

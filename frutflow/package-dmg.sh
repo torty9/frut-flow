@@ -114,6 +114,12 @@ INSTALL
      - Accessibility      so it can type into other apps
      - Input Monitoring   so it can notice you holding the dictation key
 
+   Accessibility is called "Device Control and Data Access" in macOS 27.0 to
+   27.2, and "System & App Protection Override" since 27.3. On 27.3 and later
+   you add frutflow there yourself: click +, choose frutflow, then click
+   "Override System Protections", not "Choose Apps". Scroll down, click every
+   OK, then "Allow".
+
    If the window then asks for a restart, click "Restart früt Flow" so the
    new permissions take effect.
 
@@ -148,7 +154,10 @@ IF SOMETHING GOES WRONG
 - Holding the key does nothing, or the menu-bar icon shows a warning sign:
   turn on Input Monitoring for frutflow, then restart: click the menu-bar
   icon, hold Option, and choose "Restart früt Flow".
-- Nothing gets typed: turn on Accessibility for frutflow, then restart.
+- Nothing gets typed: turn on Accessibility for frutflow (step 4 says what
+  newer versions of macOS call it), then restart. If you clicked "Choose
+  Apps" on macOS 27.3 or later: select frutflow in the list, click the minus
+  button, and add it again as in step 4.
 - Lost the Welcome window? Click the menu-bar icon, choose "Settings...",
   then Advanced > Setup Assistant to open it again.
 - No waveform icon in the menu bar: in Finder choose Go > Home, open the

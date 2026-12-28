@@ -19,6 +19,7 @@ RapidFuzz .................... MIT — https://github.com/rapidfuzz/RapidFuzz
 jellyfish .................... MIT — https://github.com/jamesturk/jellyfish
 comtypes ..................... MIT — https://github.com/enthought/comtypes
 PyAV / FFmpeg ................ BSD 3-Clause / LGPL v2.1+ — https://github.com/PyAV-Org/PyAV, https://ffmpeg.org
+certifi ...................... MPL 2.0 — https://github.com/certifi/python-certifi
 llama.cpp (llama\) ........... MIT — https://github.com/ggml-org/llama.cpp (llama\LICENSE-llama.cpp.txt)
 LLVM OpenMP runtime .......... Apache 2.0 with LLVM exception (llama\LICENSE-LLVM-OpenMP)
 Microsoft Visual C++ runtime . Microsoft Software License Terms (redistributable files)

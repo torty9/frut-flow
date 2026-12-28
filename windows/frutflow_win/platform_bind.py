@@ -27,7 +27,7 @@ from pathlib import Path
 
 import flow
 
-from . import engines, hotkeys, sounds, uia, winplat
+from . import __version__, engines, hotkeys, sounds, uia, winplat
 
 # Windows exe names for the styles Settings ▸ Apps suggests (flow.py's table
 # holds macOS bundle ids; on Windows an app's id is its exe file name).
@@ -51,7 +51,7 @@ REBOUND = (
     "build_transcriber", "_clear_mlx_cache", "_load_english_wordlist",
     "_relaunch_app_detached", "_display_is_awake", "relative_time",
     "_stop_hang_diagnostics",
-    "ensure_microphone_access", "_load_audio_file", "_write_private_text",
+    "ensure_microphone_access", "_load_audio_file", "_write_private_text", "_this_version",
 )
 
 
@@ -298,6 +298,8 @@ def install() -> None:
     f._load_english_wordlist = _load_english_wordlist
     f._relaunch_app_detached = relaunch_detached
     f._display_is_awake = lambda: True
+    # Only the installed app looks for a newer version, not a run from the source.
+    f._this_version = lambda: __version__ if getattr(sys, "frozen", False) else ""
     f._stop_hang_diagnostics = _stop_hang_diagnostics
     f.relative_time = relative_time
     from . import audiofile

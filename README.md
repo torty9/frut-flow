@@ -31,15 +31,29 @@ first time, macOS asks whether to open something from the internet: click **Open
 
 Either way, the app downloads its speech models once (about 3.3 GB), then a
 Welcome window walks you through three permissions: Microphone, Accessibility
-and Input Monitoring. Nothing else to install. You need an Apple chip (M1 or
-newer) and macOS 14 or newer.
+(called *Device Control and Data Access* in macOS 27.0 to 27.2, and *System & App
+Protection Override* since 27.3) and Input Monitoring. It tells you what to click.
+Nothing else to install. You need an Apple chip (M1 or newer) and macOS 14 or newer.
 
 **Windows** (10 or 11). Run the installer. If Windows says it protected your PC,
 click **More info ▸ Run anyway**. More in [`windows/README.md`](windows/README.md).
 
-**To update**, install it again the same way. Your settings, history and learned
-words stay. Coming from version 1.1.0 or older, macOS asks for the permissions
-once more, and the Welcome window opens to help.
+**To update**, wait until früt Flow tells you there is a new version. Your settings,
+history and learned words stay.
+
+- **On a Mac**, click **Update Now** and it does the rest. The box *Install new versions
+  automatically from now on* is ticked at first; untick it if you want to be asked each
+  time.
+  If you clicked **Later**, choose **Update to früt Flow…** in its menu.
+- **On Windows**, click the message, or click the früt Flow icon by the clock and choose
+  **Download früt Flow…**. Then download the new installer and run it.
+
+To find out, früt Flow asks GitHub once a day for the newest version number. It sends
+nothing about you, and you can switch it off in Settings ▸ General.
+
+Version 1.3.0 and older don't tell you yet: quit früt Flow and install it again the same
+way. Coming from version 1.1.0 or older, macOS asks for the permissions once more, and the
+Welcome window opens to help.
 
 Once it runs, früt Flow lives in the **menu bar**: its icon shows the state (a
 waveform when idle, a red circle while listening, an ellipsis while transcribing,

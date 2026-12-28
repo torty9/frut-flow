@@ -43,6 +43,11 @@ right-click for the classic menu.
 - Apps running **as administrator** can't receive typed text from a normal
   app (a Windows rule), and nothing can type into the lock screen or a UAC
   prompt. There, früt Flow leaves the text on the clipboard — press Ctrl+V.
+- **New versions:** früt Flow tells you when there is one. Click the message, or
+  **Download früt Flow…** at the tray icon, then download the new version and run
+  it. Your settings, history and learned words stay. To find out, it asks GitHub
+  once a day for the newest version number and sends nothing about you; you can
+  switch that off in Settings ▸ General (*Look for new versions*).
 - Your settings, history and learned words are in `%USERPROFILE%\.flowdictate`,
   the models in `%LOCALAPPDATA%\frutflow\models`. The log is
   `%USERPROFILE%\.flowdictate\flow.log` (tray menu ▸ Open Log) — send it along
