@@ -200,6 +200,82 @@ class FirstLaunch(unittest.TestCase):
         self.assertTrue(app.cfg["onboarding_done"])
 
 
+class TwoBuildsOfMlx(unittest.TestCase):
+    """The app carries MLX for macOS 14 and, for the graphics cores of an M5 or later, for 26."""
+
+    def _loaded(self, version, chip, core="build = 26", trial=0, said=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = _fake_app(Path(tmp).resolve())
+            for place, text in (("old", "build = 14"),
+                                ("Contents/Resources/mlx-macos26", core)):
+                (app / place / "mlx").mkdir(parents=True)
+                (app / place / "mlx/__init__.py").write_text("")
+                (app / place / "mlx/core.py").write_text(text)
+            others = {k: v for k, v in sys.modules.items() if k.split(".")[0] != "mlx"}
+            with mock.patch.object(flow, "SELF_CONTAINED_APP", app), \
+                    mock.patch.object(flow, "_macos_version", return_value=version), \
+                    mock.patch.object(flow.subprocess, "run", side_effect=[
+                        mock.Mock(stdout=chip) if isinstance(chip, str) else chip,
+                        mock.Mock(returncode=trial, stderr="") if isinstance(trial, int)
+                        else trial]), \
+                    mock.patch.object(sys, "path", [str(app / "old"), *sys.path]), \
+                    mock.patch.dict(sys.modules, others, clear=True), \
+                    mock.patch("builtins.print", side_effect=said):
+                flow._use_newest_mlx()
+                import mlx.core
+                return mlx.core.build
+
+    def test_every_newer_chip_takes_the_second_build_whatever_its_name(self):
+        for chip in ("Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra", "Apple M6",
+                     "Apple M6 Pro", "Apple M7 Max", "Apple M10", "Apple M12 Ultra", "Apple M40",
+                     "Apple A19 Pro", "Apple A20", "Apple X1 Max"):
+            self.assertEqual(self._loaded((26, 2), chip + "\n"), 26, chip)
+            self.assertEqual(self._loaded((27, 0), chip + "\n"), 26, chip)
+
+    def test_older_chips_and_systems_keep_the_first(self):
+        for chip in ("Apple M1", "Apple M1 Ultra", "Apple M2 Pro", "Apple M3 Max", "Apple M4",
+                     "Apple M4 Max", "Apple M1 (Virtual)", "Apple A18 Pro", "Apple A9", ""):
+            self.assertEqual(self._loaded((27, 0), chip + "\n"), 14, chip)
+        for version in ((14, 0), (15, 7), (26, 0), (26, 1), (0, 0)):
+            self.assertEqual(self._loaded(version, "Apple M5 Max\n"), 14, version)
+
+    def test_a_build_that_does_not_load_leaves_the_other_one(self):
+        self.assertEqual(self._loaded((27, 0), "Apple M5\n", "raise ImportError('x')"), 14)
+        self.assertEqual(self._loaded((27, 0), OSError("no sysctl")), 14)
+
+    def test_a_build_that_fails_its_trial_is_never_loaded(self):
+        for trial in (1, -6, 134, subprocess.TimeoutExpired("python3", 30), OSError("no python")):
+            self.assertEqual(self._loaded((27, 0), "Apple M9\n", "raise SystemExit", trial), 14)
+
+    def test_a_full_disk_does_not_keep_the_app_from_starting(self):
+        full = OSError(28, "No space left on device")
+        self.assertEqual(self._loaded((27, 0), "Apple M5\n", said=full), 26)
+        self.assertEqual(self._loaded((27, 0), "Apple M5\n", trial=1, said=full), 14)
+
+    def _trial(self, folder):
+        return subprocess.run([sys.executable, "-B", "-c", flow._MLX_TRIAL, str(folder)],
+                              capture_output=True, text=True, timeout=60)
+
+    @unittest.skipIf(subprocess.run(["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"],
+                                    capture_output=True, text=True).stdout.strip() == "1",
+                     "a virtual Mac has no real graphics chip")
+    def test_the_trial_passes_with_the_real_mlx(self):
+        import importlib.util
+        mlx = Path(importlib.util.find_spec("mlx.core").origin).parents[1]
+        r = self._trial(mlx)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_the_trial_notices_a_build_that_does_not_load_or_is_not_the_one_asked_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertNotEqual(self._trial(tmp).returncode, 0)          # MLX from elsewhere
+            (Path(tmp) / "mlx").mkdir()
+            (Path(tmp) / "mlx/__init__.py").write_text("")
+            for broken in ("raise ImportError('cut short')", "import os; os._exit(134)",
+                           "def __getattr__(name): raise RuntimeError('no metallib')"):
+                (Path(tmp) / "mlx/core.py").write_text(broken)
+                self.assertNotEqual(self._trial(tmp).returncode, 0, broken)
+
+
 class OneLineInstaller(unittest.TestCase):
     """install.sh against a small local release, in a throwaway home folder."""
 

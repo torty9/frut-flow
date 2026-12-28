@@ -1,4 +1,4 @@
-"""Words and amounts the text rules used to lose or change (swarm audit, 2026-12-27).
+"""Words and amounts the text rules used to lose or change (audit, 2026-12-27).
 
 Every input is what the speech model really writes for the sentence; "stays" means the
 rules have nothing to do here."""
@@ -242,6 +242,23 @@ class Speed(unittest.TestCase):                                            # SPE
                 typed(text)
                 best = min(best, time.perf_counter() - start)
             self.assertLess(best, limit)
+
+
+class YourOwnUndoPhrases(unittest.TestCase):
+    """"Delete that." behind a sentence may be meant for whoever reads it. A phrase you added to
+    undo_phrases yourself is meant for früt Flow."""
+
+    def test_they_take_back_the_sentence_before(self):
+        cfg = {**flow.DEFAULT_CONFIG,
+               "undo_phrases": flow.DEFAULT_CONFIG["undo_phrases"] + ["Strike that", "vergiss das"]}
+        for said, kept in (
+                ("Let's meet at five. Strike that. Let's meet at six.", ("Let's meet at six.", 0)),
+                ("Wir treffen uns um fünf. Vergiss das.", ("", 0)),
+                ("Strike that.", ("", 1)),
+                ("If it rains, strike that.", ("If it rains, strike that.", 0)),
+                ("The header looks wrong. Undo that.", ("The header looks wrong. Undo that.", 0)),
+                ("The header looks wrong. Scratch that.", ("", 0))):
+            self.assertEqual(flow.apply_undo(said, cfg), kept, said)
 
 
 if __name__ == "__main__":

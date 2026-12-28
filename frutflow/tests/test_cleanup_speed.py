@@ -196,33 +196,6 @@ class OnePassTests(DRAFTED):
         self.assertEqual((rep._next_tokens([1] * 40, 3), scored), ([7, 7, 7], [3]))
 
 
-@unittest.skipUnless(hasattr(flow._LocalRepairer, "_draft"), "the look-ahead draft is not in this flow.py")
-@unittest.skipIf(_mx is None, "needs mlx")
-class LookAheadTests(DRAFTED):
-    """The changes the model showed further on go into the next draft; the text stays the model's."""
-
-    def _repairer(self, answer):
-        rep = super()._repairer(answer)
-        rep.tokenizer.decode = lambda ids: "," if ids[0] >= 44 else str(ids[0])     # 44-49 are marks
-        return rep
-
-    def test_a_put_in_mark_costs_one_more_pass(self):
-        text = [2 + i % 40 for i in range(60)]
-        for at in (5, 30, 58):
-            got, passes = self._write(text[:at] + [45] + text[at:], text)
-            self.assertEqual(got, text[:at] + [45] + text[at:])
-            self.assertLessEqual(passes, 3)
-
-    def test_the_draft_follows_what_was_wanted(self):
-        rep = self._repairer([])
-        src = [2, 3, 4, 5, 6, 7]
-        self.assertEqual(rep._draft(src, 0, 9, {}), (src, [1, 2, 3, 4, 5, 6]))
-        self.assertEqual(rep._draft(src, 1, 9, {2: 20}), ([3, 20, 5, 6, 7], [2, 3, 4, 5, 6]))     # another word
-        self.assertEqual(rep._draft(src, 1, 9, {2: 5}), ([3, 5, 6, 7], [2, 4, 5, 6]))             # one left out
-        self.assertEqual(rep._draft(src, 1, 9, {2: 45}), ([3, 45, 4, 5, 6, 7], [2, 2, 3, 4, 5, 6]))  # a mark put in
-        self.assertEqual(rep._draft(src, 1, 2, {2: 45}), ([3, 45], [2, 2]))
-
-
 @unittest.skipUnless(hasattr(flow._LocalRepairer, "_times"), "the loop stop is not in this flow.py")
 @unittest.skipIf(_mx is None, "needs mlx")
 class LoopTests(DRAFTED):

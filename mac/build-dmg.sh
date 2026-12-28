@@ -36,6 +36,7 @@ PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/2
 
 step() { printf '\n==> %s\n' "$1"; }
 fail() { printf '\nerror: %s\n' "$1" >&2; exit 1; }
+macos_at_least() { [ "$(printf '%s\n' "$1" "$(sw_vers -productVersion)" | sort -V | head -1)" = "$1" ]; }
 
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the version must look like 1.2.0, not '$VERSION'"
 [ "$(uname -sm)" = "Darwin arm64" ] || fail "build this on an Apple silicon Mac"
@@ -63,6 +64,18 @@ step "Packages"
   --require-hashes --only-binary=:all: --platform macosx_14_0_arm64 \
   --python-version "$PY" --target "$RES/python/lib/python$PY/site-packages" \
   -r "$ROOT/frutflow/requirements.lock"
+# MLX a second time, built for macOS 26: only that build uses the neural
+# accelerators in the graphics cores of an M5 or later. flow.py picks it
+# (_use_newest_mlx).
+MLX26="$RES/mlx-macos26"
+awk '/^[a-z]/ { on = /^mlx(-metal)?==/ } on' "$ROOT/frutflow/requirements.lock" > "$BUILD/mlx.lock"
+"$TOOL_PY" -m pip install --quiet --disable-pip-version-check --no-deps \
+  --require-hashes --only-binary=:all: --platform macosx_26_0_arm64 \
+  --python-version "$PY" --target "$MLX26" -r "$BUILD/mlx.lock"
+for wheel in "$MLX26"/mlx-*.dist-info/WHEEL "$MLX26"/mlx_metal-*.dist-info/WHEEL; do
+  grep -q 'macosx_26_0_arm64' "$wheel" || fail "that isn't MLX for macOS 26: $wheel"
+done
+rm -rf "$MLX26/bin"                          # tools whose paths point at this Mac
 
 step "App"
 cp "$ROOT/frutflow/flow.py" "$ROOT/LICENSE" "$RES/app/"
@@ -115,7 +128,7 @@ printf '"CFBundleDisplayName" = "früt Flow";\n"CFBundleName" = "früt Flow";\n'
 # Compiled ahead, because a signed app must not write into itself. Checked by
 # content never, so copying the app (new file dates) doesn't invalidate it.
 "$RES/python/bin/python3" -m compileall -q -j 0 --invalidation-mode unchecked-hash \
-  -s "$RES" "$RES/python/lib/python$PY" >/dev/null ||
+  -s "$RES" "$RES/python/lib/python$PY" "$MLX26" >/dev/null ||
   echo "    (some package files are templates, not Python; that's fine)"
 
 step "Sign and check"
@@ -177,13 +190,25 @@ outside = [m.__file__ for m in list(sys.modules.values())
 assert not outside, outside
 import numba                                  # killed here if hardened mode forbids it
 assert numba.njit(lambda x: x + 1)(41) == 42' || fail "the built app can't load or run its packages"
+# Both builds of MLX calculate, the second one on a Mac new enough for it.
+if macos_at_least 26.2; then
+  env -i HOME="$SMOKE" PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$MLX26" \
+    "$RES/python/bin/python3" -c 'import mlx.core as mx; assert "mlx-macos26" in mx.__file__
+assert mx.sum(mx.ones(3)).item() == 3' || fail "MLX for macOS 26 doesn't run"
+else
+  echo "    (this Mac is too old to try MLX for macOS 26)"
+fi
 # That was python3; the app's own executable needs the same rights.
 codesign -d --entitlements - --xml "$APP" 2>/dev/null | /usr/bin/plutil -convert json -o - - |
   grep -q '"com.apple.security.cs.allow-unsigned-executable-memory":true' ||
   fail "the app isn't allowed to run its speech engine"
-SAID="$(env -i HOME="$SMOKE" PATH=/usr/bin:/bin "$APP/Contents/MacOS/frutflow" --try "um hello there")"
+SAID="$(env -i HOME="$SMOKE" PATH=/usr/bin:/bin "$APP/Contents/MacOS/frutflow" --try "um hello there" 2>&1)"
 echo "$SAID"
 grep -q "^out: Hello there" <<<"$SAID" || fail "the built app didn't clean up a sentence"
+if macos_at_least 26.2 &&
+    ! sysctl -n machdep.cpu.brand_string | grep -qE '^Apple (M[1-4]|A1[0-8])( |$)'; then
+  grep -q "using MLX's build for newer chips" <<<"$SAID" || fail "the app didn't take MLX for macOS 26"
+fi
 # The signature still holds, so running it wrote nothing into the bundle.
 codesign --verify --deep --strict "$APP" || fail "running the app changed it"
 if grep -rlI --exclude-dir=__pycache__ "$ROOT" "$APP"; then

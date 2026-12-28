@@ -164,6 +164,59 @@ def _macos_major() -> int:
     return _macos_version()[0]
 
 
+# Tried in a process of its own, because once a build of MLX has loaded there is no way
+# back to the other: does this one run here, and does the graphics chip get the same
+# results as the processor?
+_MLX_TRIAL = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import mlx.core as mx
+x, w = (mx.random.normal((n, 256), key=mx.random.key(n)).astype(mx.float16) for n in (77, 512))
+stored = [(bits, mx.quantize(w, group_size=64, bits=bits, stream=mx.cpu)) for bits in (4, 8)]
+def products(on):
+    return [mx.matmul(x, w.T, stream=on)] + [mx.quantized_matmul(
+        x, *q, group_size=64, bits=bits, stream=on) for bits, q in stored]
+same = all((mx.abs(a - b).max() < 0.03 * mx.abs(b).max()).item()
+           for a, b in zip(products(mx.gpu), products(mx.cpu)))
+sys.exit(None if same and mx.__file__.startswith(sys.argv[1]) else "it calculates differently")
+"""
+
+
+def _use_newest_mlx() -> None:
+    """The downloadable app carries MLX twice: built for macOS 14, and for macOS 26.
+    Only the second knows the neural accelerators that every graphics core has since the
+    M5 (a Pro, Max or Ultra has more cores, and MLX spreads the work over all of them),
+    and only macOS 26.2 and later let it use them. Same version, same Python code.
+    Every chip gets the second but those known to be without: a new one is served too,
+    whatever it is called, and MLX sees for itself what it can do. It is tried out
+    first (0.2 s), and where it doesn't run or errs, the first build is used."""
+    inside = SELF_CONTAINED_APP / "Contents" / "Resources"
+    newest = str(inside / "mlx-macos26")
+    try:
+        if _macos_version() < (26, 2) or not os.path.isdir(newest):
+            return
+        chip = subprocess.run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                              capture_output=True, text=True, timeout=5).stdout.strip()
+        if not chip or re.search(r"Apple (M[1-4]|A1[0-8]|A[1-9])\b", chip):
+            return
+        trial = subprocess.run([str(inside / "python/bin/python3"), "-B", "-c", _MLX_TRIAL, newest],
+                               capture_output=True, text=True, timeout=30)
+        if trial.returncode:
+            raise RuntimeError((trial.stderr.strip().splitlines() or [f"exit {trial.returncode}"])[-1])
+        sys.path.insert(0, newest)
+        import mlx.core  # noqa: F401
+        outcome = f"{chip}: using MLX's build for newer chips."
+    except Exception as e:  # noqa: BLE001
+        outcome = f"MLX's build for newer chips doesn't run here ({e}); using the other one."
+        sys.path[:] = [p for p in sys.path if p != newest]
+        for name in [m for m in sys.modules if m.split(".")[0] == "mlx"]:
+            del sys.modules[name]
+    try:
+        print(f"[flow] {outcome}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):       # a full disk must not keep the app from starting
+        pass
+
+
 def _quit_when_parent_exits(fd: int) -> None:
     """In the child: block until the parent-watch pipe hits EOF, which happens
     the moment the parent dies (even by SIGKILL), then quit too — without the
@@ -234,6 +287,9 @@ if __name__ == "__main__":
 # to the HF Hub" advisory to stderr — it's a benign metadata check, NOT your audio;
 # nothing about dictation leaves the machine. Set before any HF import.
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
+if SELF_CONTAINED_APP is not None:
+    _use_newest_mlx()
 
 import numpy as np
 
@@ -1978,12 +2034,14 @@ class _Kept(NamedTuple):
 
 
 def _use_neural_accelerators(model) -> bool:
-    """Speed up `model` on an M5, whose GPU has neural accelerators. MLX 0.32 leaves
+    """Speed up `model` on an M5 or later, whose GPU has neural accelerators. MLX 0.32 leaves
     them out of a quantized product of 33 to 256 rows, which is most of our work
     (a row is a token, or 80 ms of speech). Asked to pick the matrix from a batch
     of one, it uses them: the same numbers in 60 % of the time. Older chips and
     MLX's builds for macOS 14 and 15 have no such kernels, so both ways are timed
-    first (~40 ms), and the model stays as it is unless this one is faster."""
+    first (~40 ms), and the model stays as it is unless this one is faster. Nor does it
+    change if the two ever disagree: we can't try every chip, and a wrong word is worse
+    than a slow one."""
     import mlx.core as mx
     import mlx.nn as nn
     first = mx.zeros((1,), dtype=mx.uint32)
@@ -1996,6 +2054,21 @@ def _use_neural_accelerators(model) -> bool:
                               biases=self["biases"][None], rhs_indices=first,
                               group_size=self.group_size, bits=self.bits, mode=self.mode)
             return y + self["bias"] if "bias" in self else y
+
+    def agree(layer) -> bool:
+        width = layer["weight"].shape[1] * 32 // layer.bits
+        for rows in (33, 77, 256):       # such code goes wrong where 32 doesn't divide them
+            x = mx.random.normal((1, rows, width), key=mx.random.key(rows))
+            said = []
+            for way in (nn.QuantizedLinear, Layer):
+                layer.__class__ = way
+                said.append(layer(x.astype(layer["scales"].dtype)).astype(mx.float32))
+            # (1 % apart on an M5, from rounding. "Not a number" fails this, too.)
+            if not (mx.abs(said[0] - said[1]).max() <= 0.03 * mx.abs(said[0]).max()).item():
+                print("[flow] the neural accelerators calculate differently on this chip; "
+                      "going without our shortcut to them.", file=sys.stderr, flush=True)
+                return False
+        return True
 
     layers, kind = [], nn.QuantizedLinear
     try:
@@ -2012,7 +2085,8 @@ def _use_neural_accelerators(model) -> bool:
             mx.eval([probe(x) for _ in range(8)])    # so many that a wait for the GPU,
                                                      # busy with another app, hardly counts
             best[way] = min(best.get(way, 1.0), time.perf_counter() - t0)
-        if best[Layer] < 0.8 * best[nn.QuantizedLinear]:
+        if best[Layer] < 0.8 * best[nn.QuantizedLinear] and all(
+                map(agree, {m["weight"].shape: m for m in layers}.values())):
             kind = Layer
     except Exception:  # noqa: BLE001  no quantized layers, or another MLX
         pass
@@ -7317,14 +7391,16 @@ def _light_is_repeat(cores: list, i1: int, i2: int, toks: "list | None" = None) 
     return True
 
 
-def _light_keep_marks(s_tok: str, o_tok: str) -> str:
+def _light_keep_marks(s_tok: str, o_tok: str, accents=False) -> str:
     """The model's spelling of a word you said, minus the three changes it must not make:
-    losing your question mark, re-casing a mixed-case name, or putting accents on or off."""
+    losing your question mark, re-casing a mixed-case name, or putting accents on or off
+    (unless `accents`: Spanish "si" and "sí" are two words)."""
     s_lead, s_body, s_trail = _light_parts(s_tok)
     o_lead, o_body, o_trail = _light_parts(o_tok)
     if any(c.isupper() for c in s_body[1:]) and s_body.lower() == o_body.lower():
         o_body = s_body                                   # GitHub, iOS, McKay
-    elif (_light_core(s_body) == _light_core(o_body) and re.sub(r"[\W_]+", "", s_body.lower())
+    elif (not accents and _light_core(s_body) == _light_core(o_body)
+            and re.sub(r"[\W_]+", "", s_body.lower())
             != re.sub(r"[\W_]+", "", o_body.lower())):    # "Velasquez" stays without an accent
         o_body = (o_body if o_body[0].lower() == s_body[0].lower() else s_body)[0] + s_body[1:]
     if "?" in s_trail and "?" not in o_trail:
@@ -7382,7 +7458,7 @@ def _light_join(tokens: list) -> str:
     return out
 
 
-def _light_merge(src: str, out: str, known=None) -> str:
+def _light_merge(src: str, out: str, known=None, accents=False) -> str:
     """`src` with only the light edits from the model's `out` applied (see the
     section comment). Never returns words that were not said. For Full, `known` holds the
     spellings the prompt offered, and a misheard word may become the one it sounds like."""
@@ -7404,7 +7480,7 @@ def _light_merge(src: str, out: str, known=None) -> str:
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             for k in range(i2 - i1):
-                res.append([_light_keep_marks(s_toks[i1 + k], o_toks[j1 + k]),
+                res.append([_light_keep_marks(s_toks[i1 + k], o_toks[j1 + k], accents),
                             True, s_toks[i1 + k]])
             continue
         if tag == "replace" and i2 - i1 == j2 - j1:
@@ -7414,7 +7490,7 @@ def _light_merge(src: str, out: str, known=None) -> str:
                                    s_core[i1 + k - 1] if i1 + k else "")
                         or known is not None
                         and _misheard(s_core[i1 + k], o_core[j1 + k], known)):
-                    res.append([_light_keep_marks(s_tok, o_tok), True, s_tok])
+                    res.append([_light_keep_marks(s_tok, o_tok, accents), True, s_tok])
                 else:
                     edges.append(len(res))
                     res.append([s_tok, False, s_tok])
@@ -7735,7 +7811,7 @@ def _repair_piece(text: str, cfg: dict, context: dict | None, gpu_lock) -> str:
     out = _preserve_source_terminal_punctuation(text, out)
     if "\n" not in text:
         out = re.sub(r"\s*\n\s*", " ", out)
-    light = _in_same_layout(text, _light_merge(text, out)) or text
+    light = _in_same_layout(text, _light_merge(text, out, accents=not _is_english(cfg))) or text
     if not full:
         return light
     if _is_english(cfg):
@@ -8996,6 +9072,7 @@ _UNDO_LEAD_IN = (r"(?:(?:actually|oh|no|wait|ok|okay|um|uh|hmm|sorry|well|you kn
 _UNDO_MID_SENTENCE_RE = re.compile(r"never\s*mind|scratch that|olv[ií]dalo", re.IGNORECASE)
 # "The header looks wrong. Undo that." is an order to whoever reads it. To take your own
 # words back with "undo/delete/cancel/forget that" you say so: "No wait, delete that".
+# (A phrase you added to `undo_phrases` yourself can only be meant for früt Flow.)
 _UNDO_REGRET_RE = re.compile(r"\b(?:actually|oh|no|wait|hmm|sorry|well|you know what|ay|bueno|"
                              r"perd[oó]n|espera|mejor|oye|eh)\b", re.IGNORECASE)
 
@@ -9037,7 +9114,9 @@ def apply_undo(text: str, cfg: dict):
     softened = bool(opening and re.search(r"\w", opening.group()))
     commands = [m for m in rx.finditer(text)
                 if _UNDO_MID_SENTENCE_RE.search(m["phrase"])
-                or m["sep"] not in tuple(",;:—–") and _UNDO_REGRET_RE.search(m.group())]
+                or m["sep"] not in tuple(",;:—–") and (
+                    _UNDO_REGRET_RE.search(m.group())
+                    or m["phrase"].lower() not in DEFAULT_CONFIG["undo_phrases"])]
     if not commands:
         return text, 0
     kept = ""

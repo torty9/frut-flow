@@ -1,5 +1,5 @@
 """What the text rules of 2026-12-27 must not break again: everyday dictations, as the speech
-model writes them (skeptic's list; each worked before those rules and stopped with them)."""
+model writes them (each worked before those rules and stopped with them)."""
 import os
 import sys
 import unittest

@@ -198,5 +198,32 @@ class LocalRepairWiringTests(unittest.TestCase):
         self.assertEqual(cfg["local_repair_strength"], "light")
 
 
+class OtherLanguagesTests(unittest.TestCase):
+    """In English an accent the model puts on a name is its own idea. In Spanish or German it
+    makes another word of it ("si", "sí"), and the speech model leaves it out now and then."""
+
+    def _light(self, language, said, model):
+        engine = mock.Mock(spec=["generate_chat"])
+        engine.generate_chat.return_value = model
+        with mock.patch.object(flow, "_get_local_repairer", return_value=engine), \
+                mock.patch.object(flow, "distinctive_terms", return_value=[]), \
+                mock.patch.object(flow, "load_correction_examples", return_value={}):
+            return flow.local_repair(said, {**flow.DEFAULT_CONFIG, "language": language,
+                                            "local_repair_strength": "light"}, {})
+
+    def test_missing_accents_are_put_right(self):
+        for language, said, right in (
+                ("es", "No se si esta lista.", "No sé si está lista."),
+                ("es", "Si, el viene mañana.", "Sí, él viene mañana."),
+                ("es", "Dime que quieres comer.", "Dime qué quieres comer."),
+                ("de", "Er ist großer als ich.", "Er ist größer als ich."),
+                ("auto", "No se si esta lista.", "No sé si está lista.")):
+            self.assertEqual(self._light(language, said, right), right)
+
+    def test_english_names_stay_as_they_were_heard(self):
+        self.assertEqual(self._light("en", "Ask Velasquez about it.", "Ask Velásquez about it."),
+                         "Ask Velasquez about it.")
+
+
 if __name__ == "__main__":
     unittest.main()

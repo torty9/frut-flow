@@ -162,7 +162,7 @@ def main(argv=None) -> int:
     ap.add_argument("--strength", choices=("light", "full"), default="full")
     ap.add_argument("--one-app", action="store_true", help="never switch the app in front")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=JSON",
-                    help="a config value, e.g. --set work_ahead=false")
+                    help="a config value, e.g. --set work_in_pauses=false")
     ap.add_argument("--personalization", metavar="DIR", help="copy vocab/corrections from DIR")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args(argv)
