@@ -273,13 +273,14 @@ Edit `~/.flowdictate/config.json` (see `config.example.json`, or use the in-app
 | `language` | `"en"` | `"en"` · `"es"` · any ISO code · `"auto"` (detect per dictation). Non-English auto-selects a multilingual model. |
 | `parakeet_model` | `"mlx-community/parakeet-tdt-0.6b-v2"` | v2 = English (best English accuracy) · `...-v3` = 25 languages incl. Spanish (auto-detects) |
 | `parakeet_8bit` | `true` | Keep v2 in memory in 8 bits: faster, ~0.5 GB less memory, as accurate. `false` = the weights as published. The downloaded file is the same either way. |
+| `work_in_pauses` | `true` | Transcribe and clean up in every pause while you are still recording, so the text is (nearly) there when you let go of the key. In a dictation of more than 8 seconds, the English speech model settles the sentences you have finished on the way, and only what came after them is left for the end. Parakeet on a Mac only. `false` = start when the key comes up. |
 | `model` | `"distil-large-v3"` | faster-whisper model, used when `transcribe_backend: "local"`. English-only; swapped for `large-v3-turbo` automatically when `language` isn't `"en"`. |
 | `normalize_method` | `"rms"` | `"rms"` = average-loudness normalize + soft-limit (best for quiet/whispered) · `"peak"` = old peak-normalize |
 | `fuzzy_correct` | `true` | Phonetic proper-noun repair against your learned vocab (engine-agnostic) |
 | `context_awareness` | `true` | Let that repair also use the names visible in the focused text field and window title (see layer 3 above). Read for one dictation; never stored or logged. |
 | `learn_from_edits` | `true` | Auto-learn corrections by watching the field you paste into |
 | `cleanup` | `"basic"` | `"none"` (raw) · `"basic"` (fillers, spacing, caps + spoken punctuation like "quote … end quote") · `"local"` (on-device misheard-word repair — no cloud, no key) |
-| `local_repair_strength` | `"full"` | How far `cleanup: "local"` may go: `"full"` (the model's whole repair; it can reword the odd phrase) · `"light"` (only grammar, punctuation and sound-alike fixes — every other word stays as you said it). **Light** / **Full** in Settings ▸ Writing ▸ Clean up. |
+| `local_repair_strength` | `"full"` | How far `cleanup: "local"` may go: `"light"` (only grammar, punctuation and sound-alike fixes — every other word stays as you said it) · `"full"` (these, and a word that was misheard becomes the one it sounds like). **Light** / **Full** in Settings ▸ Writing ▸ Clean up. |
 | `smart_format` | `true` | Lay out spoken lists, paragraphs, emails, numbers and "Tuesday, no wait, Friday" (see [above](#lists-paragraphs-emails-and-corrections)). **Smart formatting** in Settings ▸ Writing. |
 | `style` | `"verbatim"` | How the dictation is written: `"verbatim"` · `"polish"` · `"email"` · `"message"` · `"notes"`. See [Writing styles](#writing-styles-and-app-profiles). |
 | `app_profiles` | `[]` | Per-app overrides, e.g. `{"app": "Mail", "bundle_id": "com.apple.mail", "style": "email"}`. See [Writing styles](#writing-styles-and-app-profiles). |
@@ -352,16 +353,20 @@ optional extra is a **fully on-device** cleanup step:
   then runs entirely on your Apple-Silicon GPU. It is loaded in the background
   right after launch, and the unchanging part of its prompt (instructions +
   examples, ~600 tokens) stays cached on the GPU between dictations, so each
-  dictation only pays for its own words (~0.3 s saved per dictation).
-- **Light or Full.** *Full* (`"local_repair_strength": "full"`, the default)
-  types the model's repair whenever it stays close to what you said — and a
-  small model still rewords now and then ("could maybe go" → "could go").
-  *Light* (`"light"`) runs the same model but keeps only the edits that can't
-  change what you said: punctuation and capitals, apostrophes (*dont* →
-  *don't*), sound-alikes (*their/there*, *should of* → *should have*), grammar
-  agreement (*the results was* → *were*, *he don't* → *doesn't*) and stutters
-  (*the the*). Any dropped, added, reordered or different word goes back to
-  yours.
+  dictation only pays for its own words (~0.3 s saved per dictation). A dictation
+  of more than 40 words goes to it a few sentences at a time.
+- **Light or Full.** Both keep your words. A small model asked to repair a text
+  also wants to reword it ("somebody" → "someone", "could maybe go" → "could go"),
+  so früt Flow only lets it make edits that can't change what you said, and puts
+  it back on your own words everywhere else.
+  *Light* (`"local_repair_strength": "light"`): punctuation and capitals,
+  apostrophes (*dont* → *don't*), sound-alikes (*their/there*, *should of* →
+  *should have*), grammar agreement (*the results was* → *were*, *he don't* →
+  *doesn't*) and stutters (*the the*).
+  *Full* (`"full"`, the default): these, and a word that was misheard becomes the
+  one it sounds like (*along the levy* → *levee*).
+  The word rules are made for English: in another language *Full* types the model's
+  repair as long as it stays close to what you said.
 
 ## Writing styles and app profiles
 

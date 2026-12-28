@@ -8,7 +8,9 @@ fakes for the stream, so no audio device, event tap or window is touched.
 
 from __future__ import annotations
 
+import gc
 import io
+import math
 import queue
 import re
 import sys
@@ -608,6 +610,238 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(flow._child_exit_status(1), 1)
         self.assertEqual(flow._child_exit_status(-15), 143)   # SIGTERM
         self.assertEqual(flow._child_exit_status(-9), 137)    # SIGKILL
+
+
+# ---------------------------------------------------------------------------
+# 8. How the microphone's audio arrives (2026-12-27)
+# ---------------------------------------------------------------------------
+
+class MicrophoneBufferTests(unittest.TestCase):
+    """Left to itself PortAudio gave the audio thread 0.3 ms, and CoreAudio skipped
+    audio in every recording."""
+
+    @staticmethod
+    def _device_buffer(rate, delay, latency, blocksize=0):
+        """CalculateOptimalBufferSize in PortAudio's pa_mac_core.c: how many of the
+        MICROPHONE's samples CoreAudio is asked to hand over at a time."""
+        want = max(math.ceil(latency * rate) - delay, 1)
+        if blocksize:
+            want = math.ceil(want / blocksize) * blocksize
+        return max(15, min(4096, want))
+
+    def _opened_with(self, query=None, rate=flow.SAMPLE_RATE):
+        rec, seen = _recorder(), {}
+        rec.sample_rate = rate
+
+        class Stream:
+            def start(self):
+                pass
+
+        rec._sd.InputStream = lambda **kw: seen.update(kw) or Stream()
+        if query is not None:
+            rec._sd.query_devices = query
+        rec._open_stream()
+        return seen
+
+    @staticmethod
+    def _mic(delay, rate=48000.0):
+        return lambda kind: {"default_samplerate": rate,
+                             "default_low_input_latency": (delay + 64) / rate}
+
+    def test_a_full_garbage_collection_waits_for_the_microphone(self):
+        # 17 ms with the app's windows and models loaded; the audio thread has 10.
+        rec, usual = _recorder(), flow.Recorder.GARBAGE
+        self.assertLess(usual[2], 100)
+        self.addCleanup(gc.set_threshold, *usual)
+
+        class Stream:
+            def start(self):
+                pass
+            stop = close = start
+
+        rec._sd.InputStream = lambda **kw: Stream()
+        for _ in range(2):
+            rec.start()
+            self.assertEqual(gc.get_threshold()[:2], usual[:2])       # the quick ones go on
+            self.assertGreater(gc.get_threshold()[2], 10 ** 5)
+            rec.stop()
+            self.assertEqual(gc.get_threshold(), usual)
+
+    def test_portaudios_own_choice_is_the_smallest_buffer_there_is(self):
+        # This Mac's microphone: 1513 samples of its own, "high" latency 512 more.
+        self.assertEqual(self._device_buffer(16000, 1513, (1513 + 512) / 48000), 15)
+
+    def test_ten_milliseconds_whatever_the_microphones_own_delay(self):
+        with mock.patch.object(flow.sys, "platform", "darwin"):
+            for delay in (0, 74, 500, 1513, 4000):
+                for rate in (16000, 48000):
+                    kw = self._opened_with(self._mic(delay), rate)
+                    self.assertEqual(kw["blocksize"], 160)
+                    self.assertEqual(self._device_buffer(rate, delay, kw["latency"], 160),
+                                     480, (delay, rate))
+
+    def test_a_microphone_that_cannot_be_asked_opens_as_before(self):
+        def broken(kind):
+            raise RuntimeError("no default input device")
+        for query in (None, broken, lambda kind: {}):
+            with mock.patch.object(flow.sys, "platform", "darwin"):
+                kw = self._opened_with(query)
+            self.assertNotIn("latency", kw)
+            self.assertNotIn("blocksize", kw)
+
+    def test_a_refused_buffer_costs_no_dictation(self):
+        rec, opened = _recorder(), []
+
+        class Stream:
+            def start(self):
+                pass
+
+        def open_stream(**kw):
+            opened.append("blocksize" in kw)
+            if "blocksize" in kw:
+                raise RuntimeError("Invalid sample rate [PaErrorCode -9997]")
+            return Stream()
+        rec._sd.InputStream, rec._sd.query_devices = open_stream, self._mic(1513)
+        with mock.patch.object(flow.sys, "platform", "darwin"):
+            rec.start()
+        self.assertEqual(opened, [True, False])
+        self.assertTrue(rec.recording)
+
+    def test_windows_keeps_its_own_buffering(self):
+        with mock.patch.object(flow.sys, "platform", "win32"):
+            self.assertNotIn("blocksize", self._opened_with(self._mic(1513)))
+
+    def test_the_wave_is_still_measured_on_the_newest_millisecond(self):
+        rec = _recorder()
+        rec.recording = True
+        rec._last_block = flow.np.zeros((160, 1), dtype=flow.np.float32)
+        rec._last_block[-15:] = 0.5
+        with mock.patch.object(flow.sys, "platform", "darwin"):
+            self.assertAlmostEqual(rec.current_level(), 0.5)
+        with mock.patch.object(flow.sys, "platform", "win32"):      # its whole block
+            self.assertAlmostEqual(rec.current_level(), 0.5 * math.sqrt(15 / 160))
+
+    def test_ten_milliseconds_of_a_slower_or_faster_microphone_too(self):
+        for rate, samples in ((16000.0, 160), (24000.0, 320), (44100.0, 480), (96000.0, 960)):
+            with mock.patch.object(flow.sys, "platform", "darwin"):
+                kw = self._opened_with(self._mic(300, rate))
+            self.assertEqual(self._device_buffer(16000, 300, kw["latency"], 160), samples)
+
+
+# ---------------------------------------------------------------------------
+# 9. States that stuck (2026-12-27)
+# ---------------------------------------------------------------------------
+
+class NothingSticksTests(unittest.TestCase):
+    def test_a_warm_up_waiting_behind_a_clip_is_not_shown_as_transcribing(self):
+        # The Mac wakes, or a style is chosen, while a clip is being transcribed.
+        app = _app()
+        for token in (object(), object()):
+            app._work_q.put(token)
+        app._reflect_pipeline_status()
+        self.assertEqual(app.statuses, ["🎙️"])
+        app._work_q.put((flow.np.zeros(10), 0.0, None))
+        app._reflect_pipeline_status()
+        self.assertEqual(app.statuses[-1], "⏳")
+
+    def test_a_failed_open_takes_back_the_hands_free_listening(self):
+        app = _app(types.SimpleNamespace(recording=False, wedged=False, closing=False,
+                                         start=mock.Mock(side_effect=OSError("no mic"))))
+        app.show_notice = lambda kind: app.statuses.append(kind)
+        app.target_vks = {58}
+        app._request_capture(True)
+        app._key_down = True
+        with mock.patch.object(flow, "play"), _quiet():
+            self.assertTrue(app._on_lock_key(False))
+            app._begin(generation=1)
+        self.assertEqual(app.statuses, ["🔴", "🎙️", "nomic"])
+
+    def test_a_long_press_without_any_audio_says_so(self):
+        for held, said in ((3.0, ["silent"]), (0.1, [])):
+            app = _app()
+            app.show_notice, app._held_seconds = mock.Mock(), held
+            with mock.patch.object(flow, "play"), _quiet() as log:
+                app._queue_clip(None)
+            self.assertIn("[flow] (too short", log.getvalue())     # restart.sh waits for it
+            self.assertEqual([c.args[0] for c in app.show_notice.call_args_list], said)
+            self.assertEqual(app.statuses[-1], "🎙️")
+
+
+class LatchBesideAReleaseTests(unittest.TestCase):
+    """` pressed within the tenth of a second the last recording takes to end."""
+
+    def _stopped(self, during):
+        class Rec:
+            recording, wedged, closing = True, False, False
+
+            def stop(self):
+                during()
+                self.recording = False
+
+        app = _app(Rec())
+        app.target_vks = {58}
+        return app
+
+    def test_the_latch_of_a_newer_press_survives_the_older_stop(self):
+        app = self._stopped(lambda: None)
+        app._capture_generation, app._capture_requested = 3, True     # pressed again
+        app._key_down = app._locked = True                            # ... and `
+        with mock.patch.object(flow, "play"), _quiet():
+            app._end(generation=2)
+        self.assertTrue(app._locked)
+
+    def test_a_latched_press_that_waited_starts_even_after_its_release(self):
+        def during():
+            app._key_down = True
+            app._on_key_down()
+            self.assertTrue(app._on_lock_key(False))
+            app._key_down = False
+            app._on_key_up()
+        app = self._stopped(during)
+        app._capture_generation = 2
+        with mock.patch.object(flow, "play"), _quiet():
+            app._end(generation=2)
+        self.assertEqual([begin for _g, begin in _queued(app)], [True])
+        self.assertTrue(app._locked)
+
+    def test_no_latch_is_left_when_nothing_will_record(self):
+        app = self._stopped(lambda: setattr(app, "_locked", True))
+        with mock.patch.object(flow, "play"), _quiet():
+            app._end(generation=0)
+        self.assertFalse(app._locked)
+
+
+class RetractedDictationTests(unittest.TestCase):
+    """"To Anna. Scratch that. To the team." takes a path of its own to the paste."""
+
+    def _say(self, now_in_front):
+        app = _app()
+        app.cfg.update(auto_space=True, insert_method="paste", learn_from_edits=False)
+        app._remember_insertion = app.show_notice = mock.Mock()
+        app._record_history = mock.Mock()
+        app._record_usage_stats = app._wait_for_pop = lambda *a: None
+        with (mock.patch.object(flow, "_focused_app_info",
+                                return_value=("Other", "x", now_in_front)),
+              mock.patch.object(flow, "_focused_app_name", return_value="Other"),
+              mock.patch.object(flow, "_pbcopy") as copied,
+              mock.patch.object(flow, "learn_vocab"), mock.patch.object(flow, "play"),
+              mock.patch.object(flow, "insert_text", return_value=True) as typed, _quiet()):
+            app._apply_undo_result("To the team.", 0, 2.0, target=("Mail", 11))
+        return app, typed, copied
+
+    def test_it_is_left_on_the_clipboard_when_you_switched_apps(self):
+        app, typed, copied = self._say(now_in_front=22)
+        typed.assert_not_called()
+        copied.assert_called_once_with(" To the team.")
+        app.show_notice.assert_called_with("copied")
+        self.assertEqual(app._record_history.call_args.kwargs["app"], "Mail")
+        self.assertFalse(app._record_history.call_args.kwargs["delivered"])
+
+    def test_it_is_typed_where_you_spoke_it(self):
+        _app_, typed, copied = self._say(now_in_front=11)
+        typed.assert_called_once()
+        copied.assert_not_called()
+
 
 
 if __name__ == "__main__":

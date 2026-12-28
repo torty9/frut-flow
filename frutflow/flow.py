@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import gc
 import json
 import math
 import os
@@ -148,15 +149,19 @@ def _child_exit_status(code: int) -> int:
     return 128 - code if code < 0 else code
 
 
-def _macos_major() -> int:
+def _macos_version() -> "tuple[int, int]":
     import platform
     try:
-        major = int(platform.mac_ver()[0].split(".")[0])
+        major, minor = map(int, (platform.mac_ver()[0] + ".0").split(".")[:2])
     except ValueError:
-        return 0
+        return 0, 0
     # A Python built against an older SDK may be shown a compatibility version
     # (macOS 26 reads as 16); no real release was ever numbered 16-25.
-    return major + 10 if 16 <= major <= 25 else major
+    return major + 10 if 16 <= major <= 25 else major, minor
+
+
+def _macos_major() -> int:
+    return _macos_version()[0]
 
 
 def _quit_when_parent_exits(fd: int) -> None:
@@ -305,6 +310,10 @@ DEFAULT_CONFIG = {
     "parakeet_8bit": True,       # keep the v2 checkpoint in memory in 8 bits
                                  # instead of 16: faster and ~0.5 GB smaller, as
                                  # accurate. False = the weights as published.
+    "work_in_pauses": True,      # transcribe and clean up in every pause while you
+                                 # are still recording, so the text is (nearly)
+                                 # there when you let go of the key (Parakeet on a
+                                 # Mac only). False = start when the key comes up.
     "warmup_on_start": True,     # run one throwaway inference at startup so the
                                  # FIRST real dictation isn't slowed by ~2.8s of
                                  # Metal-kernel compilation (Parakeet only).
@@ -392,12 +401,11 @@ DEFAULT_CONFIG = {
     "local_repair_max_input_chars": 2000,  # above this length, skip the model and return
                                  # the basic-cleaned text (bounds worst-case latency).
     "local_repair_strength": "full",  # how far cleanup=="local" may go:
-                                 #   "full"  = the model's whole repair, as long as
-                                 #             it stays close to what you said (it
-                                 #             can drop or swap the odd word).
                                  #   "light" = only grammar, punctuation, spelling
                                  #             and sound-alike fixes; every other
                                  #             word stays exactly as you said it.
+                                 #   "full"  = these, and a word that was misheard
+                                 #             becomes the one it sounds like.
     "style": "verbatim",         # HOW the dictation gets written down:
                                  #   "verbatim" = your words as spoken, tidied per
                                  #                "cleanup" above (DEFAULT).
@@ -997,6 +1005,9 @@ class Recorder:
     handed_over = False     # the last stop() gave its clip to on_clip
     _taken = None           # the clip between the two; never kept after stop()
     last_capture = ""
+    BLOCK = 160             # audio arrives 10 ms at a time (see _buffering)
+    LEVEL_SAMPLES = 15      # what the pill's wave is measured on: 1 ms, as it was tuned
+    GARBAGE = gc.get_threshold()        # Python's own rhythm, while the mic is off
 
     def __init__(self, sample_rate: int = SAMPLE_RATE):
         import sounddevice as sd  # imported lazily so --setup works without it
@@ -1048,11 +1059,43 @@ class Recorder:
         if block is None or not self.recording:
             return 0.0
         try:
+            if sys.platform == "darwin":              # Windows measures its own blocks
+                block = block[-self.LEVEL_SAMPLES:]
             return float(np.sqrt(np.mean(np.square(block))))
         except Exception:  # noqa: BLE001  cosmetic only
             return 0.0
 
-    def _open_stream(self):
+    def blocks_so_far(self) -> "list | None":
+        """The recording in progress: a list that grows while you speak, and stops
+        growing when the clip is handed over. None while the mic is off. Read without
+        the lock on purpose: the audio thread must never wait for a reader."""
+        return self._frames if self.recording else None
+
+    def _buffering(self) -> dict:
+        """InputStream's blocksize and latency on the Mac: audio in steps of 10 ms.
+
+        Left to itself PortAudio asks for the smallest buffer the microphone has,
+        15 samples or 0.3 ms. It counts the latency it wants in our 16 kHz samples,
+        takes off the microphone's own delay counted in the microphone's 48 kHz ones,
+        and ends below zero. The audio thread then had 0.3 ms to get through Python,
+        and whenever another thread was in the way CoreAudio dropped what came in
+        meanwhile: a little in every recording, up to 0.2 s. The latency given here
+        is that sum worked backwards, for 10 ms of the microphone's samples. A
+        microphone that can't be asked is opened as before, and so is every retry."""
+        if sys.platform != "darwin":
+            return {}
+        try:
+            mic = self._sd.query_devices(kind="input")
+            rate = mic["default_samplerate"]
+            # PortAudio's "low latency" is that delay plus 64 samples.
+            delay = mic["default_low_input_latency"] * rate - 64
+            steps = math.ceil(rate / 100 / self.BLOCK)     # AirPods: 24 or 16 kHz, not 48
+            return {"blocksize": self.BLOCK,
+                    "latency": (delay + (steps - 0.5) * self.BLOCK) / self.sample_rate}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _open_stream(self, plain: bool = False):
         # Timed separately so flow.log can answer "how long does the mic take to
         # come up?" with data: device open (CoreAudio/PortAudio setup) vs start.
         t0 = time.monotonic()
@@ -1064,6 +1107,7 @@ class Recorder:
             dtype="float32",
             callback=self._callback,
             finished_callback=events[1].set,
+            **({} if plain else self._buffering()),
         )
         t1 = time.monotonic()
         self._stream_events = events
@@ -1141,13 +1185,17 @@ class Recorder:
             except Exception:  # noqa: BLE001
                 # After sleep/wake, PortAudio's cached device state can be stale
                 # (or the default input changed while we slept — AirPods etc.).
-                # Reinitialize the library once and retry before giving up.
+                # Reinitialize the library once and retry before giving up,
+                # with PortAudio's own buffer in case ours was the trouble.
                 try:
                     self._reinitialize_locked()
                 except Exception:  # noqa: BLE001
                     pass
-                self._stream = self._open_stream()   # raises to caller if still bad
+                self._stream = self._open_stream(plain=True)   # raises if still bad
             self.recording = True
+            # Python's full garbage collection keeps every thread waiting, for up to 20 ms
+            # in this app, and the audio thread has 10. It has to wait for the mic instead.
+            gc.set_threshold(*self.GARBAGE[:2], 10 ** 6)
 
     def _stop_stream(self, stream, t0: float) -> bool:
         """Stop and close ``stream``; False if PortAudio hasn't returned within
@@ -1301,6 +1349,7 @@ class Recorder:
                       "recording.", flush=True)
             finally:
                 self._stream = None
+                gc.set_threshold(*self.GARBAGE)
                 with self._frames_lock:
                     self.recording = False
                     frames = self._frames
@@ -1523,6 +1572,8 @@ def _snapshot_has_weights(snap_dir: Path) -> bool:
     """
     weight_names = ("*.safetensors", "model.bin", "*.npz", "*.gguf")
     try:
+        if not (snap_dir / "config.json").is_file():
+            return False            # it failed while the weights arrived
         index = snap_dir / "model.safetensors.index.json"
         if index.is_file():
             shards = set(json.loads(index.read_text()).get("weight_map", {}).values())
@@ -1597,6 +1648,26 @@ def _clear_mlx_cache() -> int:
         return 0
 
 
+def _cap_mlx_cache(limit: "int | None") -> "int | None":
+    """Let MLX keep at most `limit` bytes of scratch buffers; returns the cap before."""
+    mx = sys.modules.get("mlx.core")
+    try:
+        return None if mx is None or limit is None else mx.set_cache_limit(limit)
+    except Exception:  # noqa: BLE001  older MLX: it keeps what it likes
+        return None
+
+
+def _shift_in_place(x):
+    """parakeet_mlx's rel_shift followed by its cut to the first T columns, for
+    attention scores of shape (batch, heads, T, 2T - 1). The library makes two copies
+    of them, in every layer, to line up the diagonals. This reads the same numbers
+    where they are."""
+    import mlx.core as mx
+    batch, heads, rows, width = x.shape
+    return mx.as_strided(x, (batch, heads, rows, rows),
+                         (heads * rows * width, rows * width, width - 1, 1), rows - 1)
+
+
 _FRAME = SAMPLE_RATE // 100      # 10 ms
 
 
@@ -1627,59 +1698,327 @@ def _speech_threshold_dbfs(levels) -> float:
     return float(max(np.percentile(heard, 10) + 8.0, np.percentile(heard, 97) - 32.0))
 
 
-def _tdt_greedy_decode(model, features, lengths=None, last_token=None, hidden_state=None):
-    """parakeet_mlx's ParakeetTDT.decode_greedy, choosing the same tokens with one
-    GPU round trip per step instead of three. The library fetches the token, a
-    confidence nobody here reads (1.0 below) and the duration separately, runs the
-    predictor again on blank steps although its input has not changed, and projects
-    the encoder output frame by frame."""
+class _Pauses:
+    """Listens to a recording while it grows: have you paused, and has it been quiet
+    ever since?
+
+    Every 10 ms are measured twice, averaged over 50: the VOICE (100-400 Hz, where every
+    vowel has its pitch) and ALL of it, high tones counted more, as the speech model
+    does. Quiet is what lies near the level of the room, or far enough below your speech:
+    breath and echo take a while to fade. But the voice has to be down there almost: a
+    word mumbled 30 dB under the others is still a word. 80 ms of quiet are a pause.
+
+    The last 40 ms are let off when it comes to whether the pause still holds(): the key
+    coming up is in every recording, and no word is that short."""
+
+    QUIET, CLICK = 8, 4                     # frames of 10 ms
+    MIC_STARTS = 35                         # zeros, then a ramp: says nothing about the room
+    # For (voice, all): so far over the room, or so far below the loudest you spoke.
+    OVER_ROOM = (10 ** 1.2, 10 ** 0.8)      # 12 and 8 dB
+    BELOW_SPEECH = (10 ** -2.8, 10 ** -2.0)     # 28 and 20 dB, but then not more than
+    AT_MOST = (10 ** 1.5, math.inf)         # 15 dB over the room (any)
+    SPOKEN = 10 ** 1.2                      # 12 dB over the room: somebody said something
+    _WINDOW = np.hanning(400)               # 25 ms, as the speech model looks at it
+    _VOICE = slice(3, 10)                   # the bins (40 Hz each) from 100 to 400 Hz
+    _TREBLE = 4 * np.sin(np.pi * np.fft.rfftfreq(400)) ** 2
+
+    def __init__(self):
+        self.samples = 0
+        self._rest = np.zeros(400 - _FRAME, dtype=np.float32)
+        self._power = []                    # (voice, all) of the last ten frames
+        self._levels = ([], [])             # voice and all of every frame, over 50 ms
+        self._room, self._loud = [math.inf] * 2, [0.0] * 2      # (voice, all) again
+        self._mark = None
+
+    def hear(self, samples: np.ndarray) -> None:
+        """Take in the next samples of the recording, however many there are."""
+        self.samples += len(samples)
+        x = np.concatenate([self._rest, samples])
+        n = max(0, len(x) - 400 + _FRAME) // _FRAME
+        self._rest = x[n * _FRAME:]
+        if not n:
+            return
+        frames = np.lib.stride_tricks.sliding_window_view(x, 400)[::_FRAME][:n]
+        power = np.abs(np.fft.rfft(frames * self._WINDOW)) ** 2
+        for pair in zip(power[:, self._VOICE].sum(axis=1).tolist(),
+                        (power @ self._TREBLE).tolist()):
+            self._power = [*self._power[-9:], pair]
+            five, ten = ([sum(p) / len(p) for p in zip(*self._power[-k:])] for k in (5, 10))
+            for levels, level in zip(self._levels, five):
+                levels.append(level)
+            if len(self._levels[0]) > self.MIC_STARTS and min(p[1] for p in self._power) > 0:
+                self._room = [min(p) for p in zip(self._room, ten)]     # the quietest 100 ms
+                self._loud = [max(p) for p in zip(self._loud, five)]
+
+    def _quiet(self, frames: slice) -> bool:
+        return all(max(levels[frames], default=0.0)
+                   <= max(room * over, min(loud * below, room * most))
+                   for levels, room, loud, over, below, most in zip(
+                       self._levels, self._room, self._loud, self.OVER_ROOM,
+                       self.BELOW_SPEECH, self.AT_MOST))
+
+    def begins(self) -> bool:
+        """Is this a pause that no pass has started in yet?"""
+        return (any(loud > room * self.SPOKEN for loud, room in zip(self._loud, self._room))
+                and self._quiet(slice(-self.QUIET, None)) and not self.holds())
+
+    def mark(self) -> None:
+        """A pass starts on everything heard so far."""
+        self._mark = len(self._levels[0])
+
+    def holds(self) -> bool:
+        """Has it been quiet since the mark?"""
+        return self._mark is not None and self._quiet(
+            slice(self._mark, max(self._mark, len(self._levels[0]) - self.CLICK)))
+
+    def gap(self, start: float, end: float) -> "int | None":
+        """Where to cut between two words that began at these seconds: the sample 0.15 s
+        before the longest quiet in between is over. None if there are no 0.15 s of it."""
+        best, began = (0, 0), None
+        for i in range(max(0, int(start * 100)), min(len(self._levels[0]), int(end * 100) + 10)):
+            if not self._quiet(slice(i, i + 1)):
+                began = None
+                continue
+            began = i if began is None else began
+            best = max(best, (i + 1 - began, i + 1))
+        return (best[1] - 15) * _FRAME if best[0] >= 15 else None
+
+
+def _quiet_spot(audio, lo: int, hi: int) -> int:
+    """The quietest 30 ms between two samples: where to start listening without
+    splitting a word."""
+    levels = _frame_levels_dbfs(audio[lo:hi])
+    return lo + int(np.argmin(np.convolve(levels, np.ones(3), "valid"))) * _FRAME
+
+
+class _TalkedOn(BaseException):
+    """Ends a pass that was run ahead of the clip and has lost its point. Not an
+    Exception, so that no fallback on the way up takes it for a failure and tries
+    another way."""
+
+
+_AHEAD = threading.local()      # .wanted: is the running pass still worth finishing?
+                                # .settled: so is this piece of the cleanup, come what may
+
+
+def _stop_if_unwanted() -> None:
+    """Called between the steps of both models. Costs nothing in an ordinary pass."""
+    wanted = getattr(_AHEAD, "wanted", None)
+    if wanted is not None and not wanted():
+        raise _TalkedOn
+
+
+def _stop_inside(x) -> None:
+    """The same in the middle of one long computation. A pass ahead of the clip has the GPU
+    finish what leads up to `x` first; any other pass goes on as it was."""
+    if getattr(_AHEAD, "wanted", None) is not None:
+        import mlx.core as mx
+        mx.eval(x)
+        _stop_if_unwanted()
+
+
+def _tdt_greedy_decode(model, features, lengths=None):
+    """parakeet_mlx's ParakeetTDT.decode_greedy for whole clips, choosing the same
+    tokens without waiting for the GPU at every step. The library fetches each token
+    and duration before it goes on. Here the position and the predictor's state stay
+    on the GPU, which gets the next four steps while the last four are read. What it
+    does past the end is thrown away. Nobody reads the confidence (1.0 below)."""
     import mlx.core as mx
     from parakeet_mlx import tokenizer
     from parakeet_mlx.alignment import AlignedToken
     batch = features.shape[0]
     lengths = [features.shape[1]] * batch if lengths is None else lengths.tolist()
-    last_token = list(last_token or [None] * batch)
-    hidden_state = list(hidden_state or [None] * batch)
     joint, blank = model.joint, len(model.vocabulary)
+    durations, max_symbols = mx.array(model.durations), model.max_symbols or 2 ** 30
+
+    def one_step(encoded, last, step, stuck, predicted, h, c):
+        x = (mx.expand_dims(encoded[:, mx.minimum(step, last)], 2)
+             + mx.expand_dims(predicted, 1))
+        for layer in joint.joint_net:
+            x = layer(x)
+        x = x[0, 0]
+        token = mx.argmax(x[:, :blank + 1], axis=1).astype(step.dtype)
+        duration = durations[mx.argmax(x[:, blank + 1:], axis=1)]
+        out, (h2, c2) = model.decoder(token[None], (h, c))
+        spoken = token != blank              # only a new token changes the predictor
+        stuck = mx.where(duration == 0, stuck + 1, 0)
+        forced = stuck >= max_symbols
+        return (mx.concatenate([step, token, duration]),
+                step + duration + forced, mx.where(forced, 0, stuck),
+                mx.where(spoken, joint.pred(out), predicted),
+                mx.where(spoken, h2, h), mx.where(spoken, c2, c))
+
     results = []
     for b in range(batch):
-        found, frames = [], features[b:b + 1]
-        encoded = joint.enc(frames)
-        step = stuck = 0
-        predicted = state = None
-        while step < int(lengths[b]):
-            if predicted is None:            # only a new token changes the predictor
-                out, (h, c) = model.decoder(
-                    None if last_token[b] is None else mx.array([[last_token[b]]]),
-                    hidden_state[b])
-                state = (h.astype(frames.dtype), c.astype(frames.dtype))
-                predicted = joint.pred(out.astype(frames.dtype))
-            x = (mx.expand_dims(encoded[:, step:step + 1], 2)
-                 + mx.expand_dims(predicted, 1))
-            for layer in joint.joint_net:
-                x = layer(x)
-            x = x[0, 0, 0]
-            token, choice = mx.stack([mx.argmax(x[:blank + 1]),
-                                      mx.argmax(x[blank + 1:])]).tolist()
-            duration = model.durations[choice]
-            if token != blank:
-                found.append(AlignedToken(
-                    token, start=step * model.time_ratio,
-                    duration=duration * model.time_ratio, confidence=1.0,
-                    text=tokenizer.decode([token], model.vocabulary)))
-                last_token[b], hidden_state[b], predicted = token, state, None
-            step += duration
-            stuck = stuck + 1 if duration == 0 else 0
-            if (duration == 0 and model.max_symbols is not None
-                    and stuck >= model.max_symbols):
-                step, stuck = step + 1, 0
+        found, queued, step, length = [], [], 0, int(lengths[b])
+        encoded = joint.enc(features[b:b + 1])
+        out, (h, c) = model.decoder(None, None)
+        state = (mx.array([0]), mx.array([0]), joint.pred(out), h, c)
+        while step < length:
+            _stop_if_unwanted()
+            seen = []
+            for _ in range(4):
+                row, *state = one_step(encoded, length - 1, *state)
+                seen.append(row)
+            queued.append(mx.stack(seen))
+            mx.async_eval(queued[-1], state)
+            if len(queued) < 2:
+                continue
+            for step, token, duration in queued.pop(0).tolist():
+                if step >= length:
+                    break
+                if token != blank:
+                    found.append(AlignedToken(
+                        token, start=step * model.time_ratio,
+                        duration=duration * model.time_ratio, confidence=1.0,
+                        text=tokenizer.decode([token], model.vocabulary)))
         results.append(found)
-    return results, hidden_state
+    return results, [None] * batch
+
+
+def _cut_words(pieces: list, vocabulary: list) -> dict:
+    """{index of its last piece: the word} for each lower-case word that is no English word
+    but would be one with another piece behind it. None at all if many words are no English
+    ones: then this is another language."""
+    odd, begins = {}, [i for i, p in enumerate(pieces) if p.startswith(" ")]
+    for a, b in zip(begins, begins[1:] + [len(pieces)]):
+        while b > a + 1 and not pieces[b - 1][-1:].isalpha():
+            b -= 1                                      # a comma, a period
+        word = "".join(pieces[a:b]).strip()
+        if (len(word) > 3 and word.isalpha() and word.islower()
+                and not _is_ordinary_english(word)):
+            odd[b - 1] = word
+    if not odd or len(odd) > 1 + len(begins) // 5:
+        return {}
+    ends = [p for p in vocabulary if p.isalpha()]       # ("▁the" is a beginning)
+    return {i: word for i, word in odd.items()
+            if any(_is_ordinary_english(word + end) for end in ends)}
 
 
 class Transcript(str):
-    """A transcript that knows where you paused. Every other caller sees a str."""
+    """A transcript that knows where you paused, and (in seconds) when each word began.
+    Every other caller sees a str."""
     pauses: tuple = ()
+    words: tuple = ()            # (word, start), only if these are the words of the text
+    last_at: float = math.inf
+    hole: bool = False           # the model went blank for a while, it seems (_lost_speech)
+    kept: float = 0.0            # so many seconds had been heard and settled before (_Kept)
+
+
+_PAUSE_SECONDS = 0.8      # word start to word start across a sentence end; talking
+                          # straight on measures 0.3-0.56, a real pause 0.8 and up
+
+
+def _sentence_pauses(words) -> tuple:
+    """The sentence ends where you paused (see _paragraphs), from (word, start) pairs."""
+    return tuple((_plain_words(a[0])[-1:], _plain_words(b[0] + " " + c[0])[:2])
+                 for a, b, c in zip(words, words[1:], words[2:])
+                 if a[0][-1:] in (".", "?", "!") and b[1] - a[1] >= _PAUSE_SECONDS)
+
+
+class _Kept(NamedTuple):
+    """The part of a long dictation that needn't be heard again: finished sentences with a
+    pause behind them. Whatever comes after is heard from that pause on, so a pass takes no
+    longer after a minute than after ten seconds, and what was tidied up of these sentences
+    while you went on talking is still right when you let go of the key."""
+    at: int = 0                          # the sample to go on from
+    text: str = ""
+    pauses: tuple = ()
+    behind: tuple = ()                   # the words that came next when the cut was made: two,
+                                         # or up to the first other one ("no, no, no, we")
+    before: "_Kept | None" = None        # as it was before the cut
+    tried: int = 0                       # no cut up to here again: it was no good
+
+    def further(self, heard, upto: int, pauses: _Pauses) -> "_Kept":
+        """`heard` is what a pass found from here to the sample `upto`. Keep its last finished
+        sentence and those before it. Three signs have to agree on where it ends: the model
+        wrote a period and a capital, it took you 0.6 s to the next word, and it was quiet.
+        And it must have heard 1.5 s behind that: the end of a recording is easily misheard.
+        (Nor is a cut made behind less than 5 s: it would not be worth it.) A transcript with
+        a hole settles nothing, because nobody would listen to that place again."""
+        if getattr(heard, "hole", False):
+            return self
+        words, now = getattr(heard, "words", ()), (upto - self.at) / SAMPLE_RATE
+        for k in range(len(words) - 1, 0, -1):
+            (last, began), (first, at) = words[k - 1], words[k]
+            if at < 5.0:
+                break
+            if (now - at < 1.5 or at - began < 0.6 or last[-1] not in ".?!"
+                    or not first[:1].isupper()):
+                continue
+            behind = _plain_words(" ".join(w for w, _at in words[k:]))
+            other = next((i for i in range(1, len(behind)) if behind[i] != behind[i - 1]), 0)
+            here = self.at / SAMPLE_RATE
+            cut = pauses.gap(here + began, here + at)
+            # (With nothing but "No, no" behind it, nobody would notice that one is missing.)
+            if other and cut is not None and cut > max(self.at, self.tried):
+                return _Kept(cut, " ".join([self.text, *(w for w, _at in words[:k])]).strip(),
+                             self.pauses + _sentence_pauses(words[:k + 2]),
+                             tuple(behind[:other + 1]), self)
+        return self
+
+    def fits(self, heard) -> bool:
+        """The model can miss a soft word right behind a cut ("And" in front of "I just").
+        So a pass from here on has to begin with the words that were heard there before. And
+        it must not have a hole: there is no silence in front to try again without
+        (_retry_without_lead_in), but a pass that begins elsewhere may not have it."""
+        return self.before is None or (
+            tuple(_plain_words(heard)[:len(self.behind)]) == self.behind
+            and not getattr(heard, "hole", False))
+
+    def join(self, heard):
+        """What was kept and what a pass heard behind it, as one transcript."""
+        if self.before is None:
+            return heard
+        out = Transcript(f"{self.text} {heard}".strip())
+        out.pauses = self.pauses + tuple(getattr(heard, "pauses", ()))
+        out.kept = self.at / SAMPLE_RATE
+        out.last_at = out.kept + getattr(heard, "last_at", math.inf)
+        return out
+
+
+def _use_neural_accelerators(model) -> bool:
+    """Speed up `model` on an M5, whose GPU has neural accelerators. MLX 0.32 leaves
+    them out of a quantized product of 33 to 256 rows, which is most of our work
+    (a row is a token, or 80 ms of speech). Asked to pick the matrix from a batch
+    of one, it uses them: the same numbers in 60 % of the time. Older chips and
+    MLX's builds for macOS 14 and 15 have no such kernels, so both ways are timed
+    first (~40 ms), and the model stays as it is unless this one is faster."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    first = mx.zeros((1,), dtype=mx.uint32)
+
+    class Layer(nn.QuantizedLinear):
+        def __call__(self, x):
+            if x.ndim != 3 or x.shape[0] != 1 or not 32 < x.shape[1] <= 256:
+                return super().__call__(x)
+            y = mx.gather_qmm(x, self["weight"][None], scales=self["scales"][None],
+                              biases=self["biases"][None], rhs_indices=first,
+                              group_size=self.group_size, bits=self.bits, mode=self.mode)
+            return y + self["bias"] if "bias" in self else y
+
+    layers, kind = [], nn.QuantizedLinear
+    try:
+        layers = [m for _, m in model.named_modules()
+                  if type(m) is nn.QuantizedLinear and m.get("biases") is not None]
+        # The widest input: there the two ways differ most.
+        probe = max(layers, key=lambda m: m["weight"].shape[1] * 32 // m.bits)
+        x = mx.zeros((1, 96, probe["weight"].shape[1] * 32 // probe.bits),
+                     dtype=probe["scales"].dtype)
+        best = {}
+        for way in (nn.QuantizedLinear, Layer) * 4:
+            probe.__class__ = way
+            t0 = time.perf_counter()
+            mx.eval([probe(x) for _ in range(8)])    # so many that a wait for the GPU,
+                                                     # busy with another app, hardly counts
+            best[way] = min(best.get(way, 1.0), time.perf_counter() - t0)
+        if best[Layer] < 0.8 * best[nn.QuantizedLinear]:
+            kind = Layer
+    except Exception:  # noqa: BLE001  no quantized layers, or another MLX
+        pass
+    for m in layers:
+        m.__class__ = kind
+    return kind is Layer
 
 
 class ParakeetTranscriber:
@@ -1706,8 +2045,8 @@ class ParakeetTranscriber:
 
     #: Parakeet v2 sometimes goes blank for a whole stretch of clear speech when a
     #: clip opens with a quarter second or more of silence (one real 30 s clip came
-    #: back with 42 of its 85 words). Seen only on clips well over this length.
-    _LOSS_CHECK_SECONDS = 12.0
+    #: back with 42 of its 85 words, two of 6 and 11 s with none). Not seen on shorter ones.
+    _LOSS_CHECK_SECONDS = 3.0
     _LOSS_GAP_SECONDS = 1.5      # no word for this long...
     _LOSS_GAP_SOUND = 0.35       # ...while this share of it is sound
     _LEAD_IN_SECONDS = 0.15      # opening silence left for the second try
@@ -1720,8 +2059,18 @@ class ParakeetTranscriber:
     _SILENCE_WORDS = frozenset(("yeah", "okay", "ok", "uh", "mm-hmm", "right"))
     _SILENCE_DBFS = -50.0
 
-    #: Checkpoints that measured as accurate in 8 bits as in 16. v3 did not quite:
-    #: 12 of 400 Spanish clips got worse and 5 better, so it stays as published.
+    #: Its passes may run while you are still speaking (see FlowApp._work_ahead).
+    can_work_ahead = True
+
+    #: Working memory the speech pass may have queued up on the GPU. Left alone, MLX
+    #: hands over the work of many layers before the first is done, and a minute of
+    #: speech took 1.5 GB. Results and speed are the same.
+    _SCRATCH_BYTES = 400 * 2 ** 20
+    _usual_memory_limit = 0      # MLX's own, for everything else
+
+    #: Checkpoints that measured as accurate with 8-bit weights and a 16-bit encoder
+    #: as in full. v3 did not quite: 12 of 400 Spanish clips got worse and 5 better,
+    #: so it stays as published.
     _EIGHT_BIT_MODELS = frozenset(("mlx-community/parakeet-tdt-0.6b-v2",))
 
     def __init__(self, model_name: str, language: str, *, normalize: bool = True,
@@ -1765,6 +2114,7 @@ class ParakeetTranscriber:
         def load():
             return from_pretrained(str(cached) if cached is not None else model_name)
         self.model = load()
+        self._encoder_type = mx.float32
         if eight_bit and model_name in self._EIGHT_BIT_MODELS:
             self._store_in_eight_bits(load)
         # Force-materialize EVERY weight now, on this thread. from_pretrained
@@ -1778,7 +2128,9 @@ class ParakeetTranscriber:
         # thread-safe; this is what let v2 work by luck (its noisy warm-up
         # happened to emit a token) and what v3 needs explicitly.
         mx.eval(self.model.parameters())
+        _use_neural_accelerators(self.model)
         self._use_fast_decoder()
+        self._use_fast_attention()
 
         # A real inference on the MAIN thread here also compiles the Metal
         # kernels so the first real dictation isn't slowed by ~2s. It runs on
@@ -1797,13 +2149,23 @@ class ParakeetTranscriber:
                   file=sys.stderr, flush=True)
 
     def _store_in_eight_bits(self, load) -> None:
-        """Convert the big weight matrices in memory; the file on disk stays as it
-        was. If anything goes wrong the model is loaded again as published."""
+        """Convert the big weight matrices in memory and let the encoder compute in
+        16 bits instead of 32; the file on disk stays as it was. If anything goes
+        wrong the model is loaded again as published."""
         try:
             import mlx.nn as nn
+            from mlx.utils import tree_map
+            half, encoder = self._mx.float16, self.model.encoder
+            encoder.update(tree_map(lambda p: p.astype(half), encoder.parameters()))
+            for layer in encoder.layers:     # a 1x1 convolution is a matrix product too
+                for name in ("pointwise_conv1", "pointwise_conv2"):
+                    matrix = nn.Linear(1, 1, bias=False)
+                    matrix.weight = layer.conv[name].weight[:, 0]
+                    layer.conv[name] = matrix
             nn.quantize(self.model, group_size=64, bits=8,
                         class_predicate=lambda _path, m: isinstance(m, nn.Linear))
             self._mx.eval(self.model.parameters())
+            self._encoder_type = half
         except Exception as e:  # noqa: BLE001
             print(f"[flow] couldn't store the speech model in 8 bits ({e}); using it "
                   "as published.", file=sys.stderr, flush=True)
@@ -1816,12 +2178,20 @@ class ParakeetTranscriber:
         library = getattr(self.model, "decode_greedy", None)
         if library is None or type(self.model).__name__ != "ParakeetTDT":
             return
+        try:
+            # The predictor computes in 32 bits. Converting these three matrices once
+            # saves MLX doing it again for every token.
+            first, second = self.model.decoder.prediction["dec_rnn"].lstm
+            for layer, name in ((first, "Wh"), (second, "Wx"), (second, "Wh")):
+                layer[name] = layer[name].astype(self._mx.float32)
+            self._mx.eval(self.model.decoder.parameters())
+        except Exception:  # noqa: BLE001  it only takes longer
+            pass
 
         def decode(features, lengths=None, last_token=None, hidden_state=None, *,
                    config=None):
             try:
-                return _tdt_greedy_decode(self.model, features, lengths,
-                                          last_token, hidden_state)
+                return _tdt_greedy_decode(self.model, features, lengths)
             except Exception as e:  # noqa: BLE001
                 print(f"[flow] fast speech decoder failed ({e}); using the "
                       "library's.", flush=True)
@@ -1830,24 +2200,42 @@ class ParakeetTranscriber:
                                config=config or self._DecodingConfig())
         self.model.decode_greedy = decode
 
+    def _use_fast_attention(self) -> None:
+        """Put _shift_in_place in for the library's copies, where it applies."""
+        try:
+            from parakeet_mlx.attention import RelPositionMultiHeadAttention as Attention
+            library = Attention.rel_shift
+
+            def shift(x, stop=False):
+                if stop:                     # in every fourth layer
+                    _stop_inside(x)
+                return (_shift_in_place(x) if x.shape[3] == 2 * x.shape[2] - 1
+                        else library(None, x))
+            for i, layer in enumerate(self.model.encoder.layers):
+                if type(layer.self_attn) is Attention:
+                    layer.self_attn.rel_shift = functools.partial(shift, stop=i % 4 == 0)
+        except Exception:  # noqa: BLE001  it only takes longer
+            pass
+
     def warm_up(self) -> float:
         """Run and discard one real decode, touching weights and compiled kernels.
 
         Used both at startup and once after a visible wake so the user's first
         dictation does not pay Metal page-in/kernel costs.  The deterministic faint
         noise is intentionally non-silent; Parakeet short-circuits true silence.
+        Three seconds of it, because MLX has other kernels for clips over 2.6 s.
         """
         t0 = time.monotonic()
         rng = np.random.default_rng(0)
         self.transcribe(
-            (rng.standard_normal(SAMPLE_RATE) * 0.01).astype(np.float32))
+            (rng.standard_normal(3 * SAMPLE_RATE) * 0.01).astype(np.float32))
         self._mx.synchronize()
         _clear_mlx_cache()
         return time.monotonic() - t0
 
     def page_in(self) -> None:
         """Bring weights macOS paged out back into memory (see FlowApp.
-        _warm_idle_models). A second of faint noise touches practically all."""
+        _warm_idle_models). The warm-up's faint noise touches practically all."""
         self.warm_up()
 
     def transcribe(self, audio: np.ndarray, prompt: str | None = None,
@@ -1874,7 +2262,8 @@ class ParakeetTranscriber:
                       flush=True)
         result = self._decode(audio)
         text = (result.text or "").strip()
-        if self._lost_speech(recorded, result):
+        hole = self._lost_speech(recorded, result)
+        if hole:
             text = self._retry_without_lead_in(recorded, text)
         if text.strip(" .,!?…").lower() in self._SILENCE_WORDS:
             loudest = _loudest_moment_dbfs(recorded)
@@ -1882,13 +2271,10 @@ class ParakeetTranscriber:
                 print(f"[flow] nothing was said (loudest moment {loudest:.0f} dBFS): "
                       "ignoring the engine's one-word guess.", flush=True)
                 return ""
-        return self._with_pauses(text, result)
+        return self._with_pauses(text, result, hole)
 
-    _PAUSE_SECONDS = 0.8      # word start to word start across a sentence end; talking
-                              # straight on measures 0.3-0.56, a real pause 0.8 and up
-
-    def _with_pauses(self, text: str, result) -> str:
-        """`text`, remembering the sentence ends where you paused (see _paragraphs)."""
+    def _with_pauses(self, text: str, result, hole: bool = False) -> str:
+        """`text`, remembering when its words began and where you paused."""
         try:
             out, words = Transcript(text), []        # [text, start] per spoken word
             for t in (t for s in result.sentences for t in s.tokens):
@@ -1896,10 +2282,12 @@ class ParakeetTranscriber:
                     words.append([t.text, t.start])
                 else:
                     words[-1][0] += t.text
-            out.pauses = tuple(
-                (_plain_words(a[0])[-1:], _plain_words(b[0] + " " + c[0])[:2])
-                for a, b, c in zip(words, words[1:], words[2:])
-                if a[0].rstrip()[-1:] in ".?!" and b[1] - a[1] >= self._PAUSE_SECONDS)
+            words = [(w.strip(), at) for w, at in words if w.strip()]
+            out.pauses = _sentence_pauses(words)
+            if [w for w, _at in words] == text.split():      # else it was decoded again
+                out.words = tuple(words)
+            out.hole = hole
+            out.last_at = words[-1][1] if words else 0.0
             return out
         except Exception:  # noqa: BLE001  a hint for the layout, nothing more
             return text
@@ -1912,8 +2300,68 @@ class ParakeetTranscriber:
                                rms_dbfs=self.normalize_rms_dbfs)
 
     def _decode(self, audio: np.ndarray):
-        mel = self._get_logmel(self._mx.array(audio), self.model.preprocessor_config)
-        return self.model.generate(mel)[0]
+        mx, shared = self._mx, ParakeetTranscriber
+        before = mx.set_memory_limit(mx.get_active_memory() + self._SCRATCH_BYTES)
+        # The highest seen is MLX's own, even if two engines ever overlap here.
+        shared._usual_memory_limit = max(shared._usual_memory_limit, before)
+        try:
+            mel = self._get_logmel(mx.array(audio), self.model.preprocessor_config)
+            features, lengths = self.model.encoder(mel.astype(self._encoder_type))
+            if not mx.isfinite(features).all():
+                # A lone click in two minutes of digital silence is too much for 16
+                # bits, and what is no number is typed as "<unk>", 75,000 letters of it.
+                features, lengths = self.model.encoder(mel)
+            features = features.astype(mx.float32)
+            tokens, _ = self.model.decode(features, lengths)
+            tokens = self._finish_words(features, tokens[0])
+            return self._sents_to_result(self._toks_to_sents(tokens))
+        finally:
+            mx.set_memory_limit(shared._usual_memory_limit)
+
+    #: How sure the model must be of an end it skipped. Where one was lost it was (1.00);
+    #: behind other words that a further piece would make a word of, it never got past 0.37.
+    _SURE = 0.9
+
+    def _finish_words(self, features, tokens: list) -> list:
+        """Give a word its end back: "a conspicu pulpit". With every piece of a word the model
+        says how many steps of 80 ms to jump ahead, and very rarely it jumps over the last
+        piece, so that nobody asks for it. Asked now, it is certain ("ous", 100 %). So where it
+        wrote what is no English word, ask about the steps it skipped, and add what it is sure
+        of if that makes it one. What you said short on purpose ("auth", "promo") stays as it
+        is: there is nothing more to hear."""
+        try:
+            odd = _cut_words([t.text for t in tokens], self.model.vocabulary)
+            if not odd:
+                return tokens
+            mx, model, joint = self._mx, self.model, self.model.joint
+            names, ratio = model.vocabulary, model.time_ratio
+            skipped = [(i, step) for i in odd for step in range(
+                round(tokens[i].start / ratio),
+                min(round(tokens[i].end / ratio), features.shape[1]))]
+            if not skipped:
+                return tokens
+            # What the model expects behind each piece (one sequence: its decoder wants the
+            # time first), and what there is to hear in the steps it skipped.
+            _, state = model.decoder(None, None)
+            expects, _ = model.decoder(mx.array([[t.id] for t in tokens[:max(odd) + 1]]), state)
+            x = (joint.enc(features[0, mx.array([step for _i, step in skipped])])
+                 + joint.pred(expects[mx.array([i for i, _step in skipped]), 0]))
+            for layer in joint.joint_net:
+                x = layer(x)
+            share = mx.softmax(x[:, :len(names) + 1], axis=1)       # the last: "nothing more"
+            done = dict(enumerate(tokens))
+            for (i, step), piece, sure in zip(skipped, mx.argmax(share, axis=1).tolist(),
+                                              mx.max(share, axis=1).tolist()):
+                if (sure >= self._SURE and piece < len(names) and i + 0.5 not in done
+                        and _is_ordinary_english(odd[i] + names[piece])):
+                    done[i + 0.5] = type(tokens[i])(          # between this piece and the next
+                        piece, names[piece], step * ratio, tokens[i].end - step * ratio)
+            if len(done) > len(tokens):
+                print("[flow] the speech model skipped the end of a word: put back.", flush=True)
+            return [done[i] for i in sorted(done)]
+        except Exception as e:  # noqa: BLE001  a repair only: keep what was heard
+            print(f"[flow] couldn't look for skipped word ends ({e}).", flush=True)
+            return tokens
 
     def _lost_speech(self, recorded: np.ndarray, result) -> bool:
         """Does the timeline of what was heard have a gap that is full of sound?"""
@@ -1979,8 +2427,7 @@ class ParakeetTranscriber:
             if end - start < pc.hop_length:
                 break                                  # prevent a zero-length log-mel (same guard as the library)
             chunk = np.ascontiguousarray(audio[start:end], dtype=np.float32)
-            mel = self._get_logmel(self._mx.array(chunk), pc)
-            res = self.model.generate(mel, decoding_config=cfg)[0]
+            res = self._decode(chunk)
             offset = start / SAMPLE_RATE
             for sent in res.sentences:                 # offset tokens back to absolute time (in place, as the library does)
                 for tok in sent.tokens:
@@ -2057,6 +2504,15 @@ def _whisper_repo(name: str) -> str:
         return name
 
 
+# The upload of each model früt Flow was tested with. A new install gets exactly
+# these files, whatever the publisher puts in their place later.
+_MODEL_REVISIONS = {
+    "mlx-community/parakeet-tdt-0.6b-v2": "8ae155301e23d820d82aa60d24817c900e69e487",
+    "mlx-community/parakeet-tdt-0.6b-v3": "ed2b7e8c15f9aaa0b5772e2efb986255eaef7e15",
+    "mlx-community/Qwen2.5-1.5B-Instruct-4bit": "8b403126fc14f14cfc99bb4cfa72ecbc129ea677",
+}
+
+
 def _download_speech_model(cfg: dict) -> None:
     """Fetch what build_transcriber(cfg) would, without loading it. Resumes an
     interrupted download; raises when it can't finish."""
@@ -2067,7 +2523,7 @@ def _download_speech_model(cfg: dict) -> None:
     from huggingface_hub import hf_hub_download
     repo = _resolve_parakeet_model(cfg)
     for name in ("config.json", "model.safetensors"):  # what parakeet_mlx reads
-        hf_hub_download(repo, name)
+        hf_hub_download(repo, name, revision=_MODEL_REVISIONS.get(repo), token=False)
 
 
 def _downloaded_bytes(repo_id: str) -> int:
@@ -2395,16 +2851,19 @@ def learn_vocab(text: str) -> None:
         # than from the epoch (see _cap_vocab).
         for entry in vocab.values():
             entry.setdefault("seen", int(now - _VOCAB_GRACE_DAYS * 86400.0 - 1))
-        for w in _WORD_RE.findall(text):
-            lw = w.lower()
+        for m in _WORD_RE.finditer(text):
+            w, lw = m.group(), m.group().lower()
             if lw in _COMMON_WORDS:
                 continue
-            entry = vocab.get(lw) or {"count": 0, "form": w}
+            entry = vocab.get(lw) or {"count": 0, "form": lw if w.istitle() else w}
             entry["count"] = int(entry.get("count", 0)) + 1
             entry["seen"] = int(now)
-            # Prefer a capitalized surface form (likely a proper-noun spelling).
-            if w[:1].isupper() and not str(entry.get("form", ""))[:1].isupper():
-                entry["form"] = w
+            if w.istitle() and not _mid_sentence(text, m.start()) and _is_ordinary_english(lw):
+                pass        # "Looks good." says nothing about a name; "with Brooks" does
+            elif w[:1].isupper() and not str(entry.get("form", ""))[:1].isupper():
+                entry["form"] = w      # likely a proper-noun spelling
+            elif w == lw and str(entry.get("form", "")).istitle() and _is_ordinary_english(lw):
+                entry["form"] = w      # "it looks": an ordinary word after all
             vocab[lw] = entry
         vocab = _cap_vocab(vocab, now)
         try:
@@ -2458,8 +2917,11 @@ def add_correction(heard: str, correct: str, *, context: str = "",
         return
     with _PERSONALIZATION_LOCK:
         corr = _load_corrections_for_update()
-        reverse = _reverse_correction_keys(corr, heard, correct)
-        for k in reverse:
+        # Rules match in any case and the last one saved wins: one for "Versal" left
+        # beside a new one for "versal" is dead at best, and at worst it beats it.
+        gone = [k for k in corr if k.casefold() == heard.casefold()]
+        gone += _reverse_correction_keys(corr, heard, correct)
+        for k in gone:
             corr.pop(k, None)
         corr[heard] = correct
         _write_private_json(CORRECTIONS_PATH, corr, indent=2)
@@ -2467,8 +2929,9 @@ def add_correction(heard: str, correct: str, *, context: str = "",
         if not ok:
             return      # optional metadata; the damaged file is left as it is
         examples = _sanitize_correction_examples(raw_ex)
-        for k in reverse:
-            examples.pop(k, None)
+        for k in gone:
+            if k != heard:
+                examples.pop(k, None)
         prev = examples.get(heard, {})
         if prev.get("correct") != correct:
             prev = {}
@@ -3114,6 +3577,27 @@ def _load_english_wordlist() -> None:
     _ENGLISH_PROPER_NOUNS = frozenset()
 
 
+# Everyday words that list cannot know (it is from 1934), and a few irregular forms
+# it leaves out. Without them "email" was a misspelled "Gmail", and one "Download"
+# at the start of a sentence became a name.
+_NEWER_WORDS = frozenset("""
+    airline anymore anytime app audiobook automate automation babysit backend baseline
+    became began bitcoin bitmap blew blockchain blog bluetooth box brainstorm byte carpool
+    chatbot checkbox checklist clipboard codebase config cookie crypto customize database
+    dataset debug desktop download dropdown earbud editable email emoji endpoint espresso
+    expertise feet firmware freelance fridge frontend gigabyte gonna gotta hang hashtag
+    healthcare heard held homepage hotspot inbox internet keyword kinda knives laptop latte
+    lifecycle lifestyle livestream mainstream malware megabyte meme metadata mockup modem
+    namespace navbar offline okay onboarding online outsource overridden paid passcode
+    paycheck payload pixel plugin podcast popup prioritize reboot refactor repo reusable
+    rewritten rideshare roadmap runtime screenshot selfie shortcut sidebar smartphone
+    smoothie spreadsheet standalone standup startup sustainability takeaway takeoff takeout
+    timeframe timeline timeout toolbar tooltip touchscreen trackpad troubleshoot uninstall
+    unsubscribe username using wanna webinar webpage website wheelchair widget wifi
+    wireframe women workaround workflow worldwide
+""".split())
+
+
 def _english_words() -> frozenset[str]:
     if _ENGLISH_WORDS is None:
         _load_english_wordlist()
@@ -3144,7 +3628,7 @@ def _is_ordinary_english(low: str, _depth: int = 0) -> bool:
     words = _english_words()
     if not words:
         return False
-    if low in words:
+    if low in words or low in _NEWER_WORDS:
         return True
     for suffix in _INFLECTIONS:
         if not low.endswith(suffix) or len(low) - len(suffix) < 3:
@@ -3153,9 +3637,11 @@ def _is_ordinary_english(low: str, _depth: int = 0) -> bool:
         candidates = [stem, stem + "e"]
         if suffix == "ies":
             candidates.append(stem + "y")
+        if stem[-1] == "i":
+            candidates.append(stem[:-1] + "y")    # "modified", "easier"
         if len(stem) > 3 and stem[-1] == stem[-2]:
             candidates.append(stem[:-1])          # "plann" -> "plan"
-        if any(c in words for c in candidates):
+        if any(c in words or c in _NEWER_WORDS for c in candidates):
             return True
         if _depth == 0 and any(_is_ordinary_english(c, 1) for c in candidates[:1]):
             return True                           # "meetings" -> "meeting" -> "meet"
@@ -3183,7 +3669,7 @@ def _is_distinctive(form: str) -> bool:
     # A capitalized token that isn't a known English word == likely a name/brand.
     if form[:1].isupper():
         words = _english_words()
-        return low not in words if words else True
+        return low not in words and low not in _NEWER_WORDS if words else True
     return False
 
 
@@ -3264,12 +3750,12 @@ except Exception:  # noqa: BLE001
 FUZZY_AVAILABLE = bool(_jellyfish and _RFLev)
 
 
-def _phonetic_match(a: str, b: str) -> bool:
+def _phonetic_match(a: str, b: str, exactly: bool = False) -> bool:
     if not _jellyfish:
         return False
     try:
         return (_jellyfish.metaphone(a) == _jellyfish.metaphone(b)
-                or _jellyfish.soundex(a) == _jellyfish.soundex(b))
+                or not exactly and _jellyfish.soundex(a) == _jellyfish.soundex(b))
     except Exception:  # noqa: BLE001
         return False
 
@@ -3322,6 +3808,11 @@ def _best_fuzzy_term(tok: str, low: str, terms: list[str]):
         m = max(len(tok), len(term))
         if m and abs(len(tok) - len(term)) / m > 0.34:
             continue
+        # "downloads" and "googled" are not misspellings of "Download" and "Google", nor of
+        # any other name ("Marcuss" is one of "Marcus": no word takes a second s).
+        if not low.endswith("ss") and (low in _light_inflections(term.lower())
+                                       or term.lower() in _light_inflections(low)):
+            return None, 0.0
         score = (_lev_sim(low, term.lower())
                  + (0.25 if _phonetic_match(tok, term) else 0.0))
         if score > best_score:
@@ -3380,17 +3871,30 @@ def fuzzy_correct_text(text: str, terms: list[str], threshold: float = 0.74, *,
         # EIN/Ian, LLC/lil, etc. Exact taught corrections still handle them.
         if len(tok) < 4 or not tok.isalpha():
             continue
-        if _overlaps(start, pos, protected):
-            continue
         low = tok.lower()
         if low in proven:
             continue   # already correct — never touch it
+        if _overlaps(start, pos, protected):
+            # "PowerPoynt" looks like an identifier, but the engine writes names it
+            # does not know that way. It has to sound like yours and share two thirds
+            # of the letters; four letters ("iPod", "iPad") prove nothing.
+            if (start, pos) in protected and len(tok) > 4:
+                best, best_score = _best_fuzzy_term(tok, low, terms)
+                if best and best_score >= 0.9 and _phonetic_match(tok, best, exactly=True) \
+                        and not _is_ordinary_english(best.lower()):
+                    parts[i] = best
+            continue
         # Inflected forms too: the wordlist has "fail" and "file", not "fails" or
         # "files", and "payment fails" must not become "payment Files".
         in_dictionary = low in dictionary or (english and _is_ordinary_english(low))
         if in_dictionary and (tok == low or _at_sentence_start(parts, i)):
             continue   # an ordinary word, dictated as such — leave it alone
         best, best_score = _best_fuzzy_term(tok, low, terms)
+        if in_dictionary and best and not _phonetic_match(
+                tok, best, exactly=english and low in _english_proper_nouns()):
+            # A real word has to SOUND like the name: "Mail" is not "Gmail". A name the
+            # dictionary knows has to sound the same: "Mark" may be your Marc, "March" is not.
+            best = None
         if best and best_score >= threshold:
             if not english and (not tok[:1].isupper() or _at_sentence_start(parts, i)):
                 # No dictionary to ask, and learned terms include every accented
@@ -3853,20 +4357,38 @@ might must please thanks hello
 """.split())
 
 
+# The other languages Parakeet v3 writes. English rules take the German and Portuguese
+# "um" and the Italian "e" out of them, so such a text gets no word rules at all. No word
+# here is also an English one ("die", "so", "was", "in").
+_OTHER_HINT_WORDS = frozenset("""
+ich wir ihr er der das dem und ist sind nicht ein eine einen einem für mit auf von zu
+zum zur bei uns aber wenn wie uhr bitte heute morgen auch noch nach aus
+eu você ele ela nós não uma é são está com para isso mas meu minha seu bom
+io è sono di gli una nel anche questo grazie domani oggi e u
+je tu nous vous ils est sont pas une du et avec dans mais oui merci bien
+ik je wij jij het een niet voor maar zijn ook naar dat deze
+""".split())
+
+
 def _detect_cleanup_language(text: str) -> str:
-    """Best-effort guess ("en" or "es") of a transcript's language. Used only to
-    pick CLEANUP rules when cfg language is "auto" — never to change words.
-    Unknown/mixed leans "en" (whose rules are the most conservative)."""
+    """Best-effort guess of a transcript's language: "en", "es", or "other" when it
+    looks like neither. Used only to pick CLEANUP rules when cfg language is "auto" —
+    never to change words. Unknown/mixed leans "en"."""
     if not text:
         return "en"
     score_es = (3.0 * len(_ES_MARK_RE.findall(text))
                 + 1.0 * len(_ES_ACCENT_RE.findall(text)))
-    score_en = 0.0
-    for w in re.findall(r"[^\W\d_]+", text.lower()):
+    score_en = score_other = 0.0
+    for said in re.findall(r"[^\W\d_]+", re.sub(r"\b[eE]-", "", text)):     # "e-mail" is English
+        w = said.lower()
+        if w in _OTHER_HINT_WORDS and not said.isupper():                    # and so is "EST"
+            score_other += 2.0
         if w in _ES_HINT_WORDS:
             score_es += 2.0
         if w in _EN_HINT_WORDS:
             score_en += 2.0
+    if score_other > max(score_en, score_es):
+        return "other"
     return "es" if (score_es >= 2.0 and score_es > score_en) else "en"
 
 
@@ -4005,6 +4527,17 @@ _DET_EN = frozenset("""a an the this that these those each every another one no
 _DET_ES = frozenset("""el la los las un una unos unas este esta ese esa estos
     estas esos esas cada otro otra mi tu su al del ese""".split())
 _NO_GUARD = frozenset()
+# You talk ABOUT a sign after these: "a double dash", "no trailing comma", "use underscore".
+_ABOUT_EN = frozenset("""leading trailing single double use using with without or of between
+    by""".split())
+_SIGN_EN = _DET_EN | _ABOUT_EN
+_DASH_EN = _SIGN_EN | frozenset("triple long short weird normal regular".split())
+# "A big question mark", but "Is the logo too big question mark" ends in the sign.
+_BIG_EN = frozenset(f"{a} {b}" for a in ("a", "the") for b in
+                    "big bigger huge giant large little small major real".split())
+_VERB_EN = frozenset("to me us i we they also just should would will must".split())
+_AN_OPEN_EN = frozenset("""a an the this each every another any no our your many more all some
+    these those of few open close begin start end""".split())   # "how many open quotes", "a quote"
 
 # Common domain endings + dev file extensions for "dot"/"punto" gluing.
 _TLD_ALT_EN = (
@@ -4022,28 +4555,31 @@ _SPOKEN_TIER_A = {
     "en": (
         (r"new\s+paragraph|next\s+paragraph|paragraph\s+break",
          "\n\n", "break_cap", _DET_EN),
-        (r"new\s+line|newline|next\s+line|line\s+break", "\n", "break", _DET_EN),
-        (r"question\s+mark", "?", "stop", _DET_EN),
-        (r"exclamation\s+(?:mark|point)", "!", "stop", _DET_EN),
+        (r"(?:new\s+line|newline|next\s+line|line\s+break)"
+         r"(?!\s+(?:characters?|of(?!\s+course))\b)", "\n", "break",      # "a new line of drinks"
+         _SIGN_EN | frozenset(("whole", "brand", "entirely"))),
+        (r"question\s+mark", "?", "stop", _DET_EN | _BIG_EN),
+        (r"exclamation\s+(?:mark|point)", "!", "stop", _DET_EN | _BIG_EN),
         (r"full\s+stop", ".", "stop", _DET_EN),
         (r"dot\s+dot\s+dot|ellipsis", "...", "close", _DET_EN),
-        (r"semi\s*colon", ";", "close", _DET_EN),
+        (r"semi\s*colon", ";", "close", _SIGN_EN),
         (r"open\s+(?:parenthesis|parentheses|paren)", "(", "open", _DET_EN),
         (r"close\s+(?:parenthesis|parentheses|paren)", ")", "close", _DET_EN),
         (r"at\s+sign|at\s+symbol", "@", "join", _DET_EN),
-        (r"underscore", "_", "join", _DET_EN),
-        (r"hyphen", "-", "join", _DET_EN),
-        (r"em\s+dash", "—", "join", _DET_EN),
-        (r"en\s+dash", "–", "join", _DET_EN),
-        (r"forward\s+slash", "/", "join", _DET_EN),
-        (r"backslash|back\s+slash", "\\", "join", _DET_EN),
+        (r"underscore", "_", "join", _SIGN_EN | _VERB_EN),       # "I want to underscore that"
+        (r"hyphen", "-", "join", _DASH_EN),
+        (r"em\s+dash", "—", "join", _DASH_EN),
+        (r"en\s+dash", "–", "join", _DASH_EN),
+        (r"forward\s+slash", "/", "join", _SIGN_EN),
+        (r"backslash|back\s+slash", "\\", "join", _SIGN_EN),
         (r"ampersand", "&", "sep", _DET_EN),
         (r"plus\s+sign", "+", "sep", _DET_EN),
         (r"minus\s+sign", "-", "sep", _DET_EN),
         (r"equals?\s+sign", "=", "sep", _DET_EN),
         (r"percent\s+sign", "%", "close", _DET_EN),
         (r"dollar\s+sign", "$", "open", _DET_EN),
-        (r"hashtag|hash\s+sign", "#", "open", _DET_EN),
+        (r"(?:hashtag|hash\s+sign)(?=,?\s+\w)", "#", "open",
+         _DET_EN | frozenset(("what", "which", "a good", "a better", "the best", "the right", "the official"))),
         # "gmail dot com" → "gmail.com" (the lookahead keeps every other "dot")
         (r"dot(?=\s+(?:" + _TLD_ALT_EN + r")\b)", ".", "join", _DET_EN),
     ),
@@ -4086,6 +4622,29 @@ _SPOKEN_TIER_A = {
 # enumerated away with blocklists, so the most ambiguous words ("period",
 # "punto") convert mid-text only before "and/then/y/luego/..."-style words.
 # End-of-utterance and engine-punctuated cases always convert.
+# "The payback period", "a limited period". An adjective can also end the sentence
+# ("I'm busy period"), so there the noun needs an article or the like in front.
+_PERIOD_NOUNS_EN = frozenset("""
+    billing reporting accounting fiscal tax financial budget pay payment payback repayment
+    holding vesting lockup lock-up blackout exercise option offer offering subscription
+    contract lease rental rent loan warranty guarantee coverage policy benefit enrollment
+    renewal cancellation return refund exchange rescission redemption drawdown development
+    production drilling training onboarding testing test evaluation assessment monitoring
+    observation measurement sampling study research planning project filming review comment
+    appeal voting campaign holiday festive vacation travel season harvest growing gestation
+    incubation latency recovery healing adjustment settling honeymoon mourning comparison
+    forecast growth stability embargo quarantine geological glacial interglacial interim
+    intervening postwar medieval classical colonial introductory promotional qualifying
+    transitional stated specified prolonged cooling-off""".split())
+_PERIOD_ADJECTIVES_EN = frozenset("""
+    limited fixed set given certain specific particular agreed extended continuous indefinite
+    definite initial final early late earlier later previous preceding following current
+    present past recent historical critical busy slow peak dry wet rainy cold hot warm average
+    minimum maximum longer shorter longest shortest different new old single regular normal
+    typical base rest further annual off""".split())
+_ARTICLE_END_RE = re.compile(
+    r"\b(?:an?|the|this|that|each|every|any|some|no|my|your|his|her|its|our|their|another|very|"
+    r"more|over|during|for|in|of)[ \t]+$", re.IGNORECASE)
 _SPOKEN_GUARDED = {
     "en": (
         (r"period", ".", "stop",
@@ -4093,7 +4652,8 @@ _SPOKEN_GUARDED = {
             second third last next same whole entire full free grace trial time
             notice waiting cooling probation probationary transition question
             menstrual missed one two three my your his her its our their long
-            short brief quiet difficult tough rough big""".split()),
+            short brief quiet difficult tough rough big or of""".split())
+         | _PERIOD_NOUNS_EN | _PERIOD_ADJECTIVES_EN,
          frozenset("""of drama dramas piece pieces film films movie movies
             furniture costume costumes pain pains cramp cramps blood products
             tracker underwear""".split()),
@@ -4103,26 +4663,26 @@ _SPOKEN_GUARDED = {
             when first finally""".split())),
         (r"comma", ",", "close",
          frozenset("""a an the this that every each one another missing extra
-            oxford serial first second last no my your its""".split()),
-         frozenset(("butterfly", "splice", "splices")),
+            oxford serial first second last no my your its""".split()) | _ABOUT_EN,
+         frozenset(("butterfly", "splice", "splices", "separated", "delimited", "separator")),
          frozenset()),
         (r"colon", ":", "close",
          frozenset("""a an the this that my your his her its our their whole
-            entire""".split()),
+            entire semi""".split()) | _ABOUT_EN,
          frozenset("""cancer cancers screening screenings surgery cleanse
             hydrotherapy polyp polyps""".split()),
          frozenset()),
         (r"dash", "-", "sep",
          frozenset("""a an the this that my your his her its our their meter
-            metre yard mad quick mile em en""".split()),
-         frozenset("of over to out off back across through into home around".split()),
+            metre yard mad quick mile em en to must gotta""".split()) | _DASH_EN,
+         frozenset("of over to out off back across through into home around cam cams".split()),
          frozenset()),
     ),
     "es": (
         (r"punto", ".", "stop",
          frozenset("""el un este ese otro cada cierto buen mal mi tu su al del
             hasta ningún ningun algún algun primer segundo tercer último
-            ultimo qué que cuál cual""".split()),
+            ultimo qué que cuál cual en y""".split()),
          frozenset("""de débil debil fuerte flaco clave medio muerto crítico
             critico álgido algido culminante cardinal final dónde donde
             por""".split()),
@@ -4133,13 +4693,13 @@ _SPOKEN_GUARDED = {
             primero segundo finalmente cuando mañana hoy""".split())),
         (r"coma", ",", "close",
          frozenset("""en el un del la una esa esta ese este mi tu su profundo
-            estado""".split()),
+            estado última ultima primera segunda otra cada de por con sin""".split()),
          frozenset("""inducido profundo etílico etilico diabético diabetico
             irreversible vegetal""".split()),
          frozenset()),
         (r"dos\s+puntos", ":", "close",
          frozenset(("por", "los", "estos", "esos", "unos", "de", "a", "mis",
-                    "tus", "sus")),
+                    "tus", "sus", "tengo", "tiene", "tenemos", "hay", "son", "con", "en")),
          frozenset(("más", "mas", "menos", "extra", "adicionales", "arriba",
                     "abajo")),
          frozenset()),
@@ -4159,7 +4719,7 @@ _SPOKEN_GUARDED = {
 # command forms. This is the middle ground.)
 _QUOTE_CMDS = {
     "en": {
-        "open": r"(?:open|begin|start)\s+quotes?",
+        "open": r"(?:open|begin|start)\s+quote",      # "our open quotes" are offers
         "close": r"(?:close|end)\s+(?:of\s+)?quotes?|unquote",
         "pair_open": r"(?:open|begin|start)\s+quotes?|in\s+quotes|"
                      r"quotation\s+marks?|quotes?",
@@ -4207,16 +4767,17 @@ def _convert_quotes(text: str, lang: str) -> str:
     # Paired: quote ... end quote (the bare word only opens when an explicit
     # closer pins it).
     rx_pair = re.compile(
-        r"(?<!\w)(?:" + cmds["pair_open"] + r")(?!\w)[,:]?[ \t]*"
+        (_prose_guard(_AN_OPEN_EN) if lang == "en" else "") + r"(?<!\w)(?:" + cmds["pair_open"] + r")(?!\w)[,:]?[ \t]*"
         r"(.+?)"
         r"[ \t]*,?[ \t]*(?<!\w)(?:" + cmds["pair_close"] + r")(?!\w)",
         re.IGNORECASE)
     text = rx_pair.sub(lambda m: '"' + m.group(1) + '"', text)
     # Leftover EXPLICIT open/close commands convert even unpaired...
-    text, n_open = re.subn(r"(?<!\w)(?:" + cmds["open"] + r")(?!\w)[,:]?[ \t]*",
-                           '"', text, flags=re.IGNORECASE)
-    text = re.sub(r"[ \t]*,?[ \t]*(?<!\w)(?:" + cmds["close"] + r")(?!\w)",
-                  '"', text, flags=re.IGNORECASE)
+    text, n_open = re.subn(_prose_guard(_AN_OPEN_EN) + r"(?<!\w)(?:" + cmds["open"]
+                           + r")(?!\w)[,:]?[ \t]*", '"', text, flags=re.IGNORECASE)
+    if text.count('"') % 2:              # nothing to close: "we close quotes by Friday"
+        text = re.sub(r"[ \t]*,?[ \t]*(?<!\w)(?:" + cmds["close"] + r")(?!\w)",
+                      '"', text, flags=re.IGNORECASE)
     # ...and an explicit opener nobody closed quotes the rest of the utterance
     # ("tell her open quote I'll be late" → tell her "I'll be late").
     if n_open and text.count('"') % 2 == 1:
@@ -4263,12 +4824,23 @@ def _tier_a_sub(text: str, alts: str, repl: str, kind: str,
     if kind == "join":
         rx = re.compile(r"[ \t]*" + guard + r"(?<!\w)(?:" + alts
                         + r")(?!\w)[ \t]*", re.IGNORECASE)
-        return rx.sub(lambda m: repl, text)
+        text, n = rx.subn(lambda m: repl, text)
+        while n:         # "path underscore to underscore file": between two signs, "to" is part of the name
+            text, n = re.subn(r"(?<=" + re.escape(repl) + r")([^\W_]+)[ \t]+(?:" + alts + r")(?!\w)[ \t]*",
+                              lambda m: m.group(1) + repl, text, flags=re.IGNORECASE)
+        return text
     if kind == "sep":
         rx = re.compile(r"[ \t]*" + guard + r"(?<!\w)(?:" + alts
                         + r")(?!\w)[ \t]*", re.IGNORECASE)
         return rx.sub(lambda m: " " + repl + " ", text)
     return text
+
+
+# "a 30-day", "over a six week", "a three year", "the Jurassic" ... period
+_A_PERIOD_RE = re.compile(
+    r"(?:\d|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|\w+ty|hundred|"
+    r"multi|half|few))[ -](?:second|minute|hour|day|week|month|quarter|year|decade|century)[ \t]*$|"
+    r"\b(?:the|early|late|middle)[ \t]+(?-i:[A-Z])[\w'’-]+[ \t]*$", re.IGNORECASE)
 
 
 def _guarded_sub(text: str, alts: str, sym: str, kind: str,
@@ -4282,14 +4854,19 @@ def _guarded_sub(text: str, alts: str, sym: str, kind: str,
     else:
         tail = ""
     rx = re.compile(
-        r"(?:([^\W\d_][\w'’\-]*)(,?)[ \t]+)?(?<!\w)(?:" + alts + r")(?!\w)"
+        r"(?:([^\W\d_][\w'’\-]*)(,?)[ \t]+)?(?<!\w)(?:" + alts + r")(?!\w|-\w)"
         + tail, re.IGNORECASE)
 
     def f(m):
         prev = (m.group(1) or "").lower()
-        if prev in not_after:
+        if prev in not_after and not m.group(2) and (       # "..., period." is the command
+                prev not in _PERIOD_ADJECTIVES_EN or _ARTICLE_END_RE.search(m.string[:m.start()])):
             return m.group(0)
         rest = m.string[m.end():]
+        if sym == "." and (rest.startswith(("?", "!")) or not m.group(2) and (
+                rest.startswith((",", ";", ":")) or _A_PERIOD_RE.search(
+                    m.string[:m.end(1)] if m.group(1) else m.string[:m.start()]))):
+            return m.group(0)        # "What is the payback period?", "a six-week period"
         nm = re.match(r"[ \t]*,?[ \t]*([^\W\d_][\w'’\-]*)", rest)
         if nm and nm.group(1).lower() in not_before:
             return m.group(0)
@@ -4317,7 +4894,8 @@ def _guarded_sub(text: str, alts: str, sym: str, kind: str,
 def _convert_spoken_punctuation(text: str, lang: str) -> str:
     text = _convert_quotes(text, lang)
     for alts, repl, kind, not_after in _SPOKEN_TIER_A.get(lang, ()):
-        text = _tier_a_sub(text, alts, repl, kind, not_after)
+        if re.search(alts, text, re.IGNORECASE):     # the whole pattern takes 20x as long
+            text = _tier_a_sub(text, alts, repl, kind, not_after)
     for alts, sym, kind, not_after, not_before, only_before in (
             _SPOKEN_GUARDED.get(lang, ())):
         text = _guarded_sub(text, alts, sym, kind, not_after, not_before,
@@ -4388,7 +4966,7 @@ def _may_capitalize(text: str, i: int) -> bool:
 _STRAY_LETTER_PREV = frozenset("""
     letter letters plan vitamin grade option type class section part point row
     column key press hit button drive size cup tier group version model variable
-    an than equals plus minus times over of function
+    an than equals plus minus times over of function every each any
 """.split())
 _STRAY_LETTER_NUMBERS = frozenset("""
     zero one two three four five six seven eight nine ten twenty thirty forty
@@ -4446,6 +5024,7 @@ def basic_cleanup(text: str, language: str = "en") -> str:
         # "after 3. Um, bring the keys": the sentence now starts at "bring".
         text = filler.sub(lambda m: _CAP_MARK if m.group()[0].isupper() else "", text)
         text = re.sub(_CAP_MARK + r"[ \t]+", _CAP_MARK, text)
+        text = re.sub(r"[ \t]{2,}", " ", text)      # "um, um, um": a long gap is slow below
     if lang == "en":
         text = _drop_stray_letters(text)
     text = _convert_spoken_punctuation(text, lang)
@@ -4490,6 +5069,13 @@ _NUMBERED_NOUNS = frozenset("""
 _BEFORE_A_NUMBER = frozenset(
     "at by around before after until till since from press dial hit".split())
 _LIST_JOINERS = frozenset("and or then also plus so okay ok but".split())
+# "two small vans", "three more people": a number and what it counts. Not "2 send the
+# invoices", "2 we need more things", "2 two gallons of paint".
+_COUNTS_RE = re.compile(
+    r"\s*(?:(?!(?:the|an?|my|your|our|his|her|its|their|this|these|those|any|all|i|we|you|he|she|it|"
+    r"they|who|what|(?:no|every|some)(?:body|one|thing)|" + "|".join(_COUNT_WORDS) + r")\b)"
+    r"[^\W\d][\w'’-]* ){0,2}?(?:(?!(?:this|does|always|sometimes|perhaps)\b)[\w'’-]{2,}[^\W\dsu]s|"
+    r"people|men|women|children|feet)\b", re.IGNORECASE)
 _BULLET_RE = re.compile(
     r"(?:(?:next|new|another|first|second|third|last)[,.]?\s+)?bullet(?:\s+point)?|"
     r"(?:next|new)\s+(?:item|point)", re.IGNORECASE)
@@ -4529,6 +5115,10 @@ _NOT_AN_ITEM = frozenset("""
     is was are were has had will would can could gets got goes went seems looks
     of in on at for from with by to than as and or but because while after before
 """.split())
+# "The other two", "it has two free ones", "a mix of three": how many, not which one. But an
+# item may end like that too: "1 Turn it on 2 Wait a minute".
+_WHICH_COUNT = frozenset("other last first next only past".split())
+_BEFORE_A_COUNT = (_NOT_AN_ITEM - _LIST_JOINERS) | frozenset("have need needs want wants".split())
 _DETERMINERS = frozenset("""
     a an the this that these those my your our his her its their no every each any
     some another one's whose
@@ -4689,6 +5279,8 @@ def _numbered_markers(words: list, family: str) -> "list[_Marker]":
                 force = 3 if labelled else 2
         else:
             if prev in _DETERMINERS or prev in _BEFORE_A_NUMBER \
+                    or value > 1 and (prev in _WHICH_COUNT or prev in _BEFORE_A_COUNT and not (
+                        nxt.low in _ITEM_VERBS | _DETERMINERS or nxt.text[:1].isupper() and nxt.low != "i")) \
                     or prev in _NUMBERED_NOUNS and nxt.low not in _ITEM_VERBS \
                     or nxt.low in _NOT_AN_ITEM or nxt.low in _UNITS \
                     or family == "letter" or value == _LIST_END:
@@ -4710,7 +5302,7 @@ def _numbered_markers(words: list, family: str) -> "list[_Marker]":
 def _small_number(low: str) -> "int | None":
     if low in _COUNT_WORDS:
         return _COUNT_WORDS[low]
-    return int(low) if low.isdigit() and len(low) <= 2 and 0 < int(low) <= 20 else None
+    return int(low) if low.isdecimal() and len(low) <= 2 and 0 < int(low) <= 20 else None
 
 
 def _misheard_markers(words: list, markers: "list[_Marker]") -> "list[_Marker]":
@@ -4783,6 +5375,17 @@ def _is_list(run: "list[_Marker]", text: str, family: str) -> bool:
     weakest = min(m.force for m in run)
     said = _COUNTED_RE.search(lead)
     counted = bool(said)
+    # "We have one big truck, two small vans and three old trailers" counts things ...
+    counts = [family == "count" and m.force < 2 and len(text[m.start:m.end].split()) == 1
+              and bool(_COUNTS_RE.match(text, m.end)) for m in run[1:]]
+    if all(counts) and not (counted and (
+            weakest == 1 or _small_number(said["n"].lower()) == len(run))):
+        return False
+    # ... and so does "I had one good meeting. There are two open questions": inside a sentence.
+    for m, n in zip(run, run[1:]):
+        item = text[m.end:n.start].strip()
+        if n.force < 2 and item[-1:] not in ".!?…,;:" and len(_split_sentences(item)) > 1:
+            return False
     if len(run) == 2:
         return weakest >= 3 and family != "ordinal" or weakest >= 2 and counted
     if weakest <= 0:           # "The agenda is 1 intro 2 budget review 3 hiring"
@@ -4794,7 +5397,8 @@ def _is_list(run: "list[_Marker]", text: str, family: str) -> bool:
         # Nobody counts "2 mint 3 peach": a number over one wants a plural.
         return any(m.force >= 0 for m in run[1:]) and bool(exact or all(
             m.force >= 0 for m in run) and not any(re.match(r"\S+[,;]", text[m.end:])
-                                                   for m in run) or re.search(r"(?:\b(?:is|are|do|following|include[sd]?)|:)$",
+                                                   for m in run)
+            and not (any(counts) and all(m.force < 1 for m in run[1:])) or re.search(r"(?:\b(?:is|are|do|following|include[sd]?)|:)$",
                                          lead.rstrip(" ,"), re.IGNORECASE))
     return True
 
@@ -4912,12 +5516,38 @@ def _lead_in(text: str) -> str:
 
 # --- a comma run behind "Here's the list:" -----------------------------------
 _COMMA_LEAD_RE = re.compile(
-    r"(?:\b(?:list|here(?:'s| is) [^.:,]*\blist\b[^.:,]*|the following\b[^.:,]*|here are\b[^.:,]*|here's what\b[^.:,]*|things to \w+|"
+    r"(?:\b(?:list|here(?:'s| is) [^.:,]*\blist\b[^.:,]*|the following\b(?! (?:(?:week)?end|\w*day|week|month|"
+    r"year|morning|afternoon|evening|night)\b)[^.:,]*|here are\b[^.:,]*|here's what\b[^.:,]*|things to \w+|"
     r"to ?-?do(?: today| tomorrow| this week)?))\s*(?P<mark>[:.,])\s+", re.IGNORECASE)
 _CLAUSE_START_RE = re.compile(
     r"(?:i|we|you|he|she|it|they|there|that|this|if|but|so|because|which|who|i'm|we're|"
     r"it's|he's|she's|they're|you're|i'll|we'll|i've|we've|since|when|while|as|not|then)\b",
     re.IGNORECASE)
+
+
+# The last ones only behind a word: "make sure it works", "May" and "a can of paint" are items.
+_SENTENCE_VERB_RE = re.compile(
+    r"\b(?:is|are|was|were|am|has|had|would|could|should|might|does|did)\b|\w['’](?:re|ll|ve)\b|"
+    r"(?<=\S )(?<!\ba )(?<!\bthe )(?<!\bmust )(?:have|will|can|must|may|looks?|feels?|seems?|sounds?|"
+    r"needs?|wants?|keeps?|makes?|\w+n't)\b", re.IGNORECASE)
+_NOT_THE_FIRST_ITEM_RE = re.compile(
+    r"(?:yesterday|today|tomorrow|overall|honestly|sadly|basically|after|before|during|in|on|at)\b|"
+    r"(?:first|yes|no)$", re.IGNORECASE)
+_ASIDE_RE = re.compile(
+    r"(?:and |but |so )?(?:actually|anyways?|sorry|wait|well|please|okay|ok|also|though|however|"
+    r"of course|for example|by the way|(?:thanks|thank you)\b.*)", re.IGNORECASE)
+
+
+def _is_a_sentence(items: "list[str]", mark: str) -> bool:
+    """"Here are my thoughts. The page is slow, old, and ugly.": a sentence with commas in
+    it, not a list. In a list every item has a verb of its own, or none has."""
+    if any(_ASIDE_RE.fullmatch(i) for i in items):           # "to Sarah, sorry, Dave"
+        return True
+    verbs = [bool(_SENTENCE_VERB_RE.search(i)) for i in items]
+    if mark == ":":
+        return verbs[-1] and not verbs[0] or verbs[0] and any(
+            not v and len(i.split()) < 3 for v, i in zip(verbs, items))
+    return any(verbs) and not all(verbs) or bool(_NOT_THE_FIRST_ITEM_RE.match(items[0]))
 
 
 def _find_comma_list(text: str) -> "tuple[str, list[str], list[str], str] | None":
@@ -4938,7 +5568,7 @@ def _find_comma_list(text: str) -> "tuple[str, list[str], list[str], str] | None
                                              body[0].rstrip("."))]
         if len(items) < 3 or not all(items) or max(len(i.split()) for i in items) > 9 \
                 or sum(len(i.split()) for i in items) > 6 * len(items) \
-                or any(_CLAUSE_START_RE.match(i) for i in items):
+                or any(_CLAUSE_START_RE.match(i) for i in items) or _is_a_sentence(items, m["mark"]):
             continue
         return text[:m.end()], ["- "] * len(items), items, " ".join(body[1:])
     return None
@@ -5130,9 +5760,27 @@ _FALSE_START_RE = re.compile(
     r"\b(?=\s\w)", re.IGNORECASE)
 
 
+# "Face to face to talk", "end to end to be sure", "a pointer to a pointer to": a noun twice.
+# Anything else said twice in one breath is a slip: "make the make the logo", "I want to I want to".
+_SAID_AGAIN_RE = re.compile(
+    r"(?:i|we|you|he|she|it|they|this|that|there|and|but|so|if|when|because|want|wants|need|needs|have|"
+    r"has|had|going|got|try|trying|tried|like|love|able|supposed|used|how|what|where|in|on|at|of|for|with|"
+    r"from|by|is|are|was|were|be|to)\b", re.IGNORECASE)
+
+
 def _drop_false_starts(text: str) -> str:
-    return _FALSE_START_RE.sub(
-        lambda m: (m["open"] or "") + (m["said"] or m["any"] or m["word"]), text)
+    def once(m):
+        any_, word = m["any"], m["word"]
+        between = m.group()[len(any_ or word or ""):][:1]
+        noun = any_ and between == " " and re.fullmatch(r"(?:(?:an?|the) )?([\w'’]+) to", any_, re.IGNORECASE)
+        if noun and not _SAID_AGAIN_RE.match(any_) and noun[1].lower() not in _ITEM_VERBS - {"back"}:
+            return m.group()
+        # "What it comes down to, to be honest", "I got an A, a B and a C"
+        if word and between == "," and (word == "A" and m.start() or word.lower() == "to" and re.match(
+                r" (?:be|say|tell|put)\b", m.string[m.end():], re.IGNORECASE)):
+            return m.group()
+        return (m["open"] or "") + (m["said"] or any_ or word)
+    return _FALSE_START_RE.sub(once, text)
 
 
 def _resolve_corrections(text: str) -> str:
@@ -5169,6 +5817,10 @@ def _resolve_corrections(text: str) -> str:
                 half = re.search(r" ?[ap]\.?m\b\.?$", old, re.IGNORECASE)
                 if half and not re.search(r"[ap]\.?m\b\.?$", new, re.IGNORECASE):
                     new += half.group()
+                    if rest.startswith("."):              # "at 5 p.m., sorry, 6."
+                        new = new.rstrip(".")
+                if old[0].islower() and new[1:].islower():
+                    new = new[0].lower() + new[1:]        # "two people. Scratch that. Three"
             again, prep = m["again"] or "", m["prep"] or ""
             if again and prep.lower() == again.lower():
                 again = ""
@@ -5187,6 +5839,12 @@ def _resolve_corrections(text: str) -> str:
                 break
 
     def name(m):
+        # "New York, no, Boston": the name is longer than its last word. Only a word that
+        # opens the sentence has its capital for another reason ("Tell Mark, I mean Mike").
+        front = re.search(r"(^|[.?!:\n]\s*)?([A-Z][\w'’\-]*) $", m.string[:m.start()])
+        if front and (front.group(1) is None or front.group(2).lower() not in
+                      _ITEM_STARTERS | _PREPOSITIONS | _NOT_A_NAME | {"with", "and", "but", "so"}):
+            return m.group()
         if {m["old"].lower(), m["new"].lower()} & _NOT_A_NAME \
                 or _NEGATED_RE.search(_last_clause(m.string[:m.start()])):
             return m.group()
@@ -5305,12 +5963,17 @@ _EN_K_RE = re.compile(r"[ \t]+k\b")
 _EN_AMPM_RE = re.compile(
     rf"(?:[ \t]+(?:to|and|or|until)[ \t]+(?:\d\d?(?:\.\d\d)?|{_EN_W}(?:[ \t-]{_EN_W}){{0,2}}))?"
     r"[ \t]?(?:[ap]\.[ \t]?m\b|pm\b|am\b(?![ \t]+i\b))")
-# "twenty first", "thirty second ad", "twenty something", "ten and a half": not a
-# plain number.
+# "twenty first", "thirty second ad", "twenty something", "ten and a half", "nineteen
+# nineties", "two thousand a hundred and fifty": not a plain number.
 _EN_ODD_RE = re.compile(
     r"[ \t-]+(?:first|second|third|(?:four|fif|six|seven|eigh|nin|ten|eleven|twelf|\w{3,5}teen|"
     r"\w{3,5}tie|hundred|thousand|million|billion)th|something|some|odd|"
-    r"and[ \t]+an?[ \t]+(?:half|quarter|third)|(?:hundred|thousand|million)s)\b")
+    r"and[ \t]+an?[ \t]+(?:half|quarter|third)|(?:hundred|thousand|million)s|"
+    r"(?:twen|thir|for|fif|six|seven|eigh|nine)ties|a[ \t]+hundred)\b")
+# "at four thirty Maple Avenue": case matters, a name and then its kind.
+_EN_STREET_RE = re.compile(
+    r"[ \t]+(?:[NSEW]\.?[ \t]+)?(?:[A-Z][\w'’]*[ \t]+){1,3}(?:Street|St|Avenue|Ave|Road|Rd|Drive|Dr|"
+    r"Lane|Ln|Court|Ct|Boulevard|Blvd|Way|Place|Pl|Parkway|Circle|Terrace|Trail|Highway)\b|[ \t]+Broadway\b")
 # A small number after "step", "page" ... is its label only if the phrase ends
 # there or goes on like this; "figure one out" and "room two people share" do not,
 # nor does "the option one has" or "on this page two are missing".
@@ -5359,9 +6022,26 @@ _EN_NOT_TIME_RE = re.compile(
     r"dropped|jumped|gained|climbed|cut)(?:[ \t]+\w+ly)?[ \t]+(?:by|from)[ \t]+$|\b(?:average|"
     r"rates?|scored?|gpa|ratio|pric\w+|costs?|stocks?|shares|trad(?:ed|ing)|s(?:old|ells?|elling)|"
     r"paid|versions?|python|rating|yields?|mortgage|inflation|magnitude|gas)\b")
+# A factor or a rate goes with these, unless something with a time is there too ("the loan
+# officer calls at 9.15", "the interest meeting is at 6.30").
+_EN_FACTOR_RE = re.compile(
+    r"\b(?:(?:multipl\w+|divid\w+|scal\w+|(?:in|de)creas\w*|reduc\w+|raise[ds]?|lower\w*|"
+    r"zoom(?! (?:with|is|call))|factor|loans?|interest|apr|locked in|the (?:euro|dollar|pound|yen)|"
+    r"margin|padding|height|width|size|spacing|opacity|weigh\w*|speed|bak(?:e|ed|ing)|oven|heat|"
+    r"roast\w*)\b|(?:updat|bump|(?:up|down)grad)\w*\b.*\bfrom[ \t]+$)")
+# "at 4.30" is a time by itself. "at 1.25", "since 5.14", "around two fifty" are more often a
+# factor, a version, a weight: they need a word that goes with a time.
+_EN_ROUND_MINUTES = frozenset((0, 5, 10, 15, 20, 30, 35, 40, 45, 55))
+_EN_CLOCK_WORD_RE = re.compile(
+    r"\b(?:meet\w*|calls?|appointments?|flights?|trains?|bus|lunch|dinner|breakfast|class|session|slot|"
+    r"show|movie|game|party|leav\w+|left|arriv\w+|depart\w*|land\w*|start\w*|begin\w*|end|ends|ended|"
+    r"open|opens|closes?|pick\w*|up|wake|woke|alarm|due|see|waiting|there|here|home|today|tomorrow|"
+    r"tonight|morning|afternoon|evening|night|\w+day|zoom (?:with|call)|exam|interview|lecture|"
+    r"webinar|practice|dentist|doctor|office|work(?:ing)?|school|church|gym|deadline|submit\w*|event|eat)\b")
 _EN_DOT_RE = re.compile(r"(?<![\w$€£#@.,:/\\-])(0?[1-9]|1\d|2[0-3])\.([0-5]\d)"
                         r"(?=[ap]\.?m\b|\W|$)(?![%/:\\-]|[.,]\w)")
 _EN_THEN_RE = re.compile(r"[ \t]+(?:to|or|and)[ \t]+")
+_EN_SHARED_RE = re.compile(rf"(?<![\w.,$€£-])(\d+|{_EN_W})(?:,|,?[ \t]+(?:to|or|and))[ \t]+$")
 
 # "609-555-0184-89 Maple Lane": the house number ran into the phone number.
 _EN_PHONE_RE = re.compile(r"(?<![\w$.,:/\\+-])(?:(\d{3})-(\d{3})-(\d{4})-?(\d{1,5})(?=[ \t]+[A-Z][a-z])|"
@@ -5379,11 +6059,13 @@ def _en_back(text: str, s: int) -> str:
     return _EN_SENT_RE.split(text[max(0, s - 60):s].lower())[-1]
 
 
-def _en_is_time(low: str, s: int, e: int) -> bool:
-    back = _en_back(low, s)
+def _en_is_time(low: str, s: int, e: int, minutes=()) -> bool:
+    back, when = _en_back(low, s), _EN_WHEN_RE.match(low, e)
+    clear = _EN_ROUND_MINUTES.issuperset(minutes) and not _EN_FACTOR_RE.search(back)
     return bool(_EN_AMPM_RE.match(low, e) or not _EN_RATE_RE.match(low, e)
                 and not _EN_NOT_TIME_RE.search(back) and (
-                    _EN_AT_RE.search(back) or _EN_WHEN_RE.match(low, e) and _EN_LEAD_RE.search(back)))
+                    _EN_AT_RE.search(back) and (clear or when or _EN_CLOCK_WORD_RE.search(back))
+                    or when and _EN_LEAD_RE.search(back)))
 
 
 def _en_values(words: "list[str]") -> "list[int]":
@@ -5437,8 +6119,8 @@ def _en_convert(text: str, low: str, s: int, e: int) -> "tuple[int, int, str] | 
     or None to leave it. The end may lie further on ("percent" becomes "%")."""
     back = _en_back(low, s)
     before = ["", ""] + back.split()
-    if _EN_GLUED_RE.match(low, e) or before[-1][-1:].isdigit():
-        return None                                       # "3 45": part of something longer
+    if _EN_GLUED_RE.match(low, e) or before[-1][-1:].isdigit() or before[-1] == "point":
+        return None                                       # "3 45", "point five": part of more
     prev = before[-1]
     label = prev in _EN_LABELS or prev.rstrip("s") in _EN_LABELS or (
         prev == "number" and before[-2] in _EN_LABELS) or (
@@ -5458,6 +6140,8 @@ def _en_convert(text: str, low: str, s: int, e: int) -> "tuple[int, int, str] | 
     def write(new) -> str:
         return "".join(f" {j} {n}" if j else n for j, n in zip(joins, new))
 
+    if prev == "a" and before[-2] in _EN_SCALE:
+        return None                                       # "two thousand a hundred and fifty"
     if prev == "a" and runs[0][0] == "hundred" and " and " in bits[0] \
             and _EN_VAL.get(runs[0][1], 0) > 9:
         runs[0].insert(0, "one")                          # "a hundred and fifty"
@@ -5496,9 +6180,16 @@ def _en_convert(text: str, low: str, s: int, e: int) -> "tuple[int, int, str] | 
             return s, e, digits
 
     pairs, ampm = [_en_pair(v) for v in vals], _EN_AMPM_RE.match(low, e)
+    if before[-2:] == ["i", "for"] and low[s:e] == "one":
+        return None                                       # "I for one am happy"
+    if one and runs[0][-1] == "hundred" and re.match(r"[ \t]+hours\b", low[e:]):
+        return s, e, str(one[0])                          # "fourteen hundred hours"
+    if any(pairs) and _EN_STREET_RE.match(text, e):
+        return None                                       # "at four thirty Maple Avenue"
     if any(pairs) and not (pct or usd or k):
-        if _en_is_time(low, s, e) and all(p and 0 < p[0] < 13 and p[1] < 60 or len(v) == 1 and 0 < v[0] < 13
-                                          for p, v in zip(pairs, vals)):
+        if _en_is_time(low, s, e, [p[1] for p in pairs if p]) and all(
+                p and 0 < p[0] < 13 and p[1] < 60 or len(v) == 1 and 0 < v[0] < 13
+                for p, v in zip(pairs, vals)):
             if floor or pairs[0] in ((9, 11), (7, 11)) and not ampm:
                 return None                               # "after nine eleven"
             return s, e, write(
@@ -5515,6 +6206,18 @@ def _en_convert(text: str, low: str, s: int, e: int) -> "tuple[int, int, str] | 
         return None
 
     nums = [v[0] for v in vals]
+    # "four to five hundred", "4 or 5 hundred", "three, four thousand dollars": the scale
+    # belongs to both numbers, and "$4 to $500" is another amount. Stays as you said it.
+    said = _EN_SHARED_RE.search(back)
+    folded = _EN_SCALE if usd and said else ("hundred", "thousand")      # "$3 to $4 million" is fine
+    scale = next((i for i, w in enumerate(runs[-1]) if w in folded), 0)
+    first = nums[-2] if len(nums) > 1 else (_en_values([said.group(1)]) or [0])[0] if said else 0
+    if scale and 0 < first < _en_values(runs[-1][:scale])[0] or usd and said and said.group(1).isdigit():
+        return None
+    # "two thousand, three hundred and fifty dollars": one amount, said with a pause.
+    if prev.endswith(",") and prev[:-1] in _EN_SCALE or runs[-1][-1] in _EN_SCALE and re.match(
+            rf",[ \t]+(?:and[ \t]+)?{_EN_W}", low[e:]):
+        return None
     small, plain = min(nums), write(map(str, nums))
     if small < floor:
         return None
@@ -5563,7 +6266,7 @@ def _en_numbers(text: str) -> str:
 
     def _dot(m: re.Match) -> str:
         nonlocal last
-        if not (_en_is_time(low, *m.span())
+        if not (_en_is_time(low, *m.span(), [int(m.group(2))])
                 or last >= 0 and _EN_THEN_RE.fullmatch(low, last, m.start())):
             return m.group()
         last = m.end()
@@ -5853,6 +6556,18 @@ def _use_this_threads_mlx_stream() -> None:
 
 _LOCAL_REPAIRER = None
 _local_repair_lock = threading.Lock()   # guards singleton construction (not GPU work)
+# How the running app gets a model that isn't on this Mac yet: in the background, see
+# FlowApp._fetch_writing_model. None in a one-shot command, which waits for it.
+_model_fetcher = None
+
+
+def _download_writing_model(repo_id: str) -> None:
+    """Fetch the on-device model without loading it. Resumes an interrupted download."""
+    try:
+        from mlx_lm.utils import _download as fetch
+    except Exception:  # noqa: BLE001
+        from huggingface_hub import snapshot_download as fetch
+    fetch(repo_id, revision=_MODEL_REVISIONS.get(repo_id))
 
 
 class _LocalRepairer:
@@ -5862,6 +6577,10 @@ class _LocalRepairer:
     generate)."""
 
     def __init__(self, repo_id: str):
+        cached = _hf_cached_snapshot(repo_id)
+        if cached is None and _model_fetcher is not None:
+            _model_fetcher(repo_id)         # the caller goes on without the model
+            raise RuntimeError("the writing model is still being downloaded")
         from mlx_lm import load, generate
         from mlx_lm.sample_utils import make_sampler
         self.repo_id = repo_id
@@ -5880,7 +6599,6 @@ class _LocalRepairer:
             self._cache_mod = _cache_mod
         except Exception:  # noqa: BLE001  older mlx-lm: plain uncached generation
             self._cache_mod = None
-        cached = _hf_cached_snapshot(repo_id)
         if cached is None:
             print(f"[flow] first run: downloading on-device repair model "
                   f"'{repo_id}' (~1 GB, one time)...", file=sys.stderr, flush=True)
@@ -5888,6 +6606,8 @@ class _LocalRepairer:
               file=sys.stderr, flush=True)
         self.model, self.tokenizer = load(
             str(cached) if cached is not None else repo_id)
+        if _use_neural_accelerators(self.model):
+            self._GPU_BLOCK = 64           # their kernels take twice as many at once
         self._keep_detokenizer()
         # Bind MLX's default GPU stream + compile kernels on THIS thread, exactly like
         # the Parakeet warm-up — otherwise the first real generate on a worker thread
@@ -5952,7 +6672,7 @@ class _LocalRepairer:
 
     def generate_chat(self, messages: list[dict], *, max_tokens: int,
                       temp: float, cache_key: str = "repair",
-                      draft: "str | None" = None) -> str:
+                      draft: "str | None" = None, keep=None) -> str:
         """Generate for a chat `messages` list, reusing the KV state of the prompt
         prefix shared with the previous call of the same `cache_key` family.
 
@@ -5965,10 +6685,15 @@ class _LocalRepairer:
         surprise (template quirk, cache API drift) falls back to the plain
         uncached path so a dictation is never lost to an optimization.
         `draft` is text the answer will probably repeat (see _generate_from_draft);
-        greedy decoding only."""
+        greedy decoding only. With `keep` its words stay, too (see _proofread). What was
+        asked before while this dictation was being recorded (see FlowApp._work_ahead) is
+        not worked out again."""
         tok = self.tokenizer
         prompt_text = tok.apply_chat_template(
             messages, add_generation_prompt=True, tokenize=False)
+        question, answers = (prompt_text, max_tokens, temp, draft, keep), self.answers
+        if answers and question in answers:
+            return answers[question]
         if self._cache_mod is None or len(messages) < 2:
             return self.generate(prompt_text, max_tokens=max_tokens, temp=temp)
         try:
@@ -5979,18 +6704,13 @@ class _LocalRepairer:
             if not (0 < len(prefix) < len(full) and full[:len(prefix)] == prefix):
                 return self.generate(prompt_text, max_tokens=max_tokens, temp=temp)
             cm = self._cache_mod
-            if self._cache is None or not cm.can_trim_prompt_cache(self._cache):
-                self._cache = cm.make_prompt_cache(self.model)
-                self._cache_tokens = []
-            common = 0
-            for a, b in zip(self._cache_tokens, prefix):
-                if a != b:
-                    break
-                common += 1
-            extra = cm.cache_length(self._cache) - common
-            if extra > 0:
-                cm.trim_prompt_cache(self._cache, extra)
-            if draft and temp == 0:
+            # While you are still talking the next question is this one and a few words more:
+            # then your words stay in the cache, too, and only the new ones are read.
+            stays = prefix if answers is None else full[:-1]
+            common = self._keep_shared_prefix(stays)
+            if draft and temp == 0 and keep is not None:
+                out = self._proofread(full[common:], draft, *keep)
+            elif draft and temp == 0:
                 out = self._generate_from_draft(full[common:], draft, max_tokens)
             else:
                 out = self.generate(full[common:], max_tokens=max_tokens, temp=temp,
@@ -5999,10 +6719,12 @@ class _LocalRepairer:
             # the reusable prefix stays resident (~20 MB for the default model).
             import mlx.core as mx
             mx.eval([c.state for c in self._cache])
-            extra = cm.cache_length(self._cache) - len(prefix)
+            extra = cm.cache_length(self._cache) - len(stays)
             if extra > 0:
                 cm.trim_prompt_cache(self._cache, extra)
-            self._cache_tokens = prefix
+            self._cache_tokens = stays
+            if answers is not None:
+                answers[question] = out
             return out
         except Exception as e:  # noqa: BLE001  never let the cache cost a dictation
             print(f"[flow] repair prompt cache disabled for this call ({e}).",
@@ -6011,8 +6733,49 @@ class _LocalRepairer:
             self._cache_tokens = []
             return self.generate(prompt_text, max_tokens=max_tokens, temp=temp)
 
+    def _keep_shared_prefix(self, prefix: list[int]) -> int:
+        """Trim the live cache to what it shares with `prefix`; how long that is."""
+        cm = self._cache_mod
+        if self._cache is None or not cm.can_trim_prompt_cache(self._cache):
+            self._cache = cm.make_prompt_cache(self.model)
+            self._cache_tokens = []
+        common = 0
+        for a, b in zip(self._cache_tokens, prefix):
+            if a != b:
+                break
+            common += 1
+        extra = cm.cache_length(self._cache) - common
+        if extra > 0:
+            cm.trim_prompt_cache(self._cache, extra)
+        self._cache_tokens = self._cache_tokens[:common]     # true even if the call is given up
+        return common
+
+    def prime(self, prompt: list[dict], cache_key: str = "repair") -> int:
+        """Read `prompt`, a chat without its last turn, into the cache now, so that
+        generate_chat starts at your words. Returns the number of tokens read: 0
+        when they were all there. Another app in front or a new order of the word
+        list costs ~380 of them, 70 ms that used to come after you had finished."""
+        if self._cache_mod is None:
+            return 0
+        prefix = list(self.tokenizer.apply_chat_template(prompt, tokenize=True))
+        self._activate_cache(cache_key)
+        if self._cache is not None and self._cache_tokens[:len(prefix)] == prefix:
+            return 0                # all there, and perhaps the examples for lists too
+        import mlx.core as mx
+        try:
+            common = self._keep_shared_prefix(prefix)
+            self.model(mx.array(prefix[common:])[None], cache=self._cache)
+            mx.eval([c.state for c in self._cache])
+            self._cache_tokens = prefix
+            return len(prefix) - common
+        except Exception:
+            self._cache, self._cache_tokens = None, []   # its contents are unknown now
+            raise
+
     takes_draft = True      # generate_chat(draft=...); see local_repair
-    _DRAFT_TOKENS = 96      # drafted per pass at most; fewer for a while after a miss
+    answers = None          # {question: answer} while a dictation is worked on ahead
+    _DRAFT_TOKENS = 96      # drafted per pass at least; fewer for a while after a miss
+    _GPU_BLOCK = 32         # tokens the GPU works on together: 33 take as long as 64
 
     def _generate_from_draft(self, prompt: list[int], draft: str,
                              max_tokens: int) -> str:
@@ -6026,19 +6789,20 @@ class _LocalRepairer:
         Not bit for bit, though: a pass over many tokens rounds differently from a
         pass over one, which decides a near-tie the other way in about 1 text in
         100 (a comma or a capital in the cases seen). Every guard behind this sees the result either way."""
-        import mlx.core as mx
         tok, cache, cm = self.tokenizer, self._cache, self._cache_mod
         ends = set(tok.eos_token_ids)
         source = [*tok.encode(draft, add_special_tokens=False), tok.eos_token_id]
         out: list[int] = []
+        looked = 0
         at, width = 0, self._DRAFT_TOKENS      # where in `source` the draft goes on
-        if len(prompt) > 1:                    # as mlx-lm does; its logits are never computed
-            self.model(mx.array(prompt[:-1])[None], cache=cache)
-        last = prompt[-1]
+        unread = prompt                        # read in the same pass as the first draft
+        block = self._GPU_BLOCK
         while len(out) < max_tokens:
+            _stop_if_unwanted()
+            if width > 8:                      # fill the last block
+                width = -(-(len(unread) + width) // block) * block - len(unread)
             guess = source[at:at + width][:max_tokens - len(out) - 1]
-            logits = self.model(mx.array([last, *guess])[None], cache=cache)[0]
-            said = mx.argmax(logits, axis=-1).tolist()
+            said = self._next_tokens([*unread, *guess], len(guess) + 1)
             hits = 0
             while hits < len(guess) and said[hits] == guess[hits]:
                 hits += 1
@@ -6049,16 +6813,124 @@ class _LocalRepairer:
             out += new if stop is None else new[:stop]
             if stop is not None:
                 break
-            last, at = out[-1], at + hits
-            width = (min(self._DRAFT_TOKENS, max(8, width * 2)) if hits == len(guess)
-                     else max(4, min(32, 2 * hits + 4)))
+            unread, at = out[-1:], at + hits
+            if hits == len(guess):
+                width = block - 1 if width < block - 1 else self._DRAFT_TOKENS
+            else:
+                width = block - 1 if hits > 2 else 3
             at = self._resume_draft(source, at, out)
+            if len(out) - looked >= 24:        # now and then: is it going round in circles?
+                looked = len(out)
+                if self._times(out, out[-12:]) > 2 + self._times(source, out[-12:]):
+                    print("[flow] the cleanup model repeated itself; typing your "
+                          "words as you said them.", flush=True)
+                    return draft
         text = tok.detokenizer
         text.reset()
         for t in out:
             text.add_token(t)
         text.finalize()
         return text.text
+
+    _EDIT_TOKENS = 8        # no repair of one place is longer
+
+    def _proofread(self, prompt: list[int], text: str, known=None) -> str:
+        """Greedy decoding that keeps to the dictation. The model is shown all of `text` as
+        if it had written it already, and says after every token what IT would write next.
+        Where the two agree, one pass is enough for everything.
+
+        Where they don't, it mostly wants another wording, and _light_merge would take that
+        back later. So such an edit is not even begun: your word stays, and the same pass
+        goes on behind it. (Left to itself the model follows its own version, up to 24
+        passes for one sentence, and a good repair further on went down with it.)
+        Only what may be a repair is followed, until the model is back on your text; if it
+        turns out not to be one, your words go on from there. Every repair costs a pass, even
+        a comma, because the rest depends on it: "Yes your right" needs the comma AND
+        "you're". Only not the comma in front of an "and". `known`: as in _light_merge."""
+        tok, cache, trim = self.tokenizer, self._cache, self._cache_mod.trim_prompt_cache
+        texts = self.__dict__.setdefault("_token_texts", {})
+
+        def says(token):
+            if token not in texts:
+                texts[token] = tok.decode([token])
+            return texts[token]
+
+        source = tok.encode(text, add_special_tokens=False)
+        proof = _Proof([*map(says, source), ""], known)
+        source.append(tok.eos_token_id)
+        out: list[int] = []
+        at, unread = 0, prompt               # what is read next, in front of the text from `at`
+        edit = None                          # an edit being followed: (where, its tokens,
+                                             # where your text should go on behind it)
+        marked = None                        # the token that was given a mark in front of it
+        while at < len(source):
+            _stop_if_unwanted()
+            if edit is None:
+                rest = source[at:]
+            else:
+                where, new, on = edit
+                rest = source[on:on + (self._DRAFT_TOKENS if len(new) == 1 else 24)]
+            wants = self._next_tokens([*unread, *rest[:-1]], len(rest))
+            if edit is not None:
+                written, more = "".join(map(says, new)), says(wants[0])
+                good = proof.is_repair(where, written, on) and proof.fits(written, more, on)
+                # Your next word may need a repair, too ("its to cold"): the loop below sees it.
+                if wants[0] != rest[0] and not (good and (more[:1].isspace() or not _letters(more))):
+                    trim(cache, len(rest) - 1)       # it isn't where it was expected; nearby?
+                    wants, first = [], wants[0]
+                    on = next((j for j in range(where, min(where + 9, len(source)))
+                               if source[j] == first and proof.begins(j)), None)
+                    if (on is None and len(new) < self._EDIT_TOKENS and first not in tok.eos_token_ids
+                            and proof.may_grow(where, written + more)):
+                        edit = (where, [*new, first], proof.next_begin(where))
+                        unread = [first]
+                        continue
+                    good = on is not None and proof.is_repair(where, written, on)
+                edit = None
+                if not good:
+                    trim(cache, len(new) + max(0, len(wants) - 1))
+                    new, on, wants = [], where, []
+                out += new
+                at, marked = on, on if new and on == where else None
+                if not wants:                # your next token is certain: go on behind it
+                    out.append(source[on])
+                    at, unread = on + 1, [source[on]]
+                    continue
+            for p, want in enumerate(wants, at):
+                again = next((j for j in range(p, min(p + 9, len(source))) if source[j] == want), None)
+                on = (None if again == p or want in tok.eos_token_ids
+                      else proof.choose(p, says(want), again))
+                if on == p == marked:        # one mark in front of a word, not another, or
+                    on = None                # this would never end
+                if on == p and says(want) == "," and proof.is_link(p):
+                    out += [want, source[p]]
+                    continue                 # nothing else depends on it: it costs no pass
+                if on is not None:
+                    trim(cache, len(rest) - 1 - (p - at))
+                    edit, unread = (p, [want], on), [want]
+                    break
+                out.append(source[p])
+            else:
+                at, unread = at + len(rest), rest[-1:]
+        return tok.decode([t for t in out if t not in tok.eos_token_ids])
+
+    def _next_tokens(self, tokens: list[int], n: int) -> list[int]:
+        """Read `tokens`; the model's own next token after each of the last `n`.
+        Choosing one means scoring all 151,000, so only those `n` places do it."""
+        import mlx.core as mx
+        lm, x = self.model, mx.array(tokens)[None]
+        if hasattr(lm, "model"):
+            states = lm.model(x, self._cache)[:, -n:]
+            scores = (lm.lm_head(states) if "lm_head" in lm
+                      else lm.model.embed_tokens.as_linear(states))
+        else:                                  # a model that is laid out differently
+            scores = lm(x, cache=self._cache)[:, -n:]
+        return mx.argmax(scores[0], axis=-1).tolist()
+
+    @staticmethod
+    def _times(tokens: list[int], part: list[int]) -> int:
+        n = len(part)
+        return sum(tokens[i:i + n] == part for i in range(len(tokens) - n + 1))
 
     @staticmethod
     def _resume_draft(source: list[int], at: int, out: list[int]) -> int:
@@ -6131,7 +7003,8 @@ def _repair_output_ok(src: str, out: str, known_terms=()) -> bool:
         return False
     if not _facts_ok(src, out, known_terms)[0]:
         return False             # a number, a negation or a name changed
-    if _moved_a_word(src, out) or _new_meaning(src, out):
+    if _moved_a_word(src, out) or _new_meaning(src, out) \
+            or _lost_content(src, out, known_terms):
         return False             # "to marketing, no, to sales" -> the two swapped
     if any(a + b in src and a + b not in out for a, b in _SPLIT_NUMBER_RE.findall(out)):
         return False             # "3.5" -> "3. 5"; "40 50" -> "40, 50" is a list
@@ -6197,11 +7070,9 @@ def _preserve_source_terminal_punctuation(src: str, out: str) -> str:
 # ---------------------------------------------------------------------------
 # Light correction  (cleanup == "local", local_repair_strength == "light")
 # ---------------------------------------------------------------------------
-# "Full" types the model's repair whenever it stays close to what you said, and
-# a 1.5B model still rewords now and then: "could maybe go" -> "could go",
-# "standup" -> "standup meeting", "then on weekdays" -> "compared to weekdays".
-# "Light" runs the same model, then keeps ONLY the edits that cannot change
-# what you said, and puts your own words back everywhere else:
+# A 1.5B model asked to repair a text also rewords it: "could maybe go" -> "could
+# go", "somebody" -> "someone", "that occupied" -> "occupying". "Light" keeps ONLY
+# the edits that cannot change what you said, and your own words everywhere else:
 #   - punctuation and capitalization;
 #   - apostrophes, hyphens and spacing ("dont" -> "don't", "alot" -> "a lot");
 #   - a sound-alike swap (their/there/they're, your/you're, then/than,
@@ -6211,13 +7082,15 @@ def _preserve_source_terminal_punctuation(src: str, out: str) -> str:
 #     -> "wants");
 #   - a stuttered repeat dropped ("the the", "I was, I was thinking").
 # A dropped, added, reordered or different word reverts to yours. The filter is
-# deterministic, so tests pin exactly what it keeps.
+# deterministic, so tests pin exactly what it keeps. "Full" keeps one thing more: a
+# word that was misheard may become the one it sounds like (_misheard).
 
 _LIGHT_SWAP_GROUPS = (
     # sound-alikes: what was said, spelled the way the sentence needs
     "there their theyre", "your youre yore", "to too two", "then than",
     "were where wear", "whose whos", "hear here", "knew new",
-    "right write rite", "affect effect", "accept except", "lose loose",
+    "right write rite", "affect effect", "affects effects", "affected effected",
+    "accept except", "accepted excepted", "ensure insure", "lose loose",
     "weather whether", "piece peace", "break brake", "buy by bye", "for four",
     "one won", "passed past", "principal principle", "through threw",
     "wait weight", "week weak", "which witch", "would wood", "of have",
@@ -6251,6 +7124,8 @@ for _gi, _group in enumerate(_LIGHT_SWAP_GROUPS):
     for _w in _group.split():
         _LIGHT_SWAPS[_w] = _LIGHT_SWAPS.get(_w, frozenset()) | {_gi}
 del _gi, _group, _w
+
+_LIGHT_GRAMMAR = _LIGHT_SWAP_GROUPS.index("is are am be")     # sound-alikes come before it
 
 _LIGHT_FILLERS = frozenset("um umm uh uhh uhm er erm ah hmm mm".split())
 _LIGHT_TOKEN_RE = re.compile(r"\n|[^\s]+")
@@ -6322,9 +7197,83 @@ def _light_word_ok(a: str, b: str, a_tok: str = "", b_tok: str = "",
     if any(("'" in t or "’" in t) for t in (a_tok, b_tok)) and not all(
             ("'" in t or "’" in t) for t in (a_tok, b_tok)):
         return False             # they -> they'd is a word added, not an inflection
-    if b in _light_inflections(a) or a in _light_inflections(b):
-        return True              # same word, other inflection: want -> wants
-    return False
+    # The same word with another ending: "want" -> "wants", "is make" -> "is making" (but not
+    # "used to swim" -> "used to swimming"). Nobody hears an "-ing" that wasn't said, though:
+    # "improving" -> "improve" is a rewording.
+    if b in _light_inflections(a):
+        return prev != "to" or not b.endswith("ing")
+    return a in _light_inflections(b) and not a.endswith("ing")
+
+
+def _misheard(a: str, b: str, known=()) -> bool:
+    """Full only: was the word written as `a` really `b`? Then `b` is a word, or one of
+    the `known` spellings, and sounds the same ("patience", "patients") or nearly ("sever",
+    "server"). Two small words change only as Light lets them ("which" stays "which"), and
+    another ending is another wording, not a mishearing ("occupied" -> "occupying"). What is
+    no word is nearly always a name or a code word you did say ("numpy", "stat"); only a
+    long one that is almost `b` can't be."""
+    small = len({a, b} & _STYLE_STOPWORDS)
+    if (small > 1 or min(len(a), len(b)) < (2 if small else 3) or not (a + b).isalpha()
+            or _light_meaning_word(a) != _light_meaning_word(b)
+            or _american(a) == _american(b)        # "realise", "colour": only spelled another way
+            or a + "ly" == b or a == b + "ly"      # "normally" -> "normal" sounds the same here
+            or b not in known and not _is_ordinary_english(b)):
+        return False
+    alike = _lev_sim(a, b)
+    if not _is_ordinary_english(a):
+        return b in known and alike >= 0.6 or len(a) > 6 and alike >= 0.8
+    if _sound(a) == _sound(b) != "":
+        return alike >= (0.6 if small else 0.4)
+    return not small and a[0] == b[0] and alike >= 0.8 and _word_stem(a) != _word_stem(b)
+
+
+def _sound(w: str) -> str:
+    """How a word sounds, roughly; "patients" like "patience". "" if nobody can tell."""
+    try:
+        return _jellyfish.metaphone(w).replace("NTS", "NS")
+    except Exception:  # noqa: BLE001  not installed
+        return ""
+
+
+def _word_stem(w: str) -> str:
+    """`w` without its ending, roughly: only good for telling two forms of one word."""
+    w = re.sub(r"(?<=\w{3})(?:ying|ied|ies|ing|ed|es|s|ly|e|y)$", "", w)
+    return w[:-1] if len(w) > 3 and w[-1] == w[-2] else w
+
+
+def _american(w: str) -> str:
+    """British and American spellings of a word come out the same."""
+    return re.sub(r"ae|oe", "e", re.sub(
+        r"(?<=\w{2})(?:(is)(?=e|a|i)|(our)(?!s?$|e)|(our)(?=s?$)|(tre)(?=s?$)|(ogue)|(ll)(?=ed|ing|er)"
+        r"|(?<=[lmnp])(t)$)",                                              # learnt, spelt, dreamt
+        lambda m: {1: "iz", 2: "or", 3: "or", 4: "ter", 5: "og", 6: "l", 7: "ed"}[m.lastindex],
+        w.replace("artef", "artif").replace("grey", "gray").replace("ence", "ense")))
+
+
+# Written as one word these say something else, or are right either way.
+_TWO_WORDS_TOO = frozenset(
+    "apart maybe everyday anyway sometime sometimes into onto altogether already alright "
+    "everyone anyone awhile someday nobody nowhere upon however whatever whoever whenever "
+    "wherever".split())
+
+
+def _one_word(said: list, new: list, known) -> bool:
+    """Full only: is `new` the one word you said, which was written as several? "lap top" ->
+    "laptop"; "super base" -> "Supabase", if that is one of the `known` spellings."""
+    if len(new) != 1 or not 1 < len(said) <= 3:
+        return False
+    joined = "".join(said)
+    return (new[0] in known and _lev_sim(joined, new[0]) >= 0.7
+            or joined == new[0] and joined.isalpha() and len(joined) > 5
+            and joined not in _TWO_WORDS_TOO and _is_ordinary_english(joined))
+
+
+def _light_is_grammar(a: str, b: str) -> bool:
+    """Is a -> b an agreement ("want" -> "wants", "is" -> "are"), not another spelling
+    of the same sound ("your" -> "you're")?"""
+    return (a != b and (a, b) != ("no", "know") and all(
+        g >= _LIGHT_GRAMMAR
+        for g in _LIGHT_SWAPS.get(a, frozenset()) & _LIGHT_SWAPS.get(b, frozenset())))
 
 
 def _light_meaning_word(w: str):
@@ -6369,12 +7318,15 @@ def _light_is_repeat(cores: list, i1: int, i2: int, toks: "list | None" = None) 
 
 
 def _light_keep_marks(s_tok: str, o_tok: str) -> str:
-    """The model's spelling of a word you said, minus the two changes it must
-    not make: losing your question mark, or re-casing a mixed-case name."""
+    """The model's spelling of a word you said, minus the three changes it must not make:
+    losing your question mark, re-casing a mixed-case name, or putting accents on or off."""
     s_lead, s_body, s_trail = _light_parts(s_tok)
     o_lead, o_body, o_trail = _light_parts(o_tok)
     if any(c.isupper() for c in s_body[1:]) and s_body.lower() == o_body.lower():
         o_body = s_body                                   # GitHub, iOS, McKay
+    elif (_light_core(s_body) == _light_core(o_body) and re.sub(r"[\W_]+", "", s_body.lower())
+            != re.sub(r"[\W_]+", "", o_body.lower())):    # "Velasquez" stays without an accent
+        o_body = (o_body if o_body[0].lower() == s_body[0].lower() else s_body)[0] + s_body[1:]
     if "?" in s_trail and "?" not in o_trail:
         o_trail = s_trail
     if any(c.isdigit() for c in s_body):
@@ -6430,9 +7382,10 @@ def _light_join(tokens: list) -> str:
     return out
 
 
-def _light_merge(src: str, out: str) -> str:
+def _light_merge(src: str, out: str, known=None) -> str:
     """`src` with only the light edits from the model's `out` applied (see the
-    section comment). Never returns words that were not said."""
+    section comment). Never returns words that were not said. For Full, `known` holds the
+    spellings the prompt offered, and a misheard word may become the one it sounds like."""
     import difflib
     s_toks = _LIGHT_TOKEN_RE.findall(src or "")
     o_toks = _LIGHT_TOKEN_RE.findall(out or "")
@@ -6441,7 +7394,8 @@ def _light_merge(src: str, out: str) -> str:
     s_core = [_light_core(t) for t in s_toks]
     o_core = [_light_core(t) for t in o_toks]
     sm = difflib.SequenceMatcher(None, s_core, o_core, autojunk=False)
-    if sm.ratio() < 0.5:
+    if sm.ratio() < 0.5 and not (len(s_core) == len(o_core) and all(
+            map(_light_word_ok, s_core, o_core))):       # "Your to late" is two slips
         return src               # an answer or a rewrite, not an edit of this text
 
     # Each kept token: [text, came-from-the-model?, the source token it spells].
@@ -6456,16 +7410,19 @@ def _light_merge(src: str, out: str) -> str:
         if tag == "replace" and i2 - i1 == j2 - j1:
             for k in range(i2 - i1):
                 s_tok, o_tok = s_toks[i1 + k], o_toks[j1 + k]
-                if _light_word_ok(s_core[i1 + k], o_core[j1 + k], s_tok, o_tok,
-                                  s_core[i1 + k - 1] if i1 + k else ""):
+                if (_light_word_ok(s_core[i1 + k], o_core[j1 + k], s_tok, o_tok,
+                                   s_core[i1 + k - 1] if i1 + k else "")
+                        or known is not None
+                        and _misheard(s_core[i1 + k], o_core[j1 + k], known)):
                     res.append([_light_keep_marks(s_tok, o_tok), True, s_tok])
                 else:
                     edges.append(len(res))
                     res.append([s_tok, False, s_tok])
                     edges.append(len(res))
             continue
-        if tag == "replace" and _light_respaced_ok(s_toks[i1:i2], s_core[i1:i2],
-                                                   o_toks[j1:j2], o_core[j1:j2]):
+        if tag == "replace" and (
+                _light_respaced_ok(s_toks[i1:i2], s_core[i1:i2], o_toks[j1:j2], o_core[j1:j2])
+                or known is not None and _one_word(s_core[i1:i2], o_core[j1:j2], known)):
             joined = [[t, True, None] for t in o_toks[j1:j2]]    # alot -> a lot
             s_trail = _light_parts(s_toks[i2 - 1])[2]
             lead, body, trail = _light_parts(joined[-1][0])
@@ -6489,6 +7446,24 @@ def _light_merge(src: str, out: str) -> str:
                 res.append([s_toks[k], False, s_toks[k]])
         edges.append(len(res))
 
+    # What follows is for a model that wrote freely (on Windows, and in other languages);
+    # one that was kept to your words (_proofread) leaves none of it to do.
+    # Grammar has to fit YOUR sentence. Where words went back to yours, three agreements
+    # changed in one are the model's own version of it, and an "-ing" belongs to its
+    # wording ("never retrying"). ("He want, he don't, they was" are three slips.)
+    start = 0
+    for end, (text, _model, said) in enumerate(res):
+        if end + 1 < len(res) and not re.search(r"[.?!\n]\W*$", said or text):
+            continue
+        own = [p for p in range(start, end + 1) if res[p][1] and res[p][2] is not None
+               and _light_is_grammar(_light_core(res[p][2]), _light_core(res[p][0]))]
+        reworded = any(start < e <= end for e in edges)
+        for p in own:
+            if reworded and (len(own) > 2 or _light_core(res[p][0]).endswith("ing")
+                             != _light_core(res[p][2]).endswith("ing")):
+                res[p] = [res[p][2], False, res[p][2]]
+        start = end + 1
+
     # Where a refused edit meets the model's text, the model's punctuation and
     # casing at that seam were made for words that are no longer there ("store.
     # Then" around a dropped "and"): use yours on both sides of the seam.
@@ -6498,6 +7473,8 @@ def _light_merge(src: str, out: str) -> str:
             if left[1] and left[2] is not None:
                 lead, body, _trail = _light_parts(left[0])
                 left[0] = lead + body + _light_parts(left[2])[2]
+                if body.lower() in ("a", "an"):
+                    left[0] = left[2]        # it was made for the model's next word
         if 0 <= p < len(res):
             right = res[p]
             if right[1] and right[2] is not None:
@@ -6508,10 +7485,184 @@ def _light_merge(src: str, out: str) -> str:
                         and body[0].lower() == s_body[0].lower()
                         and not prev.rstrip().endswith((".", "?", "!"))):
                     right[0] = lead + s_body[0] + body[1:] + trail
+    # A sentence that still starts where yours did keeps its capital: the model may
+    # have run the two together in a wording that was refused ("4 times. wait 2").
+    for left, right in zip(res, res[1:]):
+        if right[2] is not None and re.search(r"[.?!][\"')\]]*$", left[0]):
+            lead, body, trail = _light_parts(right[0])
+            s_body = _light_parts(right[2])[1]
+            if s_body[:1].isupper() and body[:1].lower() == s_body[0].lower():
+                right[0] = lead + s_body[0] + body[1:] + trail
     merged = _light_join([t for t, _m, _s in res])
     merged = _preserve_source_terminal_punctuation(src, merged)
     # The word rules above already refuse these; this is the backstop.
-    return merged if _facts_ok(src, merged)[0] else src
+    return merged if _facts_ok(src, merged, known or ())[0] else src
+
+
+def _letters(s: str) -> str:
+    """The letters and digits of a piece of text, as _light_core compares them."""
+    return re.sub(r"[\W_]+", "", _fold(s))
+
+
+def _may_become(said: str, begin: str, after: str, known=None) -> bool:
+    """The model begins to write `begin` where you said `said`, and then `after` (letters
+    only). Can an edit come of it that _light_merge keeps?"""
+    if (said + after).startswith(begin):
+        return True                          # "dont" -> "don't", "alot" -> "a lot"
+    if any(w.startswith(begin) for g in _LIGHT_SWAPS.get(said, ())
+           for w in _LIGHT_SWAP_GROUPS[g].split()):
+        return True                          # "your" -> "you", and then "'re"
+    if said in _STYLE_STOPWORDS or begin in _STYLE_STOPWORDS:
+        return (said == "no" and "know".startswith(begin)
+                or known is not None and _misheard(said, begin, known))         # "of" -> "off"
+    if _light_word_ok(said, begin) or any(w.startswith(begin) for w in _light_inflections(said)):
+        return True                          # "carry" -> "carries", and back
+    if known is None:
+        return False
+    if len(begin) > 3 and _is_ordinary_english(begin):
+        return _misheard(said, begin, known)       # a whole word: this is it, or it isn't
+    alike = begin[:1] == said[:1] or _phonetic_match(begin[:2], said[:2])
+    return alike and (len(said) > 6 or _is_ordinary_english(said)
+                      or any(w.startswith(begin) for w in known))
+
+
+# In front of these a comma stands for itself. Others come in pairs ("that is, however, not")
+# or make another word of the next one ("yes, you're", "me, too").
+_LINKS = frozenset("and but so or because".split())
+
+
+class _Proof:
+    """A dictation in front of the model, token by token, and what may be done to it (see
+    _LocalRepairer._proofread). `says` is the text of each token; the last is the end."""
+
+    def __init__(self, says: "list[str]", known=None):
+        self.says, self.known = says, known
+        self.word = []           # where the word starts that token i is part of
+        for i, t in enumerate(says):
+            new = not i or not t or t[:1].isspace() or "\n" in says[i - 1]
+            self.word.append(i if new else self.word[-1])
+
+    def begins(self, i: int) -> bool:
+        """Is token i the start of a word, a mark, or the end?"""
+        return self.word[i] == i or not _letters(self.says[i])
+
+    def next_begin(self, i: int) -> int:
+        return next(j for j in range(i + 1, len(self.says)) if self.begins(j))
+
+    def _next_word(self, i: int) -> int:
+        return next((j for j in range(i + 1, len(self.says)) if self.word[j] == j),
+                    len(self.says) - 1)
+
+    def _between(self, i: int, j: int) -> str:
+        return _letters("".join(self.says[max(0, i):j]))
+
+    def _around(self, p: int) -> "tuple[str, str, str]":
+        """The word token p is part of, how much of it stands before p, and the next word."""
+        end = self._next_word(p)
+        return (self._between(self.word[p], end), self._between(self.word[p], p),
+                self._between(end, self._next_word(end)) if self.says[end] else "")
+
+    def choose(self, p: int, new: str, again: "int | None" = None) -> "int | None":
+        """The model wants to write `new` where you have token p; `again` is where the same
+        token comes in your own text soon after. None: yours stays. Else it may be a repair,
+        and this is the token at which your text should go on behind it."""
+        have = self.says[p]
+        if not have or not new or "?" in have or "\n" in have + new:
+            return None
+        a, b, starts = _letters(new), _letters(have), self.word[p] == p
+        if not a:                            # a mark (but no comma in front of a dash)
+            if p and (new in (".", "?", "!", "'", "\u2019") or new == "," and starts and b):
+                return p if b else p + 1
+            return p + 1 if have + new == " :" else None         # "at 3 30" -> "at 3:30"
+        apart = new[:1].isspace()
+        if not b:                            # it leaves your mark out
+            return None if not apart else self.next_begin(p) if again is None else again + 1
+        if a == b and (apart == have[:1].isspace() or new[:1] == "-"):
+            # A capital, a hyphen, an apostrophe are fine. An accent ("Velasquez") is another
+            # spelling, and a quote or a bracket stuck to your word isn't yours.
+            return p + 1 if new.lower() == have.lower() or new[0] in "-'\u2019" else None
+        said, typed, after = self._around(p)
+        if apart < have[:1].isspace():       # the model goes on with the word before
+            return None
+        if (_light_word_ok(said, typed) if apart and not starts     # yours ends sooner for it
+                else _may_become(said, typed + a, after, self.known)):
+            return self.next_begin(p)
+        if again is not None and starts:     # it leaves out what stands between: a stutter?
+            run, n = self._between(p, again), again - p
+            if run in (self._between(p - n, p), self._between(again, again + n)) \
+                    or said in _LIGHT_FILLERS:
+                return again + 1
+        return None
+
+    def may_grow(self, p: int, new: str) -> bool:
+        """The model went on to write `new` at token p. Can it still become a repair?"""
+        said, typed, after = self._around(p)
+        if " " in new.strip():               # more than a word: only yours, spaced otherwise
+            return (said + after).startswith(typed + _letters(new))
+        return _may_become(said, typed + _letters(new), after, self.known)
+
+    def is_link(self, p: int) -> bool:
+        """Is the word at p one that joins two parts of a sentence?"""
+        return self._between(p, self._next_word(p)) in _LINKS
+
+    def fits(self, new: str, more: str, on: int) -> bool:
+        """The model wrote `new` and goes on with `more`; yours goes on at token `on`. "Have"
+        and "an" are only right in front of the word they were written for: it wants "could
+        have asked" where you said "could of course ask". The others don't mind."""
+        return (_letters(new) not in ("a", "an", "have") or more == self.says[on]
+                or _light_word_ok(self._around(on)[0], _letters(more)))
+
+    def is_repair(self, p: int, new: str, on: int) -> bool:
+        """Would _light_merge keep `new` in place of the tokens from p to `on`, in their
+        sentence?"""
+        def ends(i):
+            return re.search(r"[.?!\n]\W*$", self.says[i])
+        lo, hi = p, on
+        while lo and p - lo < 40 and not (self.word[lo] == lo and ends(lo - 1)):
+            lo -= 1
+        while self.says[hi] and (self.word[hi] != hi or hi - on < 12 and not ends(hi - 1)):
+            hi += 1
+        lo = self.word[lo]
+        before, after = "".join(self.says[lo:p]), "".join(self.says[on:hi])
+        wanted = (before + new + after).strip()
+        return _light_merge((before + "".join(self.says[p:on]) + after).strip(),
+                            wanted, self.known) == wanted
+
+
+# Shown much more than this at once, the model stops proofreading and starts to
+# summarize: of 104 test texts over 60 words it reworded 75 so far that the guard
+# threw everything away, its good repairs too, after most of a second. So a longer
+# text goes to it a few sentences at a time. (In pieces of 15 words and more it
+# repaired twice as many planted mishearings as in one go.) Kept to your words
+# (_proofread) it can't summarize any more, but a piece that is finished while you are
+# still talking need not be looked at again.
+_WHOLE_WORDS = 40
+_PIECE_WORDS = 15
+
+
+def _in_pieces(text: str) -> "list[str]":
+    """A text of over _WHOLE_WORDS words as runs of whole sentences. One with lines
+    of its own stays whole, and so does one that would not add up again."""
+    left = len(text.split())
+    if left <= _WHOLE_WORDS or "\n" in text:
+        return [text]
+    pieces: list = [[]]
+    words = 0
+    for sentence in _split_sentences(text):
+        if words >= _PIECE_WORDS and left > _PIECE_WORDS // 2:
+            pieces.append([])
+            words = 0
+        pieces[-1].append(sentence)
+        n = len(sentence.split())
+        words, left = words + n, left - n
+    pieces = [" ".join(p) for p in pieces]
+    return pieces if " ".join(pieces) == text else [text]
+
+
+def _repair_prompt(context: "dict | None", lines: bool = False) -> list[dict]:
+    """All the model reads before your words: the rules, your spellings, the examples."""
+    return ([{"role": "system", "content": _LOCAL_REPAIR_SYSTEM + _context_blocks(context)}]
+            + _LOCAL_REPAIR_SHOTS + (_LOCAL_REPAIR_LINE_SHOTS if lines else []))
 
 
 def local_repair(text: str, cfg: dict, context: dict | None = None,
@@ -6524,22 +7675,48 @@ def local_repair(text: str, cfg: dict, context: dict | None = None,
     max_chars = int(cfg.get("local_repair_max_input_chars", 2000))
     if len(text) > max_chars:
         return text   # too long: skip the model, keep worst-case latency bounded
+    pieces = _in_pieces(text)
+    if len(pieces) > 1 and not _is_english(cfg):
+        # In one go Full's rewording of a long text was nearly always refused, and Light's
+        # version typed. A piece at a time it would pass; its safe edits are all we want.
+        cfg = {**cfg, "local_repair_strength": "light"}
+    repaired = []
+    for n, piece in enumerate(pieces, 1):
+        # More was said behind it, so it is worth finishing even if you talk on by now.
+        _AHEAD.settled = n < len(pieces)
+        repaired.append(_repair_piece(piece, cfg, context, gpu_lock))
+    return " ".join(repaired)
+
+
+def _is_english(cfg: dict) -> bool:
+    """The rules for which words may change are made for English. In another language the
+    model's repair is typed as a whole or not at all (_repair_output_ok)."""
+    return str(cfg.get("language", "en") or "en").lower().startswith("en")
+
+
+def _repair_piece(text: str, cfg: dict, context: dict | None, gpu_lock) -> str:
+    """local_repair for a text the model takes in one go."""
     repo_id = cfg.get("local_repair_model",
                       DEFAULT_CONFIG["local_repair_model"])
     temp = float(cfg.get("local_repair_temperature", 0.0))
     max_tokens = min(1024, len(text) // 2 + 96)
+    full = cfg.get("local_repair_strength", "full") != "light"
+    # The spellings the prompt offers: the only names a misheard one may become. (Those on
+    # the screen are read when the clip is done. To ask with them would be a new question.)
+    known = list(distinctive_terms(max_terms=60))
+    known += [ex.get("correct", "") for ex in _relevant_correction_examples(context)]
+    words = frozenset(_letters(w) for t in known for w in str(t).split()) if full else None
+    known += (context or {}).get("terms") or ()
 
     def _run_repair() -> str:
         # Construction can download/load and warm an MLX model, so it belongs
         # under the same GPU lock as generation—not just the final generate call.
         rep = _get_local_repairer(repo_id)
-        system = _LOCAL_REPAIR_SYSTEM + _context_blocks(context)
-        messages = ([{"role": "system", "content": system}]
-                    + _LOCAL_REPAIR_SHOTS
-                    + (_LOCAL_REPAIR_LINE_SHOTS if "\n" in text else [])
-                    + [{"role": "user", "content": text}])
+        messages = _repair_prompt(context, "\n" in text) + [{"role": "user", "content": text}]
         # (The Windows engine, llama-server, has no draft.)
         extra = {"draft": text} if getattr(rep, "takes_draft", False) else {}
+        if extra and _is_english(cfg):
+            extra["keep"] = (words,)
         return rep.generate_chat(messages, max_tokens=max_tokens, temp=temp, **extra)
 
     if gpu_lock is not None:
@@ -6559,14 +7736,13 @@ def local_repair(text: str, cfg: dict, context: dict | None = None,
     if "\n" not in text:
         out = re.sub(r"\s*\n\s*", " ", out)
     light = _in_same_layout(text, _light_merge(text, out)) or text
+    if not full:
+        return light
+    if _is_english(cfg):
+        out = _light_merge(text, out, words)       # your words, and those that were misheard
     out = _in_same_layout(text, out)
     # The lines are the point: a repair that broke them gives only its safe edits.
-    if out is None or cfg.get("local_repair_strength", "full") == "light":
-        return light
-    # The spellings the prompt offered: the only names a misheard one may become.
-    known = list(distinctive_terms(max_terms=60)) + list((context or {}).get("terms") or ())
-    known += [ex.get("correct", "") for ex in _relevant_correction_examples(context)]
-    if not _repair_output_ok(text, out, known):
+    if out is None or not _repair_output_ok(text, out, known):
         return light             # its commas and sound-alikes are still good
     # A quote the model glued onto a number you said ("room 4' b") is not yours.
     return re.sub(r"(?<=\d)['’](?=\s|$)", lambda m: m.group(0)
@@ -6954,6 +8130,37 @@ def _facts_ok(src: str, out: str, known_terms=()) -> "tuple[bool, str]":
     return True, "ok"
 
 
+# Small words and hedges. Where Full types the model's repair as a whole (any language but
+# English), these may go: "could maybe go" -> "could go".
+_MAY_GO = _STYLE_STOPWORDS | frozenset("maybe perhaps kinda basically literally".split())
+
+
+def _lost_content(src: str, out: str, known_terms=()) -> bool:
+    """Is something you said gone, or something there that you didn't say? A repair may
+    smooth the small words and the endings, but a word of substance may only become one
+    that looks or sounds like it: that is what a mishearing is. Seen from this model:
+    "Lunch is on us" -> "Dinner is on us", and half a sentence left out."""
+    import difflib
+    a, b = _plain_words(src), _plain_words(out)
+    known = {w for t in known_terms or () for w in _plain_words(str(t))}
+
+    def alike(x, y):
+        return x[:4] == y[:4] or _lev_sim(x, y) >= 0.6 or _phonetic_match(x, y)
+
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        gone, come = a[i1:i2], b[j1:j2]
+        if tag == "equal" or _lev_sim("".join(gone), "".join(come)) >= 0.7:
+            continue                     # "super base" -> "Supabase"
+        lost = [w for w in gone if len(w) > 2 and w not in _MAY_GO
+                and (len(w) > 3 or w not in _COMMON_WORDS) and not _light_meaning_word(w)]
+        new = [w for w in come if w not in _STYLE_STOPWORDS and w not in known
+               and not w.isdigit() and not _light_meaning_word(w)]
+        if any(not any(alike(w, o) for o in come) for w in lost) \
+                or any(not any(alike(w, o) for o in gone) for w in new):
+            return True
+    return False
+
+
 def _style_output_ok(src: str, out: str, style: str,
                      known_terms=()) -> "tuple[bool, str]":
     """(accept?, reason). Is `out` a faithful rewrite of the dictation `src`?
@@ -7326,7 +8533,7 @@ def clean(text: str, cfg: dict, context: dict | None = None,
         # model then does exactly ONE job, word repair, and the less there is to
         # change the faster it is.
         try:
-            laid = local_repair(laid, cfg, context, gpu_lock=gpu_lock)
+            laid = local_repair(laid, {**cfg, "language": lang}, context, gpu_lock=gpu_lock)
             if smart and lines and "\n" not in laid:
                 # "You need too things. One, ..." is a list once it says "two things".
                 laid = _lay_out(laid, mail=mail)
@@ -7519,10 +8726,19 @@ def _ax_trusted() -> bool:
     NOTE (macOS gotcha): AXIsProcessTrusted() is cached per-process at first
     call, so granting Accessibility to an already-running Terminal will NOT take
     effect until that Terminal is fully quit (Cmd-Q) and relaunched.
+
+    Since macOS 27.3 it also says yes to an app you trust with chosen apps only,
+    yet drops every key that app sends, without an error: the paste would look
+    done and the words would be gone. So there the right to send keys counts too.
     """
     try:
         from ApplicationServices import AXIsProcessTrusted
-        return bool(AXIsProcessTrusted())
+        if not AXIsProcessTrusted():
+            return False
+        if _macos_version() < (27, 3):
+            return True
+        from Quartz import CGPreflightPostEventAccess
+        return bool(CGPreflightPostEventAccess())
     except Exception:  # noqa: BLE001  if we can't tell, assume trusted and try
         return True
 
@@ -7778,6 +8994,10 @@ _UNDO_LEAD_IN = (r"(?:(?:actually|oh|no|wait|ok|okay|um|uh|hmm|sorry|well|you kn
 # Straight after a comma or dash only these are unmistakable. "Delete that" is an
 # ordinary clause there: "if the build fails, undo that".
 _UNDO_MID_SENTENCE_RE = re.compile(r"never\s*mind|scratch that|olv[ií]dalo", re.IGNORECASE)
+# "The header looks wrong. Undo that." is an order to whoever reads it. To take your own
+# words back with "undo/delete/cancel/forget that" you say so: "No wait, delete that".
+_UNDO_REGRET_RE = re.compile(r"\b(?:actually|oh|no|wait|hmm|sorry|well|you know what|ay|bueno|"
+                             r"perd[oó]n|espera|mejor|oye|eh)\b", re.IGNORECASE)
 
 
 def apply_undo(text: str, cfg: dict):
@@ -7809,13 +9029,15 @@ def apply_undo(text: str, cfg: dict):
         + r")(?!\w)(?=\s*(?:$|[,.!?;:…—–]))",
         re.IGNORECASE,
     )
+    if rx.search(text) and not re.search(r"\w", rx.sub("", text)):
+        return "", 1                     # "Never mind, delete that.", "Undo that. Undo that."
     # Softened and followed by more, the command takes back only itself: "Sorry,
     # never mind, I found it" must not reach for the dictation before this one.
     opening = re.match(r"\s*¡?" + _UNDO_LEAD_IN, text, re.IGNORECASE)
     softened = bool(opening and re.search(r"\w", opening.group()))
     commands = [m for m in rx.finditer(text)
-                if m["sep"] not in tuple(",;:—–")
-                or _UNDO_MID_SENTENCE_RE.search(m["phrase"])]
+                if _UNDO_MID_SENTENCE_RE.search(m["phrase"])
+                or m["sep"] not in tuple(",;:—–") and _UNDO_REGRET_RE.search(m.group())]
     if not commands:
         return text, 0
     kept = ""
@@ -8008,9 +9230,12 @@ def play(sound: str, cfg: dict, volume: float = 1.0) -> None:
         return
     path = f"/System/Library/Sounds/{sound}.aiff"
     try:
+        # close_fds=False lets Python start it without copying this process, which
+        # holds up every other thread for 2-3 ms. Nothing leaks: the files Python
+        # opens are never inherited.
         proc = subprocess.Popen(
             [AFPLAY, "-v", str(volume), path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=False,
         )
         # Popen objects are not reaped automatically.  Keeping one tiny waiter per
         # short system sound prevents defunct afplay children accumulating for the
@@ -8651,6 +9876,8 @@ def _set_default_style(app, style: str) -> None:
     if ctrl is not None and ctrl._tab == "Writing":
         ctrl._refresh()                  # it may be open, showing the old style
     if saved and style == "verbatim":
+        if ctrl is not None and ctrl._cleanup_state:
+            ctrl._prepare_cleanup_model()    # a failed download may not matter now
         return
     # Fetching the model (with its progress and Retry) and explaining a config
     # file that can't be saved both belong to Settings; have it do them.
@@ -9123,6 +10350,13 @@ def _example_around(text: str, word: str, limit: int = 300) -> str:
     return text[a:b].strip()
 
 
+def _searched(field) -> str:
+    """What a search field asks for. Dictated into it, "lunch" arrives as " Lunch.":
+    the full stop is ours, and nothing would be found with it."""
+    text = str(field.stringValue() or "").strip()
+    return text.rstrip(".,!?") or text
+
+
 _TEACH_CTRL_CLASS = None
 
 
@@ -9395,6 +10629,12 @@ def _teach_controller_class():
         # -- opening --------------------------------------------------------
         @objc.python_method
         def show(self, sentence="", app="", edit=None, on_done=None):
+            if (self._win.isVisible() and not self._form.isHidden()
+                    and self._edit is None and not sentence and not edit):
+                # Asked for again: keep what is typed so far.
+                self._on_done = on_done or self._on_done
+                self._bring_forward()
+                return
             self._stop_timer()
             saved = load_corrections()
             edit = str(edit) if edit else None
@@ -9737,7 +10977,8 @@ def _transcribe_controller_class():
     # .opus, and WMA are NOT readable by AudioFile — advertising them turns the
     # drop zone into a guaranteed decode failure.
     AUDIO_TYPES = ["wav", "aiff", "aif", "aifc", "caf", "m4a", "m4b", "mp3", "mp4",
-                   "aac", "flac", "mov", "amr", "3gp"]
+                   "aac", "flac", "mov", "amr", "3gp",
+                   "qta"]      # QuickTime Audio: what Voice Memos records in lately
 
     VERTICAL, HORIZONTAL = 1, 0
     CENTER_X, CENTER_Y = 9, 10          # NSLayoutAttribute
@@ -9940,7 +11181,8 @@ def _transcribe_controller_class():
             self._busy = False
             self._cancel = threading.Event()   # replaced per run; set = stop
             self._tmp_dir = None      # where a dropped file promise was received
-            self._promise_reader = None
+            self._receiving = False   # a dropped promise hasn't arrived yet
+            self._promises = {}       # its folder -> what has to live until it does
             self._build()
             return self
 
@@ -10222,7 +11464,7 @@ def _transcribe_controller_class():
                 return False
             cancel = threading.Event()
             self._cancel = cancel
-            self._busy = True
+            self._busy = self._receiving = True
             self._reset_empty_copy()
             self._set_loading("Receiving the recording…")
             self._show_state("loading")
@@ -10238,20 +11480,22 @@ def _transcribe_controller_class():
                     why = str(e)
 
                 def _main():
-                    self._promise_reader = None
-                    self._busy = False
+                    self._promises.pop(dest, None)
+                    if cancel.is_set():      # too late: the window has moved on
+                        shutil.rmtree(dest, ignore_errors=True)
+                        return
+                    self._busy = self._receiving = False
                     ok_type = bool(path) and os.path.splitext(path)[1].lstrip(
                         ".").lower() in AUDIO_TYPES
-                    if cancel.is_set() or not ok_type:
+                    if not ok_type:
                         shutil.rmtree(dest, ignore_errors=True)
                         self._show_state("empty")
                         if why:
                             print(f"[flow] transcribe: not received: {why}",
                                   flush=True)
-                        if not cancel.is_set():
-                            self._flash_error(
-                                self._NOT_RECEIVED if why or not path else
-                                "That isn’t an audio file früt Flow can read.")
+                        self._flash_error(
+                            self._NOT_RECEIVED if why or not path else
+                            "That isn’t an audio file früt Flow can read.")
                         return
                     self._tmp_dir = dest
                     self._begin(path)
@@ -10259,14 +11503,14 @@ def _transcribe_controller_class():
 
             # PyObjC does not retain the block past the call: keep it alive
             # until the file arrives.
-            self._promise_reader = _reader
-            self._promise_queue = NSOperationQueue.alloc().init()
+            queue_ = NSOperationQueue.alloc().init()
+            self._promises[dest] = (_reader, queue_)
             try:
                 receiver.receivePromisedFilesAtDestination_options_operationQueue_reader_(
-                    NSURL.fileURLWithPath_(dest), {}, self._promise_queue, _reader)
+                    NSURL.fileURLWithPath_(dest), {}, queue_, _reader)
             except Exception as e:  # noqa: BLE001
-                self._promise_reader = None
-                self._busy = False
+                self._promises.pop(dest, None)
+                self._busy = self._receiving = False
                 shutil.rmtree(dest, ignore_errors=True)
                 self._show_state("empty")
                 print(f"[flow] transcribe: not received: {e}", flush=True)
@@ -10426,8 +11670,8 @@ def _transcribe_controller_class():
         def windowWillClose_(self, note):
             # Closing the window is how most people say "stop": nothing is
             # left on screen to show the result, so don't keep the GPU busy.
-            if self._busy:
-                self._cancel.set()
+            # Reopened before the part in progress ends, it says "Cancelling…".
+            self.cancelTranscribe_(None)
             NSOperationQueue.mainQueue().addOperationWithBlock_(
                 lambda: _sync_activation_policy())
 
@@ -10436,6 +11680,10 @@ def _transcribe_controller_class():
             if not self._busy:
                 return
             self._cancel.set()
+            if self._receiving:         # nothing of ours is running to wait for
+                self._busy = self._receiving = False
+                self._show_state("empty")
+                return
             self._loading_title.setStringValue_("Cancelling…")
             self._loading_sub.setStringValue_(
                 "Stopping after the part in progress.")
@@ -11018,7 +12266,8 @@ def _history_controller_class():
             for t in (self._filter_timer, self._copied_timer):
                 if t is not None:
                     t.invalidate()
-            self._filter_timer = self._copied_timer = self._copied = None
+            self._filter_timer = self._copied_timer = None
+            self._show_copied(None)      # or that row still has its checkmark next time
             # Defer one runloop turn so the closing window is no longer counted as
             # visible, then revert to Accessory ONLY if no other window remains.
             NSOperationQueue.mainQueue().addOperationWithBlock_(
@@ -11086,7 +12335,7 @@ def _history_controller_class():
         def _wanted_rows(self):
             """[(key, kind, payload)] for the current search. A key says which
             dictation a row is: its position changes under it."""
-            q = str(self._search.stringValue() or "").strip().lower()
+            q = _searched(self._search).lower()
             # Only what the row SHOWS: matching the hidden as-spoken words listed
             # rows with no visible trace of the search term.
             items = [e for e in self._all if not q or q in e["text"].lower()
@@ -11707,6 +12956,7 @@ def _hud_controller_class():
             self._held = None               # a notice waiting for a recording to end
             self._hands_free = False
             self._still = False             # Reduce Motion
+            self._unseen = False            # checkVisible_ has missed the pill once
             self._veteran = False           # past the first dictations: no more hint
             self._t0 = 0.0
             return self
@@ -11968,6 +13218,7 @@ def _hud_controller_class():
             self._panel.orderFrontRegardless()
             # A moment later, ask the window server whether any of it is
             # actually on screen (see checkVisible_).
+            self._unseen = False
             self._later("checkVisible:", 0.4)
 
         @objc.python_method
@@ -11989,7 +13240,15 @@ def _hud_controller_class():
             try:
                 if self._state == "hidden" or self._panel is None:
                     return
-                if self._panel.occlusionState() & _OCC_VISIBLE:
+                p = self._panel
+                if p.occlusionState() & _OCC_VISIBLE:
+                    return
+                if p.isVisible() and p.isOnActiveSpace() and not self._unseen:
+                    # Perhaps only late: after an hour's pause macOS once took 0.4 s
+                    # to draw it. Ordering it out would fade away a pill that has
+                    # just come up, so look a second time first.
+                    self._unseen = True
+                    self._later("checkVisible:", 0.4)
                     return
                 print(f"[flow] HUD not visible after showing it: "
                       f"{self._visibility_report()}", flush=True)
@@ -11998,7 +13257,6 @@ def _hud_controller_class():
                 # Space, including full-screen ones, then order it out and in
                 # again: re-raising a window the server already placed on the
                 # wrong Space leaves it there.
-                p = self._panel
                 p.setCollectionBehavior_(int(p.collectionBehavior())
                                          | _CB_ALL | _CB_STATIONARY | _CB_FSAUX)
                 p.orderOut_(None)
@@ -12474,7 +13732,7 @@ def _settings_controller_class():
         ("basic", "Basic", "Removes “um” and “uh”, and types the punctuation "
                            "you say."),
         ("light", "Light", "Fixes grammar and punctuation, and keeps your wording."),
-        ("full", "Full", "Also smooths phrasing, so it may reword now and then."),
+        ("full", "Full", "Also fixes words that were misheard."),
     )
     STYLES = tuple((s, _MAC_STYLE_LABELS[s], what) for s, what in (
         ("verbatim", "No rewriting. Only the clean up above applies."),
@@ -12556,8 +13814,8 @@ def _settings_controller_class():
             ("Light", "also fixes grammar, punctuation and sound-alikes such as "
                       "their and there. It never adds, drops or swaps any other "
                       "word."),
-            ("Full", "lets the writing model correct more freely, so it rewords "
-                     "a phrase now and then."),
+            ("Full", "also fixes a word that was misheard, when the sentence makes "
+                     "clear which one you said."),
             "Light and Full use a small writing model that runs on this Mac. It "
             "is downloaded once, about 0.9 GB.")),
         "style": ("Writing style", (
@@ -12667,7 +13925,8 @@ def _settings_controller_class():
             if self.selectedRow() >= 0 and key in ("\r", "\x03"):
                 self.delegate().editWord_(None)
             elif self.selectedRow() >= 0 and key in ("\x7f", "\uf728"):
-                self.delegate().deleteWord_(None)
+                if not event.isARepeat():    # ⌫ held down must not empty the list
+                    self.delegate().deleteWord_(None)
             else:
                 objc.super(_WordTable, self).keyDown_(event)
 
@@ -12770,7 +14029,6 @@ def _settings_controller_class():
             self._config_alert_shown = False   # settings file unreadable: told once
             self._touched = set()              # restart-bound keys changed here
             self._running = self._running_engine()
-            self._login_on = self._agent_loaded()
             self._held = {}                    # engine keys not in the file yet
             self._fetching = {}                # speech repo -> why it failed, or None
             self._cleanup_state = None         # (text, failed) while preparing
@@ -12842,6 +14100,9 @@ def _settings_controller_class():
                 return ("The settings folder can’t be written to.", False)
             except OSError as e:
                 return (f"It can’t be read ({e.strerror or e}).", False)
+            except UnicodeDecodeError:
+                return (f"{CONFIG_PATH.name} was saved in another text encoding than "
+                        "UTF-8.", True)
             try:
                 json.loads(raw)
             except ValueError as e:
@@ -13068,6 +14329,7 @@ def _settings_controller_class():
             self._forget_pane()
             self._doc.addSubview_(self._body)
             self._tab = name
+            self._outside_seen = self._outside()
             self._win.setTitle_(name)
             {"General": self._pane_general, "Writing": self._pane_writing,
              "Dictionary": self._pane_dictionary, "Privacy": self._pane_privacy,
@@ -13075,6 +14337,15 @@ def _settings_controller_class():
             self._place_banner()
             self._scroll_to(0.0)
             self._scroll.flashScrollers()        # says so when there is more below
+
+        @objc.python_method
+        def _outside(self):
+            """What the visible pane shows of things that change without it: does
+            früt Flow open at login, or how many dictations are saved."""
+            if self._tab == "General":
+                return (_login_item() if SELF_CONTAINED_APP is not None
+                        else self._agent_loaded())
+            return len(load_history()) if self._tab == "Privacy" else None
 
         @objc.python_method
         def _refresh(self):
@@ -13511,13 +14782,13 @@ def _settings_controller_class():
             card = self._card()
             if SELF_CONTAINED_APP is not None:
                 self._row(card, "Open at login", control=self._switch(
-                    None, _login_item(), apply_name="apply_login_item"))
+                    None, self._outside_seen, apply_name="apply_login_item"))
             else:
                 # A script install's login item is the installer's LaunchAgent, which
                 # this window only reflects: plain text, and the way to where macOS
                 # switches it.
                 self._row(card, "Open at login", control=self._group(
-                    self._value_label("On" if self._login_on else "Off"),
+                    self._value_label("On" if self._outside_seen else "Off"),
                     self._button("Login Items…", "openLoginItems:")), info="login")
             self._choice(card, "Appearance", THEMES,
                          self._cfg("appearance", "system"),
@@ -13670,7 +14941,7 @@ def _settings_controller_class():
                       info="history")
             # Destructive and rare: it lives here, behind a confirmation, rather
             # than as a bare button beside the History search field.
-            n = len(load_history())
+            n = self._outside_seen
             clear = self._button("Clear History…", "clearHistory:", destructive=True)
             clear.setEnabled_(n > 0)
             self._row(card, "Saved dictations",
@@ -13863,7 +15134,13 @@ def _settings_controller_class():
         @objc.python_method
         def _tick(self):
             """Once a second while the window is open."""
-            self._refresh_permissions()
+            # macOS takes 20-40 ms to answer for the permissions, and only the Privacy
+            # pane shows them. Elsewhere they matter only while the key doesn't work:
+            # then the banner says that a restart is due.
+            if self._tab == "Privacy" or not getattr(self._app, "_tap_ok", True):
+                self._refresh_permissions()
+            if (self._notice() is None) != (self._banner is None):
+                self._place_banner()     # the key came back without a restart, say
             row = self._banner_row
             if row is not None and self._banner_says[1] is None:
                 self._set_sub(row, self._notice()[1])
@@ -13936,6 +15213,8 @@ def _settings_controller_class():
             the log."""
             try:
                 if not needs_local_model(self._app.cfg):
+                    if self._cleanup_thread is None:     # what failed isn't needed now
+                        self._set_cleanup_state(None)
                     return
             except Exception:  # noqa: BLE001
                 return
@@ -13959,11 +15238,7 @@ def _settings_controller_class():
                 err = None
                 try:
                     if download:
-                        try:
-                            from mlx_lm.utils import _download as _fetch
-                        except Exception:  # noqa: BLE001
-                            from huggingface_hub import snapshot_download as _fetch
-                        _fetch(repo)
+                        _download_writing_model(repo)
                     if lock is not None:
                         with lock:
                             _get_local_repairer(repo)
@@ -13976,7 +15251,7 @@ def _settings_controller_class():
 
                 def _main():
                     self._cleanup_thread = self._cleanup_repo = None
-                    if err is None:
+                    if err is None or not needs_local_model(self._app.cfg):
                         self._set_cleanup_state(None)
                         self._request_preload()
                         return
@@ -14183,7 +15458,7 @@ def _settings_controller_class():
                 return
             self._words_seen = self._words_stamp()
             rows = self._correction_rows()
-            query = str(self._word_search.stringValue()).strip().casefold()
+            query = _searched(self._word_search).casefold()
             self._words = [r for r in rows if query in r["heard"].casefold()
                            or query in r["correct"].casefold()]
             self._word_search.setHidden_(len(rows) < SEARCH_FROM and not query)
@@ -14213,7 +15488,10 @@ def _settings_controller_class():
             return stamp
 
         def windowDidBecomeKey_(self, _note):
-            """A word may have been taught from the menu or History meanwhile."""
+            """Something may have been dictated, a word taught, or the login item
+            switched off meanwhile."""
+            if self._outside() != self._outside_seen:
+                self._refresh()
             table = self._word_table
             if table is None or self._words_stamp() == self._words_seen:
                 return
@@ -14419,11 +15697,7 @@ def _settings_controller_class():
 
         @objc.python_method
         def _ax_granted(self):
-            try:
-                from ApplicationServices import AXIsProcessTrusted
-                return bool(AXIsProcessTrusted())
-            except Exception:  # noqa: BLE001
-                return None
+            return _ax_trusted()
 
         @objc.python_method
         def _input_granted(self):
@@ -14435,8 +15709,8 @@ def _settings_controller_class():
 
         @objc.python_method
         def _refresh_permissions(self):
-            """Runs once a second while the window is open, so a permission turned
-            on in System Settings shows here by itself."""
+            """Runs once a second while the Privacy pane is open, so a permission
+            turned on in System Settings shows here by itself."""
             state = (("mic", self._mic_granted()),
                      ("ax", self._ax_granted()),
                      ("input", self._input_granted()))
@@ -14524,6 +15798,8 @@ def _settings_controller_class():
         @objc.python_method
         def _open_at(self, pane):
             self._config_alert_shown = False   # warn again, once per opening
+            if self._cleanup_state and self._cleanup_state[1]:
+                self._prepare_cleanup_model()  # the model may be here by now
             if pane in PANE_NAMES and pane != self._tab:
                 self.show_pane(pane)
             else:
@@ -14654,6 +15930,8 @@ def _settings_controller_class():
             if keycode == 53:
                 self._end_hotkey_capture()
                 return
+            if pending == 63 and keycode not in _TYPING_VKS:
+                pending = None      # Fn-F5 is how a laptop types F5: that is one key
             if pending is not None or flags & SHORTCUT_FLAGS:
                 # ⌘W, ⌘Tab, ⌃C…: a shortcut, not a key pressed on its own.
                 self._cancel_hotkey_capture()
@@ -14848,13 +16126,13 @@ def _settings_controller_class():
             # Light/Full need the ~1 GB repair model. Start loading it NOW in
             # the background rather than inside the user's next dictation, where
             # it used to hold the GPU lock with the HUD stuck on "Transcribing".
-            if value == "local":
+            if value == "local" or self._cleanup_state:
                 self._prepare_cleanup_model()
 
         @objc.python_method
         def apply_style(self, value):
             self._save("style", value)
-            if value != "verbatim":
+            if value != "verbatim" or self._cleanup_state:
                 self._prepare_cleanup_model()
 
         @objc.python_method
@@ -14989,11 +16267,7 @@ def _onboarding_controller_class():
             return None
 
     def _ax_granted():
-        try:
-            from ApplicationServices import AXIsProcessTrusted
-            return bool(AXIsProcessTrusted())
-        except Exception:  # noqa: BLE001
-            return False
+        return _ax_trusted()
 
     def _input_granted():
         try:
@@ -16074,18 +17348,38 @@ class _GpuLock:
         self._lock.release()
 
 
+def _kernel_seconds() -> "float | None":
+    """CPU time macOS has spent on this process's behalf; None on Windows. A short
+    dictation adds 0.03-0.08 s. When a model's memory had been put away and has to
+    be brought back first, it is 0.4 s more for each model."""
+    try:
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_stime
+    except Exception:  # noqa: BLE001  a figure for the log, nothing more
+        return None
+
+
 class FlowApp:
     # Class-level defaults (tests build FlowApp without __init__).
     _app_mode = False
     _menu_target = None
     _menu_open = False           # our menu-bar menu is on screen
+    _tap = _lock_tap = None
+    _tap_listens = False         # the hotkey tap can't hold up keys (see _install_tap)
     _mic_stopping = False        # _end is inside recorder.stop() (guarded by _state_lock)
     _capture_target = None       # the app in front when the last capture ended
     _press_during_stop = False   # hold mode: the key went down again meanwhile
     _ran_to_cap = False          # the watchdog ended the last recording
+    _record_started = 0.0
+    _held_seconds = 0.0          # how long the last recording was open
+    _pasted_at = -math.inf       # when the last text went out (see _let_it_land)
     _pop_due = False             # the clip is on its way, its "Pop" still to come
     _cues_after_pop = ()
     _wedge_restart_started = False
+    _model_fetch = None          # the thread downloading the writing model
+    _ahead = None                # what a pass during a pause heard (see _work_ahead)
+    _kept = None                 # and what of it is settled: (the audio so far, _Kept)
+    _ahead_failed = False        # it raised once: not again until the next launch
     # Hold-mode release backstop: [capture generation, key seen down, misses].
     _release_watch = None
     _RELEASE_MIN_HELD_SECONDS = 0.5
@@ -16153,10 +17447,10 @@ class FlowApp:
         # queues it, instead of being silently dropped (the biggest way whole
         # dictations used to be lost). The worker serializes transcription + paste so
         # two clips never overlap.
-        self._work_q: queue.Queue = queue.Queue(maxsize=5)
+        self._work_q: queue.Queue = queue.Queue(maxsize=6)     # five, and a key-down token
         self._wake_warm_token = object()
         self._wake_warm_event = threading.Event()
-        self._idle_warm_token = object()        # key-down after a pause
+        self._idle_warm_token = object()        # key-down: see _request_idle_warmup
         self._repair_preload_token = object()   # Settings switched cleanup to "local"
         self._processing_started: float | None = None  # set while the worker runs
         self._proc_warned = False
@@ -16235,6 +17529,9 @@ class FlowApp:
         self._invalidate_popover()
         print(f"[flow] hotkey changed: {old} -> {name} "
               f"(vks={sorted(target_vks)}).", flush=True)
+        if self._tap is not None and self._tap_listens == self._swallows_hotkey():
+            # A regular key needs a tap that can swallow it, a modifier doesn't.
+            self._perform_wake_recovery("new kind of hotkey", runtime=False)
         return True
 
     def _invalidate_popover(self) -> None:
@@ -16392,6 +17689,7 @@ class FlowApp:
                   "in a moment (if it persists, check System Settings ▸ "
                   "Privacy ▸ Microphone or restart früt Flow).", flush=True)
             play("Basso", self.cfg)
+            self._reflect_pipeline_status()     # ` may have shown "Listening" already
             self.show_notice("nomic")
             self._refresh_audio_if_pending()
             return
@@ -16425,27 +17723,35 @@ class FlowApp:
         queued behind a busy worker. Without this, the status (and the HUD)
         stays on "Listening" with the mic off until the next dictation.
         """
+        # Under the lock to the end: two threads finishing at once must not post
+        # their answers in the wrong order.
         with self._state_lock:
-            busy = self._processing_started is not None
             stopping = self._mic_stopping
-        if self.recorder.recording and not stopping:
-            self._set_status("🔴", "● Listening…")
-        elif stopping:
-            self._set_status("⏳", "● Transcribing…")
-        elif busy or not self._work_q.empty():
-            self._set_status("⏳", "● Transcribing…")
-        else:
-            self._set_status("🎙️", "● Idle")
+            if self.recorder.recording and not stopping:
+                self._set_status("🔴", "● Listening…")
+            elif (stopping or self._processing_started is not None
+                    or self._clips_waiting()):
+                self._set_status("⏳", "● Transcribing…")
+            else:
+                self._set_status("🎙️", "● Idle")
+
+    def _clips_waiting(self) -> int:
+        """How many dictations are in the queue. A model warm-up waiting there (a key-down,
+        a wake, a new style) is none: nothing would take "Transcribing" down after it."""
+        with self._work_q.mutex:
+            return sum(isinstance(item, tuple) for item in self._work_q.queue)
 
     def _end(self, *, generation: int | None = None) -> None:
         with self._state_lock:
             # Authoritative single reset point for the hands-free latch: clear it
             # BEFORE the recording check so every _end() (even the no-op path) leaves
             # the lock off — a locked-but-not-recording state can never get stuck.
-            self._locked = False
+            # With a newer press already queued the latch is that one's, and its own
+            # end or failed begin clears it.
             if (generation is None
                     or generation == self._capture_generation):
                 self._capture_requested = False
+                self._locked = False
             if not self.recorder.recording:
                 idle = True
             else:
@@ -16465,6 +17771,8 @@ class FlowApp:
         with self._state_lock:
             self._mic_stopping = True
             self._press_during_stop = False
+            self._held_seconds = (time.monotonic() - self._record_started
+                                  if self._record_started else 0.0)
         self._set_status("⏳", "● Transcribing…")
         # stream.stop/close and the final NumPy concatenate can both be slow; keep
         # them off the state lock for the same event-tap responsiveness reason.
@@ -16500,12 +17808,16 @@ class FlowApp:
         is still held: record now. A stop that turned out slow or stuck keeps
         ignoring such a press (_mic_unavailable)."""
         with self._state_lock:
-            waited = (self._press_during_stop and self._key_down
-                      and not self._ran_to_cap)      # else a stuck key repeats forever
+            waited = (self._press_during_stop and (self._key_down or self._locked)
+                      and not self._ran_to_cap       # else a stuck key repeats forever
+                      and self._mic_unavailable() is None)
             self._press_during_stop = False
-        if waited and self._mic_unavailable() is None:
+            if not waited and not self._capture_requested:
+                self._locked = False      # ` was pressed for a press that won't record
+        if waited:
             self._request_capture(True)
-            if not self._key_down:
+            self._arm_lock_tap()
+            if not (self._key_down or self._locked):
                 # Released in between, when nothing was recording to be stopped.
                 self._request_capture(False)
 
@@ -16535,7 +17847,13 @@ class FlowApp:
 
     def _queue_clip(self, audio) -> None:
         if audio is None or len(audio) / SAMPLE_RATE < self.cfg["min_seconds"]:
-            print("[flow] (too short, ignored)")
+            if audio is None and self._held_seconds >= 0.5:
+                # restart.sh waits for a line that begins like this, or for "timing".
+                print("[flow] (too short: the microphone sent no audio at all)", flush=True)
+                self._queue_cue("Basso")
+                self.show_notice("silent")
+            else:
+                print("[flow] (too short, ignored)")
             self._reflect_pipeline_status()
             return
         # Hand the clip to the single transcription worker and return immediately —
@@ -16550,7 +17868,7 @@ class FlowApp:
             self._reflect_pipeline_status()
             return
         self._reflect_pipeline_status()
-        depth = self._work_q.qsize()
+        depth = self._clips_waiting()
         if depth > 1:
             print(f"[flow] queued — {depth} clips waiting to transcribe.")
             # Distinct cue so you know earlier text is still on its way.
@@ -16629,6 +17947,25 @@ class FlowApp:
             print(f"[flow] repair model preload failed ({e}); it will load on "
                   "first use instead.", flush=True)
 
+    def _fetch_writing_model(self, repo_id: str) -> None:
+        """Download the on-device model in the background, then have the worker load
+        it. Dictations made meanwhile get the basic cleanup. They used to wait for
+        all 0.9 GB with the GPU lock held, and the ones that no longer fitted in the
+        queue were dropped."""
+        if self._model_fetch is not None and self._model_fetch.is_alive():
+            return
+
+        def work():
+            try:
+                _download_writing_model(repo_id)
+            except Exception as e:  # noqa: BLE001  the next dictation asks again
+                print(f"[flow] couldn't download the writing model: {e}", flush=True)
+            if _hf_cached_snapshot(repo_id) is not None:
+                self.request_repair_preload()
+        self._model_fetch = threading.Thread(target=work, name="writing-model",
+                                             daemon=True)
+        self._model_fetch.start()
+
     def request_repair_preload(self) -> None:
         """Settings just switched cleanup to 'local': load the repair model in the
         background now, so the NEXT dictation does not sit on a ~1 GB download and
@@ -16654,6 +17991,7 @@ class FlowApp:
             if item is self._idle_warm_token:
                 try:
                     self._warm_idle_models()
+                    self._work_ahead()
                 finally:
                     self._work_q.task_done()
                 # While it waited here a clip may have ended, and taken the queue
@@ -16764,13 +18102,16 @@ class FlowApp:
         return math.inf if released is None else time.monotonic() - released
 
     def _request_idle_warmup(self) -> None:
-        """At key-down after a pause: have the worker bring the models back into
-        memory while you speak. macOS moves idle weights to the SSD, and reading
-        2 GB back used to happen after you had finished. Never blocks, and takes
-        no place in the queue from a clip: with anything waiting there, that
-        clip's own pass does the same job."""
-        if (self._gpu_idle_seconds() < self._WARM_AFTER_IDLE_SECONDS
-                or not self._work_q.empty() or not self._pageable_models()):
+        """At key-down: have the worker do ahead what would otherwise come after
+        you have finished. After a pause it brings the models back into memory
+        (macOS moves idle weights to the SSD, and they are 2 GB), and it reads the
+        cleanup prompt for the app in front. Never blocks, and takes no place in
+        the queue from a clip: with anything waiting there, that clip's own pass
+        does the same job. The worker then goes on to _work_ahead."""
+        models = self._pageable_models()
+        if not self._work_q.empty() or not (
+                self._can_work_ahead() or any(hasattr(m, "prime") for m in models)
+                or models and self._gpu_idle_seconds() >= self._WARM_AFTER_IDLE_SECONDS):
             return
         try:
             self._work_q.put_nowait(self._idle_warm_token)
@@ -16779,25 +18120,226 @@ class FlowApp:
 
     def _warm_idle_models(self) -> None:
         """Worker half of _request_idle_warmup. Stops as soon as the clip itself
-        is waiting: what is left is then paged in by the pass that needs it."""
+        is waiting: what is left is then done by the pass that needs it."""
         started = time.monotonic()
         try:
-            with self._transcribe_lock:
-                idle = self._gpu_idle_seconds()
-                if idle < self._WARM_AFTER_IDLE_SECONDS:
-                    return          # a file transcription or a wake got here first
+            lock = self._transcribe_lock
+            with lock:
+                idle, since = self._gpu_idle_seconds(), getattr(lock, "released_at", None)
+                models = self._pageable_models()
                 done = 0
-                for model in self._pageable_models():
-                    if not self._work_q.empty():
-                        break
-                    model.page_in()
-                    done += 1
-                _clear_mlx_cache()
-            print(f"[flow] {done} model(s) warmed after {idle:.0f} s idle "
-                  f"({time.monotonic() - started:.2f}s).", flush=True)
+                if idle >= self._WARM_AFTER_IDLE_SECONDS:
+                    for model in models:
+                        if not self._work_q.empty():
+                            break
+                        model.page_in()
+                        done += 1
+                read = self._prime_cleanup(models) if self._work_q.empty() else 0
+                if done or read:
+                    _clear_mlx_cache()
+            if since is not None and not (done or read):
+                lock.released_at = since        # nothing ran, so the pause goes on
+            if done:
+                print(f"[flow] {done} model(s) warmed after {idle:.0f} s idle "
+                      f"({time.monotonic() - started:.2f}s).", flush=True)
         except Exception as e:  # noqa: BLE001  the dictation itself still runs
             print(f"[flow] warming the models failed ({e}); the dictation loads "
                   "them itself.", flush=True)
+
+    def _prime_cleanup(self, models: list) -> int:
+        """Have the language model read its prompt for the app in front, as this
+        dictation will ask for it. Costs nothing when it did so last time."""
+        rep = next((m for m in models if hasattr(m, "prime")), None)
+        if rep is None:
+            return 0
+        app_name, bundle_id, _pid = _focused_app_info()
+        cfg, _prof = effective_config(self.cfg, app_name, bundle_id)
+        style = str(cfg.get("style", "verbatim") or "verbatim")
+        if style in _STYLE_FORMATS:
+            return rep.prime(_style_messages(style, "")[:-1], "style:" + style)
+        if cfg.get("cleanup") == "local":
+            return rep.prime(_repair_prompt({"app": app_name}))
+        return 0
+
+    def _can_work_ahead(self) -> bool:
+        return bool(self.cfg.get("work_in_pauses", True) and not self._ahead_failed
+                    and getattr(self.transcriber, "can_work_ahead", False)
+                    and callable(getattr(self.recorder, "blocks_so_far", None)))
+
+    _AHEAD_MAX_SECONDS = 120.0   # more in one go is transcribed in chunks anyway
+    # Up to here the check of the end is a whole pass, and nothing of it is kept (_Kept).
+    _HEAR_WHOLE_SECONDS = 8.0
+
+    def _work_ahead(self) -> None:
+        """Worker, from key-down until the clip is queued: in every pause, do what the
+        finished clip would need: the speech pass on everything so far, then the
+        cleanup of what it heard. People stop talking before they let go of the key.
+        If only silence follows the pause, the clip finds both done (_heard_ahead, and
+        the cleanup model's answers). If you talk on, the pass ends at its next step.
+
+        In a longer dictation it goes on nevertheless, and so does the cleanup of all but
+        the last few sentences: those that are finished are kept (_Kept), and when you let go
+        of the key only what came after them is left to do. (The key coming up does end what
+        is out of date by then.) Any trouble switches all of this off, and the clip is worked
+        on as if it had never run."""
+        if not self._can_work_ahead():
+            return
+        blocks, pauses, heard = self.recorder.blocks_so_far(), _Pauses(), []
+        read, still = 0, False
+
+        def listen() -> bool:
+            nonlocal read, still
+            new = blocks[read:]
+            if new:
+                read += len(new)
+                heard.append(np.concatenate(new).ravel())
+                pauses.hear(heard[-1])
+                still = pauses.holds()
+            return still
+
+        # v3 makes out the language anew in every pass, and the few seconds behind a cut may
+        # not tell it enough: it hears everything from the beginning.
+        many_languages = str(getattr(self.transcriber, "model_name", "")).endswith("v3")
+        self._ahead, self._kept = None, (None, _Kept())
+        self._keep_answers(True)
+        longest = self._AHEAD_MAX_SECONDS * SAMPLE_RATE
+        # Giving back the 0.4-1.9 GB of a pass in one go keeps every Python thread, the
+        # audio one too, waiting for up to 13 ms. With this cap most of it goes back on
+        # the way, and the passes are as fast.
+        cap = _cap_mlx_cache(128 * 2 ** 20)
+        try:
+            while (blocks is not None and self._work_q.empty()
+                   and self.recorder.blocks_so_far() is blocks
+                   and pauses.samples - self._kept[1].at < longest):
+                listen()
+                if not pauses.begins():
+                    self._wait_for_clip(0.02)
+                    continue
+                started, so_far = time.monotonic(), np.concatenate(heard)
+                heard[:] = [so_far]
+                pauses.mark()
+                self._ahead, still = None, True
+                # A short clip will be heard whole when it is complete (_heard_ahead), so
+                # it does not wait for a pass over the same seconds, only for a cleanup.
+                def short() -> bool:           # (a cut may be taken back during the pass)
+                    return len(so_far) - self._kept[1].at <= self._HEAR_WHOLE_SECONDS * SAMPLE_RATE
+                _AHEAD.wanted = lambda: (listen() and not self._work_q.queue if short()
+                                         else listen() or not self._work_q.queue)
+                try:
+                    with self._transcribe_lock:      # a file may have held it for a while
+                        _stop_if_unwanted()
+                        kept, raw = self._hear_from(self._kept[1], so_far)
+                    self._ahead = (pauses, so_far, raw, started, kept)
+                    self._kept = (so_far, kept if short() or many_languages
+                                  else kept.further(raw, len(so_far), pauses))
+                    _AHEAD.wanted = lambda: listen() or getattr(_AHEAD, "settled", False)
+                    if self._work_q.empty():
+                        self._clean_ahead(kept.join(raw))
+                except _TalkedOn:
+                    pass
+                finally:
+                    _AHEAD.wanted = None
+                    if self._work_q.empty():
+                        with self._transcribe_lock:
+                            _clear_mlx_cache()
+        except Exception as e:  # noqa: BLE001  the clip itself is still to come
+            self._ahead = self._kept = None
+            self._ahead_failed = True
+            print(f"[flow] working in pauses failed ({e}); from now on everything "
+                  "waits for the key to come up.", flush=True)
+        finally:
+            _cap_mlx_cache(cap)
+
+    def _hear_from(self, kept: _Kept, audio) -> "tuple[_Kept, str]":
+        """(kept, what the engine hears behind it). If that doesn't fit, the cut was no good,
+        and it listens from the one before. If that is no good either, from the beginning:
+        two minutes can have twenty cuts, and every try is one more pass."""
+        back = kept.before
+        while True:
+            heard = self.transcriber.transcribe(audio[kept.at:])
+            if kept.fits(heard):
+                return kept, heard
+            kept, back = back._replace(tried=max(kept.at, kept.tried)), _Kept()
+            self._kept = (audio, kept)           # at once: the next pass may be given up
+
+    def _hear_rest(self, audio) -> "str | None":
+        """The transcript of a long clip, listening only behind the sentences that were kept
+        while it was recorded. None if there are none."""
+        (heard, kept), self._kept = self._kept or (None, _Kept()), None
+        if kept.before is None or not np.array_equal(audio[:kept.at], heard[:kept.at]):
+            return None
+        kept, rest = self._hear_from(kept, audio)
+        return kept.join(rest)
+
+    @staticmethod
+    def _keep_answers(keep: bool) -> None:
+        """From key-down until the text is typed the cleanup model remembers what it
+        was asked. A long dictation goes to it in pieces (_in_pieces), and most of
+        them are the same in every pause and in the finished clip."""
+        if _LOCAL_REPAIRER is not None:
+            _LOCAL_REPAIRER.answers = {} if keep else None
+
+    def _wait_for_clip(self, seconds: float) -> None:
+        """Sleep, but not a moment longer than until something is queued."""
+        with self._work_q.not_empty:
+            if not self._work_q.queue:
+                self._work_q.not_empty.wait(seconds)
+
+    def _clean_ahead(self, raw) -> None:
+        """Ask the cleanup model about `raw` as _process will. Only its answers count
+        (generate_chat keeps them); what else differs then, a mail window's title for
+        one, just means that it is asked again. Not for writing styles: their
+        generation can't be stopped half way."""
+        if _LOCAL_REPAIRER is None:
+            return                      # loading it is not something to do in passing
+        app_name, bundle_id, _pid = _focused_app_info()
+        cfg = self._in_engine_language(effective_config(self.cfg, app_name, bundle_id)[0])
+        if cfg.get("cleanup") == "local" and cfg.get("style", "verbatim") == "verbatim":
+            clean(raw, cfg, {"app": app_name, "bundle_id": bundle_id},
+                  gpu_lock=self._transcribe_lock, undo=cfg.get("undo_enabled", True))
+
+    def _heard_ahead(self, audio) -> "tuple | None":
+        """(transcript, when its pass started) if a pass during a pause heard this very
+        clip up to a point behind which nothing more was said, else None.
+
+        That nothing followed is only a matter of loudness so far, and the last word of a
+        sentence can be softer than the room. So the speech model has the last say: it
+        listens to the last 5-6 seconds again, up to the very end (~35 ms), and has to
+        find the same last words, the last one at the same moment ("no, no" and then,
+        softly, one more "no" would end alike). A short clip it hears from the beginning.
+        A second of silence more, and it puts a comma elsewhere or hears "a" for "the",
+        neither of them more often right (measured); but what was heard in the pause has
+        been cleaned up already. Only if it now hears more words, those count. (In a long
+        dictation "the beginning" is where the kept sentences end.)"""
+        ahead, self._ahead = self._ahead, None
+        if ahead is None:
+            return None
+        pauses, heard, raw, started, kept = ahead
+        if not np.array_equal(audio[:len(heard)], heard):
+            return None
+        pauses.hear(audio[pauses.samples:])
+        if not pauses.holds():
+            return None
+        start = kept.at
+        if len(heard) - start > self._HEAR_WHOLE_SECONDS * SAMPLE_RATE:
+            start = _quiet_spot(audio, len(heard) - 6 * SAMPLE_RATE,
+                                len(heard) - 5 * SAMPLE_RATE)
+        end = self.transcriber.transcribe(audio[start:])
+        before, now = _plain_words(raw), _plain_words(end)
+        same = (now[-2:] == before[-2:] != [] and len(now) <= len(before)
+                and abs((start - kept.at) / SAMPLE_RATE + getattr(end, "last_at", math.inf)
+                        - getattr(raw, "last_at", -math.inf)) < 0.3)
+        if not same and start != kept.at:
+            return None
+        if not same and len(now) < len(before) - 2:
+            # Nothing but silence was added, and now a stretch is missing, or everything: it
+            # happens (3 of 330 recordings of strangers came back empty). Not what you said.
+            print(f"[flow] the finished clip has {len(before) - len(now)} words fewer than "
+                  "the pause before it: typing what was heard in the pause.", flush=True)
+            same = True
+        if not same and not kept.fits(end):
+            return None
+        return kept.join(raw if same else end), started
 
     def _request_model_warmup(self) -> None:
         """Coalesce a post-wake warmup onto the long-lived model worker."""
@@ -16867,8 +18409,9 @@ class FlowApp:
         delivered = False
         recorded = False   # guard: record each dictation to history at most once
         audio_duration = len(audio) / SAMPLE_RATE if audio is not None else 0.0
-        total_started = time.monotonic()
-        model_seconds = cleanup_seconds = insert_seconds = 0.0
+        total_started, kernel = time.monotonic(), _kernel_seconds()
+        model_seconds = cleanup_seconds = insert_seconds = kept_seconds = 0.0
+        ahead = None
         try:
             print("[flow] transcribing...")
             # An actively-recording NEW capture outranks this clip's progress:
@@ -16916,8 +18459,11 @@ class FlowApp:
             stage_started = time.monotonic()
             with self._transcribe_lock:   # never overlap with the file-transcribe window
                 try:
-                    raw = self.transcriber.transcribe(audio, prompt=prompt,
-                                                      hotwords=hotwords)
+                    ahead = self._heard_ahead(audio)
+                    raw = ahead[0] if ahead else self._hear_rest(audio)
+                    if raw is None:
+                        raw = self.transcriber.transcribe(audio, prompt=prompt,
+                                                          hotwords=hotwords)
                 except Exception as e:  # noqa: BLE001  these words exist nowhere else
                     print(f"[flow] transcription failed ({e}); trying once more.",
                           flush=True)
@@ -16925,6 +18471,7 @@ class FlowApp:
                     raw = self.transcriber.transcribe(audio, prompt=prompt,
                                                       hotwords=hotwords)
             model_seconds = time.monotonic() - stage_started
+            kept_seconds, self._kept = getattr(raw, "kept", 0.0), None
             context = {"app": app_name}
             if ctx_thread is not None:
                 ctx_thread.join(timeout=_CONTEXT_JOIN_TIMEOUT)
@@ -16955,7 +18502,8 @@ class FlowApp:
                 self._close_menu_for_typing()
                 if result.laid_out and cfg.get("insert_method") == "type":
                     cfg = {**cfg, "insert_method": "paste"}     # see below
-                self._apply_undo_result(text, undone, audio_duration, cfg=cfg)
+                self._apply_undo_result(text, undone, audio_duration, cfg=cfg,
+                                        target=(app_name, app_pid))
                 return
             if not text:
                 peak, level = _audio_level_dbfs(audio)
@@ -16987,21 +18535,7 @@ class FlowApp:
             original = (verbatim if applied_style != "verbatim"
                         or getattr(result, "corrected", False) else None)
             stage_started = time.monotonic()
-            # The app was sampled before transcription and the model pass; if you
-            # switched apps since, Cmd-V would land in the wrong one. Leave the
-            # text on the clipboard instead, recorded against the app it was for.
-            now_pid = (_focused_app_info()[2]
-                       if app_pid and insert_cfg.get("insert_method") != "clipboard"
-                       else None)
-            moved = bool(now_pid and now_pid != app_pid)
-            if moved:
-                _pbcopy(to_insert)
-                print("[flow] the frontmost app changed during this dictation — "
-                      "text left on clipboard; press Cmd-V where you want it.",
-                      flush=True)
-                delivered = False
-            else:
-                delivered = insert_text(to_insert, insert_cfg)
+            delivered, moved = self._insert_where_spoken(to_insert, insert_cfg, app_pid)
             insert_seconds = time.monotonic() - stage_started
             # Close the perception loop: a subtle (quiet) cue when text actually
             # lands, a distinct, louder one when it only made it to the clipboard.
@@ -17068,14 +18602,41 @@ class FlowApp:
             # file transcription and optional repair-model inference too.
             with self._transcribe_lock:
                 released = _clear_mlx_cache()
+                self._keep_answers(False)
             print("[flow] timing "
                   f"total={time.monotonic() - total_started:.2f}s "
                   f"queue={queue_wait:.2f}s model={model_seconds:.2f}s "
                   f"cleanup={cleanup_seconds:.2f}s insert={insert_seconds:.2f}s "
                   f"audio={audio_duration:.2f}s "
                   f"cache={released / (1024 * 1024):.0f}MiB"
+                  + (f" ahead={total_started - queue_wait - ahead[1]:.2f}s" if ahead
+                     else " ahead=no" if self._can_work_ahead() else "")
+                  + (f" kept={kept_seconds:.1f}s" if kept_seconds else "")
+                  + (f" system={_kernel_seconds() - kernel:.2f}s" if kernel else "")
                   + (f" style={applied_style}" if applied_style != "verbatim" else ""),
                   flush=True)
+
+    def _let_it_land(self) -> None:
+        """An app reads the clipboard when it gets round to our Cmd-V, up to 66 ms later. A
+        dictation that waited behind another is ready sooner than that. Its text would take
+        the other's place and be typed twice; a "never mind" would find nothing to undo."""
+        time.sleep(max(0.0, self._pasted_at + 0.25 - time.monotonic()))
+
+    def _insert_where_spoken(self, text: str, cfg: dict, app_pid) -> "tuple[bool, bool]":
+        """(delivered, moved). The app was sampled before transcription and the
+        model pass; if you switched apps since, Cmd-V would land in the wrong one.
+        The text is left on the clipboard then, for the app it was spoken into."""
+        self._let_it_land()
+        now_pid = (_focused_app_info()[2]
+                   if app_pid and cfg.get("insert_method") != "clipboard" else None)
+        if not now_pid or now_pid == app_pid:
+            delivered = insert_text(text, cfg)
+            self._pasted_at = time.monotonic()
+            return delivered, False
+        _pbcopy(text)
+        print("[flow] the frontmost app changed during this dictation — "
+              "text left on clipboard; press Cmd-V where you want it.", flush=True)
+        return False, True
 
     def _record_history(self, text: str, app: str | None = None,
                         delivered: bool = True, *, cfg: dict | None = None,
@@ -17102,15 +18663,17 @@ class FlowApp:
 
     def _apply_undo_result(self, kept: str, prev_delete: int,
                            spoken_seconds: float = 0.0, *,
-                           cfg: dict | None = None) -> None:
+                           cfg: dict | None = None,
+                           target: tuple = (None, None)) -> None:
         """Carry out an utterance that contained a 'never mind': retract `prev_delete`
         previously-pasted dictations (backspace), then type the `kept` remainder (the
         continuation after an inline retraction), if any. `cfg` is the dictation's
-        effective (per-app) config."""
+        effective (per-app) config, `target` the (name, pid) of the app it is for."""
         cfg = cfg if cfg is not None else self.cfg
         self._wait_for_pop()
         print(f"[flow] ↩︎ never mind — retract {prev_delete} prior dictation(s); "
               f"keep {len(kept.split())} words", flush=True)
+        self._let_it_land()
         for _ in range(prev_delete):
             if not self._undo_last_insertion():   # pops stack, AX-verifies, backspaces
                 break
@@ -17121,7 +18684,8 @@ class FlowApp:
         if prev_delete == 0:
             play("Bottle", self.cfg, volume=self.cfg.get("ding_volume", 0.25))
         to_insert = _shape_for_insert(kept, "verbatim", cfg)
-        if insert_text(to_insert, cfg):
+        delivered, moved = self._insert_where_spoken(to_insert, cfg, target[1])
+        if delivered:
             self._remember_insertion(to_insert)
             self._record_history(kept, app=_focused_app_name(), delivered=True,
                                  cfg=cfg)
@@ -17136,6 +18700,8 @@ class FlowApp:
                 except Exception:  # noqa: BLE001
                     pass
         else:
+            self._record_history(kept, app=target[0] if moved else _focused_app_name(),
+                                 delivered=False, cfg=cfg)
             self._record_usage_stats(kept, spoken_seconds)
             play("Basso", self.cfg)
             self.show_notice("copied")
@@ -17504,13 +19070,12 @@ class FlowApp:
                     self._tap_disabled_streak = 0
             except Exception:  # noqa: BLE001  never let the watchdog die
                 pass
-            # (2b) lock-tap health — re-enable only, FULLY isolated from the main
-            # tap's escalation: a dead lock tap must never touch _tap_disabled_streak
-            # or trigger _recover_after_wake (the wake path already rebuilds it).
+            # (2b) lock tap: off again once the recording is over, on if macOS
+            # disabled it during one. FULLY isolated from the main tap's escalation:
+            # a dead lock tap must never touch _tap_disabled_streak or trigger
+            # _recover_after_wake (the wake path already rebuilds it).
             try:
-                if (self._lock_tap_ok and self._lock_tap is not None
-                        and not Quartz.CGEventTapIsEnabled(self._lock_tap)):
-                    Quartz.CGEventTapEnable(self._lock_tap, True)
+                self._arm_lock_tap()
             except Exception:  # noqa: BLE001
                 pass
             # (3) stuck-processing guard (loud, once per stuck clip)
@@ -17606,6 +19171,13 @@ class FlowApp:
             return False
         return int(etype) in (10, 11)  # kCGEventKeyDown / kCGEventKeyUp
 
+    def _swallows_hotkey(self) -> bool:
+        """Whether the hotkey is a regular key, which must not type while it
+        activates (see _should_consume_hotkey_event). Caps Lock and Fn (57, 63) are
+        no regular keys: they never send a keyDown either."""
+        return any(vk not in _MODIFIER_NAME_BY_VK and vk not in (57, 63)
+                   for vk in self.target_vks)
+
     # -- tap lifecycle (create / destroy / rebuild) ---------------------------
     #
     # The tap is installed once at startup and REBUILT from scratch whenever the
@@ -17656,15 +19228,24 @@ class FlowApp:
                 # flag that gets stuck inverted if an event is ever missed.
                 flags = Quartz.CGEventGetFlags(event)
                 handled = self._handle_event(et, keycode, None, flags)
-            if handled and self._should_consume_hotkey_event(et, keycode):
-                return None
+            if handled:
+                self._arm_lock_tap()        # ` can lock what may just have started
+                if self._should_consume_hotkey_event(et, keycode):
+                    return None
         except Exception as e:  # noqa: BLE001  never let the tap die
             print(f"[flow] tap callback error: {e}", flush=True)
         return event
 
     def _install_tap(self) -> bool:
         """Create the Quartz hotkey tap and attach it to the stored run loop.
-        Returns False when creation fails (== Input Monitoring not granted)."""
+        Returns False when creation fails (== Input Monitoring not granted).
+
+        A tap that can swallow keys makes every app wait for this process at every
+        key press: for as long as macOS takes to read us back from the SSD after a
+        pause, and what is typed during a stall of over a second never arrives. A
+        modifier hotkey is never swallowed, so for one we only listen, and nobody
+        waits. Listening needs Input Monitoring; without it (or if macOS refuses)
+        the tap is made as for a regular key, so nothing new is asked for."""
         import Quartz
         # Event types we care about: real key down/up (character keys) AND
         # flagsChanged (bare modifiers like Option). CGEventMaskBit(t) == 1 << t;
@@ -17672,15 +19253,23 @@ class FlowApp:
         mask = ((1 << int(Quartz.kCGEventKeyDown))
                 | (1 << int(Quartz.kCGEventKeyUp))
                 | (1 << int(Quartz.kCGEventFlagsChanged)))
-        tap = Quartz.CGEventTapCreate(
-            Quartz.kCGSessionEventTap,           # session-level tap
-            Quartz.kCGHeadInsertEventTap,        # see events first
-            Quartz.kCGEventTapOptionDefault,     # observe and optionally consume
-                                                 # target regular-key events
-            mask,
-            self._tap_callback,
-            None,
-        )
+        tap = None
+        for listens in (True, False):
+            if listens and (self._swallows_hotkey()
+                            or not Quartz.CGPreflightListenEventAccess()):
+                continue
+            tap = Quartz.CGEventTapCreate(
+                Quartz.kCGSessionEventTap,           # session-level tap
+                Quartz.kCGHeadInsertEventTap,        # see events first
+                Quartz.kCGEventTapOptionListenOnly if listens
+                else Quartz.kCGEventTapOptionDefault,    # can consume the hotkey
+                mask,
+                self._tap_callback,
+                None,
+            )
+            if tap:
+                self._tap_listens = listens
+                break
         if not tap:
             return False
         source = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
@@ -17721,7 +19310,21 @@ class FlowApp:
     #
     # Backtick remains a separate active tap because it is not the main hotkey;
     # it is a chord layered on top of hold mode. If it fails to create, push-to-
-    # talk remains intact.
+    # talk remains intact. It is switched on only while a recording can be locked:
+    # like any tap that can swallow keys it holds up your typing (_install_tap).
+
+    def _arm_lock_tap(self) -> None:
+        """Switch the lock tap on while something is being recorded, else off. The
+        hotkey going down turns it on at once, the watchdog turns it off again."""
+        import Quartz
+        with self._state_lock:        # so a press can't land between test and switch
+            tap = self._lock_tap
+            if tap is None:
+                return
+            on = bool(self.cfg["mode"] == "hold"
+                      and (self._capture_requested or self.recorder.recording))
+            if bool(Quartz.CGEventTapIsEnabled(tap)) != on:
+                Quartz.CGEventTapEnable(tap, on)
 
     def _on_lock_key(self, is_repeat: bool) -> bool:
         """Decide what a backtick keyDown means. Returns True to CONSUME it, False to
@@ -17780,8 +19383,7 @@ class FlowApp:
             et = int(etype)
             if et in (int(Quartz.kCGEventTapDisabledByTimeout),
                       int(Quartz.kCGEventTapDisabledByUserInput)):
-                if self._lock_tap is not None:
-                    Quartz.CGEventTapEnable(self._lock_tap, True)   # re-arm ourselves; do NOT touch the main tap
+                self._arm_lock_tap()        # ours, or macOS did it: back on if needed
                 return event
             if et != int(Quartz.kCGEventKeyDown):
                 return event                                        # only keyDown is in our mask, but be defensive
@@ -17818,9 +19420,9 @@ class FlowApp:
             return False
         source = Quartz.CFMachPortCreateRunLoopSource(None, tap, 0)
         Quartz.CFRunLoopAddSource(self._loop, source, Quartz.kCFRunLoopCommonModes)
-        Quartz.CGEventTapEnable(tap, True)
         Quartz.CFRunLoopWakeUp(self._loop)
         self._lock_tap, self._lock_tap_source = tap, source
+        self._arm_lock_tap()               # a new tap starts switched on
         return True
 
     def _teardown_lock_tap(self) -> None:
@@ -17937,13 +19539,10 @@ class FlowApp:
         stick. Main thread (wake notifications are delivered on the main queue)."""
         try:
             import Quartz
-            fixed = []
-            for name, tap in (("hotkey", self._tap), ("lock", self._lock_tap)):
-                if tap is not None and not Quartz.CGEventTapIsEnabled(tap):
-                    Quartz.CGEventTapEnable(tap, True)
-                    fixed.append(name)
-            what = (f"re-enabled the {' + '.join(fixed)} tap" if fixed
-                    else "taps healthy, nothing to rebuild")
+            what = "taps healthy, nothing to rebuild"
+            if self._tap is not None and not Quartz.CGEventTapIsEnabled(self._tap):
+                Quartz.CGEventTapEnable(self._tap, True)
+                what = "re-enabled the hotkey tap"
             print(f"[flow] displays woke without a system sleep — {what}.",
                   flush=True)
         except Exception:  # noqa: BLE001  the watchdog still checks every second
@@ -18160,7 +19759,8 @@ class FlowApp:
             # "needs permission" state). The user can grant the permission and pick
             # menu ▸ Restart — a fresh process then re-creates the tap successfully.
         else:
-            print(f"[flow] event tap enabled={self._tap_enabled()}", flush=True)
+            print(f"[flow] event tap enabled={self._tap_enabled()}"
+                  + (", listening only" if self._tap_listens else ""), flush=True)
 
         # Best-effort: install the SEPARATE active tap for the hands-free lock key.
         # Runs in BOTH app- and terminal-mode (self._loop is set above, required by
@@ -18195,6 +19795,9 @@ class FlowApp:
         # Transcribe while the mic is still closing. Mac only: Windows looks at a
         # clip before it queues it (WinFlowApp._finish_capture).
         self.recorder.on_clip = self._queue_clip
+
+        global _model_fetcher
+        _model_fetcher = self._fetch_writing_model
 
         # Start the serial workers before registering wake callbacks. A wake can
         # arrive immediately after launch, and its model warm-up must have a live
@@ -18348,8 +19951,12 @@ class FlowApp:
                     parts.append(str(part).strip())
                 if i < len(pieces) - 1:
                     # threading.Lock is not fair: re-taking it at once would
-                    # usually beat a dictation already waiting for it.
+                    # usually beat a dictation already waiting for it. And a long one
+                    # takes it for every few sentences: it goes first until it is typed.
                     time.sleep(0.05)
+                    while (self._processing_started is not None or self._clips_waiting()
+                           ) and not (cancel is not None and cancel.is_set()):
+                        time.sleep(0.02)
             if cancel is not None and cancel.is_set():
                 return None, "Cancelled."
             raw = " ".join(parts)
@@ -18589,8 +20196,14 @@ class _ModelDownload:
     known), fetched(), `finished`, and `error` when it stopped early. Starting a
     new one resumes where the last stopped."""
 
+    # The library gives up on the first broken connection, and in 3.3 GB there is one
+    # whenever the Mac sleeps or changes its network. So this goes on by itself, and
+    # only asks for help after so many seconds without a new byte.
+    _PATIENCE = 120.0
+
     def __init__(self, repos):
         self.repos = list(repos)
+        self.files = []          # (repo, name), in the order they are fetched
         self.total = 0
         self.error = None
         self.finished = threading.Event()
@@ -18601,21 +20214,57 @@ class _ModelDownload:
         return self
 
     def _run(self):
-        try:
-            from fnmatch import fnmatch
-            from huggingface_hub import HfApi, snapshot_download
-            api = HfApi()
-            self.total = sum(
-                f.size or 0 for repo in self.repos
-                for f in api.model_info(repo, files_metadata=True).siblings
-                if any(fnmatch(f.rfilename, pat) for pat in _MODEL_FILES))
-            for repo in self.repos:
-                print(f"[flow] downloading {repo} ...", flush=True)
-                snapshot_download(repo, allow_patterns=list(_MODEL_FILES))
-        except Exception as e:  # noqa: BLE001  shown in the window, with Try Again
-            self.error = e
-            print(f"[flow] model download stopped: {e}", flush=True)
+        process = activity = None
+        try:            # on battery a Mac sleeps after two minutes without a touch
+            from Foundation import NSActivityUserInitiated, NSProcessInfo
+            process = NSProcessInfo.processInfo()
+            activity = process.beginActivityWithOptions_reason_(
+                NSActivityUserInitiated, "früt Flow is downloading its speech models")
+        except Exception:  # noqa: BLE001  then it may sleep, and goes on afterwards
+            pass
+        self.error = self._keep_fetching()
+        if activity is not None:
+            process.endActivity_(activity)
         self.finished.set()
+
+    def _keep_fetching(self) -> "Exception | None":
+        """Fetch everything, picking up broken connections. Returns what stopped it
+        for good, which the window shows with Try Again."""
+        had, since, wait = -1, 0.0, 1
+        while True:
+            try:
+                self._fetch()
+                return None
+            except Exception as e:  # noqa: BLE001
+                here, now = self.fetched(), time.monotonic()
+                if here > had:
+                    had, since, wait = here, now, 1
+                if (not self.total or now - since > self._PATIENCE
+                        or "disk is full" in _download_problem(e)):
+                    print(f"[flow] model download stopped: {e}", flush=True)
+                    return e
+                print(f"[flow] model download interrupted ({e}); going on in "
+                      f"{wait} s.", flush=True)
+                time.sleep(wait)
+                wait = min(2 * wait, 15)
+
+    def _fetch(self) -> None:
+        from fnmatch import fnmatch
+        from huggingface_hub import HfApi, hf_hub_download
+        if not self.files:
+            api, files = HfApi(token=False), []
+            for repo in self.repos:
+                info = api.model_info(repo, revision=_MODEL_REVISIONS.get(repo),
+                                      files_metadata=True, timeout=30)
+                # The weights last: they make a model count as downloaded.
+                files += sorted(
+                    (f.size or 0, repo, f.rfilename) for f in info.siblings
+                    if any(fnmatch(f.rfilename, pat) for pat in _MODEL_FILES))
+            self.total = sum(size for size, _repo, _name in files)
+            self.files = [(repo, name) for _size, repo, name in files]
+            print(f"[flow] downloading {', '.join(self.repos)} ...", flush=True)
+        for repo, name in self.files:
+            hf_hub_download(repo, name, revision=_MODEL_REVISIONS.get(repo), token=False)
 
     def fetched(self) -> int:
         """Bytes on disk so far, half-downloaded files included."""

@@ -533,6 +533,50 @@ class UndoCaretTests(unittest.TestCase):
         self.assertEqual(self.run_undo(None)[0], True)
 
 
+class ChosenAppsOnlyTests(unittest.TestCase):
+    """macOS 27.3 can trust früt Flow with chosen apps only. It then reads as trusted,
+    but the keys it sends are dropped: the dictation must stay on the clipboard."""
+
+    def _trusted(self, version, *, listed=True, may_send=True):
+        import ApplicationServices
+        import Quartz
+        with mock.patch.object(flow, "_macos_version", return_value=version), \
+                mock.patch.object(ApplicationServices, "AXIsProcessTrusted", return_value=listed), \
+                mock.patch.object(Quartz, "CGPreflightPostEventAccess",
+                                  return_value=may_send) as asked:
+            return flow._ax_trusted(), asked.called
+
+    def test_the_right_to_send_keys_counts_from_27_3_on(self):
+        self.assertEqual(self._trusted((27, 3), may_send=False), (False, True))
+        self.assertEqual(self._trusted((28, 0), may_send=False), (False, True))
+        self.assertEqual(self._trusted((27, 3)), (True, True))
+
+    def test_nothing_changes_before(self):
+        self.assertEqual(self._trusted((27, 2), may_send=False), (True, False))
+        self.assertEqual(self._trusted((14, 6), may_send=False), (True, False))
+        self.assertEqual(self._trusted((27, 3), listed=False), (False, False))
+
+    def test_a_dropped_paste_leaves_the_words_on_the_clipboard(self):
+        import ApplicationServices
+        import Quartz
+        copied = []
+        with mock.patch.object(flow, "_macos_version", return_value=(27, 3)), \
+                mock.patch.object(ApplicationServices, "AXIsProcessTrusted", return_value=True), \
+                mock.patch.object(Quartz, "CGPreflightPostEventAccess", return_value=False), \
+                mock.patch.object(flow, "_pbcopy", copied.append), \
+                mock.patch.object(flow, "_send_paste") as sent, \
+                redirect_stdout(io.StringIO()):
+            self.assertFalse(flow.insert_text("The north rows are in.", dict(flow.DEFAULT_CONFIG)))
+        self.assertEqual(copied, ["The north rows are in."])
+        sent.assert_not_called()
+
+    def test_version_numbers(self):
+        for shown, want in (("27.3", (27, 3)), ("27.3.1", (27, 3)), ("27", (27, 0)),
+                            ("16.4", (26, 4)), ("15.7.2", (15, 7)), ("", (0, 0))):
+            with mock.patch("platform.mac_ver", return_value=(shown, ("", "", ""), "arm64")):
+                self.assertEqual(flow._macos_version(), want)
+
+
 if __name__ == "__main__":
     unittest.main()
 

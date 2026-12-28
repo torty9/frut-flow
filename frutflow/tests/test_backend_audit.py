@@ -307,6 +307,20 @@ class NoWordsInTheLogTests(ProcessCase):
         self.assertNotIn("upabase", logged)
 
 
+class TimingLineTests(ProcessCase):
+    LINE = r"timing total=.* cache=\d+MiB system=\d+\.\d\ds$"
+
+    def test_it_says_whether_the_dictation_waited_for_memory(self):
+        with mock.patch.object(flow, "_kernel_seconds", side_effect=[1.0, 1.31]):
+            self.assertIn("system=0.31s", self.process())
+        self.assertRegex(self.process().rstrip(), self.LINE)       # the real figure
+
+    def test_without_the_figure_the_line_is_as_before(self):
+        with mock.patch.dict(sys.modules, {"resource": None}):     # Windows
+            log = self.process()
+        self.assertRegex(log.rstrip(), r"timing total=.* cache=\d+MiB$")
+
+
 class FailedTranscriptionTests(ProcessCase):
     def test_a_failure_is_retried_once_and_the_words_arrive(self):
         self.app.transcriber.transcribe.side_effect = [RuntimeError("Metal"), "hello there"]
@@ -815,6 +829,35 @@ class FastDecoderTests(unittest.TestCase):
             found += sum(map(len, library))
         self.assertGreater(found, 100)          # the networks did say something
 
+    def test_it_does_not_wait_for_the_gpu_at_every_step(self):
+        model, rounds = self._model(1, max_symbols=10), []
+        features = _mx.random.normal((1, 200, 8), key=_mx.random.key(2)) * 3
+        queue_ = _mx.async_eval
+        with mock.patch.object(_mx, "async_eval",
+                               lambda *a: rounds.append(1) or queue_(*a)):
+            found = flow._tdt_greedy_decode(model, features)[0][0]
+        self.assertGreater(len(found), 50)
+        self.assertLess(len(rounds), (len(found) + 200) / 4 + 2)   # four steps in each
+
+    def test_converting_the_predictor_once_changes_no_token(self):
+        for seed in range(6):
+            model = self._model(seed, max_symbols=10)
+            for net in (model.decoder, model.joint):
+                net.set_dtype(_mx.bfloat16)
+            features = _mx.random.normal((1, 60, 8)) * 3
+            before = self._tokens(_ParakeetTDT.decode_greedy(
+                model, features, config=_DecodingConfig()))
+            engine = flow.ParakeetTranscriber.__new__(flow.ParakeetTranscriber)
+            engine._mx, engine._DecodingConfig = _mx, _DecodingConfig
+            engine.model = type("ParakeetTDT", (), {"decode_greedy": None})()
+            model.decoder.prediction["dec_rnn"].lstm.append(_nn.LSTM(8, 8))
+            engine.model.decoder, engine.model.decode_greedy = model.decoder, "library"
+            engine._use_fast_decoder()
+            rnn = model.decoder.prediction["dec_rnn"].lstm
+            self.assertEqual(rnn[0].Wh.dtype, _mx.float32)
+            rnn.pop()                         # the small networks have one layer
+            self.assertEqual(self._tokens(flow._tdt_greedy_decode(model, features)), before)
+
     def _transcriber(self, library):
         engine = flow.ParakeetTranscriber.__new__(flow.ParakeetTranscriber)
         engine.model = type("ParakeetTDT", (), {})()
@@ -838,6 +881,112 @@ class FastDecoderTests(unittest.TestCase):
         engine.model = types.SimpleNamespace(decode_greedy="its own")
         engine._use_fast_decoder()
         self.assertEqual(engine.model.decode_greedy, "its own")
+
+
+@unittest.skipIf(_mx is None, "needs parakeet-mlx")
+class FastAttentionTests(unittest.TestCase):
+    """The encoder's attention reads its shifted scores in place, with the same result."""
+
+    def _attention(self):
+        from parakeet_mlx.attention import RelPositionMultiHeadAttention
+        _mx.random.seed(3)
+        net = RelPositionMultiHeadAttention(4, 32, bias=False)
+        net.pos_bias_u = _mx.random.normal((4, 8))
+        net.pos_bias_v = _mx.random.normal((4, 8))
+        return net
+
+    def test_the_shifted_scores_are_the_librarys(self):
+        for frames in (1, 2, 3, 16, 31, 64, 65):
+            x = _mx.random.normal((1, 4, frames, 2 * frames - 1))
+            self.assertTrue(np.array_equal(
+                np.array(flow._shift_in_place(x)),
+                np.array(self._attention().rel_shift(x)[..., :frames])), frames)
+
+    def test_attention_answers_the_same_with_and_without_a_cache(self):
+        from parakeet_mlx.cache import ConformerCache
+        engine = flow.ParakeetTranscriber.__new__(flow.ParakeetTranscriber)
+        ours, library = self._attention(), self._attention()
+        engine.model = types.SimpleNamespace(encoder=types.SimpleNamespace(
+            layers=[types.SimpleNamespace(self_attn=ours)]))
+        engine._use_fast_attention()
+        x, wide = _mx.random.normal((1, 20, 32)), _mx.random.normal((1, 79, 32))
+        self.assertTrue(np.array_equal(np.array(ours(x, x, x, pos_emb=wide[:, :39])),
+                                       np.array(library(x, x, x, pos_emb=wide[:, :39]))))
+        caches = ConformerCache(), ConformerCache()       # streaming: other shapes
+        for part in (x, x):
+            a, b = (np.array(net(part, part, part, cache=cache, pos_emb=wide[
+                :, :2 * (20 + cache.offset) - 1])) for net, cache in zip((ours, library), caches))
+            self.assertTrue(np.array_equal(a, b))
+
+    def test_an_unknown_model_is_left_alone(self):
+        engine = flow.ParakeetTranscriber.__new__(flow.ParakeetTranscriber)
+        engine.model = object()
+        engine._use_fast_attention()
+
+
+@unittest.skipIf(_mx is None, "needs parakeet-mlx")
+class ScratchMemoryTests(unittest.TestCase):
+    """The speech pass runs under a memory limit, and the usual one comes back."""
+
+    def _engine(self, run):
+        engine = flow.ParakeetTranscriber.__new__(flow.ParakeetTranscriber)
+        engine._mx, engine._encoder_type = _mx, _mx.float32
+        engine._get_logmel = lambda audio, _config: audio
+        engine._toks_to_sents = engine._sents_to_result = lambda x: x
+        self.limits = []
+
+        def spy(*args, **_kwargs):
+            now = _mx.set_memory_limit(2 ** 40)
+            _mx.set_memory_limit(now)
+            self.limits.append(now)
+            return run(*args)
+        engine.model = types.SimpleNamespace(
+            preprocessor_config=None, generate=spy, encoder=spy, decode=lambda *a: (["text"], None))
+        return engine
+
+    def _limit(self):
+        now = _mx.set_memory_limit(2 ** 40)
+        _mx.set_memory_limit(now)
+        return now
+
+    def test_limited_during_the_pass_and_back_to_normal_after_it(self):
+        usual = self._limit()
+        engine = self._engine(lambda x: (x, None))
+        engine._decode(np.zeros(16, np.float32))
+        self.assertLess(self.limits[0], usual)
+        self.assertGreaterEqual(self.limits[0], engine._SCRATCH_BYTES)
+        self.assertEqual(self._limit(), usual)
+
+    def test_overlapping_passes_never_leave_the_low_limit_behind(self):
+        usual, low = self._limit(), 2 ** 30
+        self._engine(lambda x: (x, None))._decode(np.zeros(16, np.float32))
+        _mx.set_memory_limit(low)             # another pass is under way
+        self._engine(lambda x: (x, None))._decode(np.zeros(16, np.float32))
+        self.assertEqual(self._limit(), usual)
+
+    def test_what_is_too_big_for_16_bits_is_worked_out_in_32(self):
+        engine = self._engine(None)
+        engine._encoder_type, types_ = _mx.float16, []
+
+        def encoder(mel):
+            types_.append(mel.dtype)
+            return mel * 60000 * 2, None
+        engine.model.encoder = encoder
+        engine.model.decode = lambda features, _lengths: ([features], None)
+        for loud, want in ((1.0, [_mx.float16, _mx.float32]), (0.1, [_mx.float16])):
+            types_.clear()
+            found = engine._decode(np.full(16, loud, np.float32))
+            self.assertEqual(types_, want)
+            self.assertTrue(np.isfinite(np.array(found)).all())
+
+    def test_back_to_normal_after_a_failure_too(self):
+        usual = self._limit()
+
+        def fail(_x):
+            raise RuntimeError("no")
+        with self.assertRaises(RuntimeError):
+            self._engine(fail)._decode(np.zeros(16, np.float32))
+        self.assertEqual(self._limit(), usual)
 
 
 class _EngineCase(unittest.TestCase):
@@ -908,12 +1057,19 @@ class LostSpeechTests(_EngineCase):
 
     def test_complete_transcripts_pauses_and_short_clips_are_decoded_once(self):
         pause = self._clip((1.0, self.QUIET), (8.0, self.HOT), (5.0, self.QUIET), (6.0, self.HOT))
-        short = self._clip((1.0, self.QUIET), (10.0, self.HOT))
+        short = self._clip((0.5, self.QUIET), (2.4, self.HOT))
         for clip, heard in ((self.speech, self._spoken(1, 20)),
                             (pause, self._spoken(1, 9) + self._spoken(14, 20)),
-                            (short, self._spoken(1, 4))):
+                            (short, self._spoken(0.5, 1))):
             self.assertEqual(self._transcribe(self._engine(heard), clip), len(heard))
             self.assertEqual(len(self.decoded), 1)
+
+    def test_a_clip_of_a_few_seconds_that_comes_back_empty_is_decoded_again(self):
+        # Two recordings of strangers, 6 and 11 s of clear speech, gave no word at all.
+        for seconds in (5.0, 10.0):
+            clip = self._clip((1.0, self.QUIET), (seconds, self.HOT))
+            engine = self._engine([], self._spoken(0.15, seconds + 0.15))
+            self.assertEqual(self._transcribe(engine, clip), 2 * seconds)
 
     def test_without_a_lead_in_there_is_nothing_to_retry(self):
         clip = self._clip((0.1, self.QUIET), (19.9, self.HOT))
@@ -1191,7 +1347,8 @@ class DraftedCleanupTests(unittest.TestCase):
             engine.takes_draft = takes
             with mock.patch.object(flow, "_get_local_repairer", return_value=engine):
                 flow.local_repair("we went home", cfg, {})
-            self.assertEqual(engine.extra, {"draft": "we went home"} if takes else {})
+            self.assertEqual(engine.extra, {"draft": "we went home", "keep": (None,)}
+                             if takes else {})
 
 
 class TargetAppTests(ProcessCase):
@@ -1501,6 +1658,20 @@ class StuckKeyTests(unittest.TestCase):
         self.assertFalse(app._ran_to_cap)
 
 
+class TwoPastesInARowTests(unittest.TestCase):
+    def test_the_second_leaves_the_app_time_to_read_the_first(self):
+        app, when = _app(), []
+        with (mock.patch.object(flow, "insert_text", lambda *_a: when.append(time.monotonic()) or True),
+              mock.patch.object(flow, "_focused_app_info", return_value=("Notes", "x", 7))):
+            for text in ("first", "second"):
+                self.assertEqual(app._insert_where_spoken(text, {}, 7), (True, False))
+            self.assertGreater(when[1] - when[0], 0.2)
+            time.sleep(0.25)
+            started = time.monotonic()
+            app._insert_where_spoken("later", {}, 7)
+        self.assertLess(when[2] - started, 0.05)
+
+
 class ClipboardOnQuitTests(unittest.TestCase):
     def test_quitting_after_a_paste_brings_the_clipboard_back_first(self):
         restored = []
@@ -1522,11 +1693,13 @@ class ClipboardOnQuitTests(unittest.TestCase):
 class SoundOrderTests(EarlyHandOverTests):
     """Early hand-over must not change what you hear: "Pop" comes first."""
 
-    def _sounds(self, waiting=0, full=False):
+    def _sounds(self, waiting=0, full=False, token=False):
         app = _app(self._recorder(self.Stream()), min_seconds=0.0)
         app.recorder.on_clip = app._queue_clip
-        for _ in range(5 if full else waiting):
-            app._work_q.put("an earlier clip")
+        for _ in range(app._work_q.maxsize if full else waiting):
+            app._work_q.put(("an earlier clip",))
+        if token:
+            app._work_q.put(app._idle_warm_token)
         heard = []
         with (mock.patch.object(flow, "play", lambda s, *_a, **_k: heard.append(s)),
               mock.patch.object(flow, "_focused_app_info", return_value=(None, None, None)),
@@ -1539,6 +1712,7 @@ class SoundOrderTests(EarlyHandOverTests):
         self.assertEqual(self._sounds(waiting=1), ["Pop", "Morse"])
         self.assertEqual(self._sounds(full=True), ["Pop", "Basso"])
         self.assertEqual(self._sounds(), ["Pop"])
+        self.assertEqual(self._sounds(token=True), ["Pop"])      # nobody waits but a warm-up
 
     def test_a_result_that_beats_the_closing_mic_waits_for_the_pop(self):
         app = _app()
@@ -1579,7 +1753,15 @@ class EightBitSpeechModelTests(unittest.TestCase):
 
         def from_pretrained(path):
             _mx.random.seed(0)
-            net = _nn.Sequential(_nn.Linear(64, 64), _nn.Conv1d(64, 64, 1), _nn.LayerNorm(64))
+            block = _nn.Module()
+            block.linear, block.norm = _nn.Linear(64, 64), _nn.LayerNorm(64)
+            block.conv = _nn.Module()
+            block.conv.pointwise_conv1 = _nn.Conv1d(64, 128, 1, bias=False)
+            block.conv.pointwise_conv2 = _nn.Conv1d(128, 64, 1, bias=False)
+            block.conv.depthwise_conv = _nn.Conv1d(64, 64, 9, groups=64, bias=False)
+            net = _nn.Module()
+            net.encoder, net.joint = _nn.Module(), _nn.Linear(64, 64)
+            net.encoder.layers = [block]
             net.set_dtype(_mx.bfloat16)
             loads.append(path)
             return net
@@ -1591,26 +1773,36 @@ class EightBitSpeechModelTests(unittest.TestCase):
 
     @staticmethod
     def _answer(engine):
-        x = _mx.random.normal((1, 5, 64), key=_mx.random.key(1)).astype(_mx.bfloat16)
-        return np.array(engine.model(x).astype(_mx.float32))
+        x = _mx.random.normal((1, 5, 64), key=_mx.random.key(1)).astype(engine._encoder_type)
+        block = engine.model.encoder.layers[0]
+        x = block.conv.pointwise_conv1(block.norm(block.linear(x)))
+        return np.array(block.conv.pointwise_conv2(x).astype(_mx.float32))
 
     def test_v2_is_stored_in_8_bits_and_still_answers_the_same(self):
         engine, loads = self._load()
-        linear, conv, norm = engine.model.layers
-        self.assertIsInstance(linear, _nn.QuantizedLinear)
-        self.assertEqual((linear.bits, linear.group_size), (8, 64))
-        self.assertIs(type(conv), _nn.Conv1d)
-        self.assertIs(type(norm), _nn.LayerNorm)
+        block = engine.model.encoder.layers[0]
+        for matrix in (block.linear, block.conv.pointwise_conv1, block.conv.pointwise_conv2,
+                       engine.model.joint):
+            self.assertIsInstance(matrix, _nn.QuantizedLinear)
+            self.assertEqual((matrix.bits, matrix.group_size), (8, 64))
+        self.assertIs(type(block.conv.depthwise_conv), _nn.Conv1d)
+        self.assertIs(type(block.norm), _nn.LayerNorm)
+        self.assertEqual(engine._encoder_type, _mx.float16)      # the encoder's own type...
+        self.assertEqual(block.norm.weight.dtype, _mx.float16)
+        self.assertEqual(engine.model.joint.scales.dtype, _mx.bfloat16)     # ...only its
         self.assertEqual(len(loads), 1)
         published, _ = self._load(eight_bit=False)
         np.testing.assert_allclose(self._answer(engine), self._answer(published), atol=0.06)
 
     def test_v3_and_unknown_checkpoints_stay_as_published(self):
         for name in (self.V3, "someone/else"):
-            self.assertIs(type(self._load(name)[0].model.layers[0]), _nn.Linear, name)
+            engine = self._load(name)[0]
+            self.assertIs(type(engine.model.encoder.layers[0].linear), _nn.Linear, name)
+            self.assertEqual(engine._encoder_type, _mx.float32, name)
 
     def test_the_setting_turns_it_off(self):
-        self.assertIs(type(self._load(eight_bit=False)[0].model.layers[0]), _nn.Linear)
+        self.assertIs(type(self._load(eight_bit=False)[0].model.encoder.layers[0].linear),
+                      _nn.Linear)
         for value in (True, False):
             with (mock.patch.object(flow, "ParakeetTranscriber") as made,
                   mock.patch.object(flow, "_ACTIVE_ASR_BACKEND", None), _quiet()):
@@ -1619,12 +1811,15 @@ class EightBitSpeechModelTests(unittest.TestCase):
 
     def test_a_failed_conversion_loads_the_published_weights_again(self):
         def halfway(model, **_k):
-            model.layers[0] = None
+            model.encoder.layers[0].linear = None
             raise RuntimeError("no memory")
         with mock.patch("mlx.nn.quantize", halfway):
             engine, loads = self._load()
         self.assertEqual(len(loads), 2)
-        self.assertIs(type(engine.model.layers[0]), _nn.Linear)
+        block = engine.model.encoder.layers[0]
+        self.assertIs(type(block.linear), _nn.Linear)
+        self.assertIs(type(block.conv.pointwise_conv1), _nn.Conv1d)
+        self.assertEqual(engine._encoder_type, _mx.float32)       # published = in full
 
 
 if __name__ == "__main__":

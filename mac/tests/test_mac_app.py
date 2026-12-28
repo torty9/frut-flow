@@ -124,6 +124,47 @@ class FirstLaunch(unittest.TestCase):
             self.assertTrue(d.finished.wait(10))
         self.assertIsInstance(d.error, ConnectionError)
 
+    def _download(self, fetch, arrived, patience=120.0):
+        """_ModelDownload whose _fetch and fetched() are played by the test."""
+        d = flow._ModelDownload(["a/b"])
+        d.total, d._PATIENCE = 100, patience
+        with mock.patch.object(d, "_fetch", side_effect=fetch) as tries, \
+                mock.patch.object(d, "fetched", side_effect=arrived), \
+                mock.patch.object(flow.time, "sleep") as slept, mock.patch("builtins.print"):
+            d.start()
+            self.assertTrue(d.finished.wait(10))
+        return d, tries.call_count, [c.args[0] for c in slept.call_args_list]
+
+    def test_a_broken_connection_is_picked_up_without_a_click(self):
+        gone = ConnectionError("Connection broken")
+        d, tries, waits = self._download([gone, gone, gone, None], [10, 10, 40])
+        self.assertIsNone(d.error)
+        self.assertEqual((tries, waits), (4, [1, 2, 1]))      # 40: something arrived
+
+    def test_it_asks_for_help_when_nothing_arrives_or_the_disk_is_full(self):
+        d, tries, waits = self._download(ConnectionError("x"), lambda: 10, patience=-1)
+        self.assertIsInstance(d.error, ConnectionError)
+        self.assertEqual((tries, waits), (1, []))
+        d, tries, waits = self._download(OSError(28, "No space left on device"), lambda: 10)
+        self.assertEqual((tries, waits), (1, []))
+
+    def test_the_weights_come_last_and_from_the_tested_revision(self):
+        repo = "mlx-community/parakeet-tdt-0.6b-v2"
+        files = [mock.Mock(rfilename=n, size=s) for n, s in (
+            ("model.safetensors", 2_000), ("README.md", 5), ("config.json", 30), ("vocab.txt", 9))]
+        api = mock.Mock()
+        api.return_value.model_info.return_value.siblings = files
+        with mock.patch("huggingface_hub.HfApi", api), mock.patch("builtins.print"), \
+                mock.patch("huggingface_hub.hf_hub_download") as get:
+            d = flow._ModelDownload([repo])
+            d._fetch()
+        self.assertEqual([c.args for c in get.call_args_list],
+                         [(repo, "vocab.txt"), (repo, "config.json"), (repo, "model.safetensors")])
+        self.assertEqual({c.kwargs["revision"] for c in get.call_args_list},
+                         {flow._MODEL_REVISIONS[repo]})
+        self.assertEqual({c.kwargs["token"] for c in get.call_args_list}, {False})
+        self.assertEqual(d.total, 2_039)
+
     def _settle(self, seen, *, ax, tap):
         app = flow.FlowApp.__new__(flow.FlowApp)
         app.cfg, app._tap_ok = {"onboarding_done": True}, tap

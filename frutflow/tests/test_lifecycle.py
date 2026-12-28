@@ -483,6 +483,7 @@ class HuggingFaceCacheTests(unittest.TestCase):
     @staticmethod
     def _add_weights(snap_dir: Path):
         """Make a fixture snapshot look fully downloaded (nonzero weights)."""
+        (snap_dir / "config.json").write_text("{}", encoding="utf-8")
         (snap_dir / "model.safetensors").write_bytes(b"w" * 8)
 
     def test_main_ref_wins_over_newer_snapshot(self):
@@ -548,6 +549,16 @@ class HuggingFaceCacheTests(unittest.TestCase):
             (repo / "refs").mkdir()
             (repo / "refs" / "main").write_text("torn", encoding="utf-8")
             with mock.patch.dict(sys.modules, self._fake_hub(cache)):
+                self.assertIsNone(flow._hf_cached_snapshot("acme/speech-model"))
+
+    def test_weights_without_their_config_are_not_reported_as_cached(self):
+        """The small file failed while the weights arrived. Taken for complete, the
+        model could never load, and früt Flow stayed on faster-whisper for good."""
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "models--acme--speech-model" / "snapshots" / "torn"
+            snap.mkdir(parents=True)
+            (snap / "model.safetensors").write_bytes(b"w" * 8)
+            with mock.patch.dict(sys.modules, self._fake_hub(Path(tmp))):
                 self.assertIsNone(flow._hf_cached_snapshot("acme/speech-model"))
 
     def test_complete_older_snapshot_beats_incomplete_preferred(self):
@@ -865,6 +876,137 @@ class DisplayWakeTests(unittest.TestCase):
             app._after_display_only_wake()
         self.assertTrue(enabled[app._tap])
         self.assertIn("re-enabled the hotkey tap", out.getvalue())
+
+
+class SoundTests(unittest.TestCase):
+    def test_a_sound_starts_without_copying_the_process(self):
+        # close_fds=True makes Python fork; that stops every thread for 2-3 ms.
+        with mock.patch.object(flow.subprocess, "Popen") as popen:
+            flow.play("Tink", {"play_sounds": True}, volume=0.5)
+        self.assertIs(popen.call_args.kwargs["close_fds"], False)
+        self.assertTrue(os.path.isabs(popen.call_args.args[0][0]))     # or it forks anyway
+
+
+class QuietTapTests(unittest.TestCase):
+    """While nothing is being recorded no tap of ours may hold up a key press: every
+    app would wait for this process, for seconds when macOS has swapped it out."""
+
+    LISTEN, DEFAULT = 1, 0           # kCGEventTapOption*
+
+    def _quartz(self, *, allowed=True, refuse=()):
+        self.created, self.on = [], {}
+
+        def create(_point, _place, option, _mask, _callback, _info):
+            self.created.append(option)
+            if option in refuse:
+                return None
+            tap = object()
+            self.on[tap] = True      # a new tap is switched on
+            return tap
+        return types.SimpleNamespace(
+            CGEventTapCreate=create,
+            CGPreflightListenEventAccess=lambda: allowed,
+            CGEventTapIsEnabled=lambda tap: self.on[tap],
+            CGEventTapEnable=self.on.__setitem__,
+            CFMachPortCreateRunLoopSource=lambda *_a: object(),
+            CFRunLoopAddSource=lambda *_a: None, CFRunLoopWakeUp=lambda _loop: None,
+            kCGSessionEventTap=1, kCGHeadInsertEventTap=0, kCFRunLoopCommonModes="common",
+            kCGEventTapOptionListenOnly=self.LISTEN, kCGEventTapOptionDefault=self.DEFAULT,
+            kCGEventKeyDown=10, kCGEventKeyUp=11, kCGEventFlagsChanged=12,
+            kCGEventTapDisabledByTimeout=0xFFFFFFFE,
+            kCGEventTapDisabledByUserInput=0xFFFFFFFF)
+    def _app(self, vk, mode="hold"):
+        app = flow.FlowApp.__new__(flow.FlowApp)
+        app._state_lock = threading.RLock()
+        app.cfg = {"mode": mode, "hotkey": "alt_l"}
+        app.hotkey_name, app.target_vks = "alt_l", {vk}
+        app._loop = object()
+        app._capture_requested = False
+        app.recorder = types.SimpleNamespace(recording=False)
+        return app
+
+    def _install(self, app, **kw):
+        with mock.patch.dict(sys.modules, {"Quartz": self._quartz(**kw)}):
+            self.assertTrue(app._install_tap())
+
+    def test_a_modifier_hotkey_only_listens(self):
+        for vk in (58, 61, 55, 57, 63):       # Option, Command, Caps Lock, Fn
+            app = self._app(vk)
+            self._install(app)
+            self.assertEqual(self.created, [self.LISTEN])
+            self.assertTrue(app._tap_listens)
+
+    def test_a_regular_key_gets_a_tap_that_can_swallow_it(self):
+        app = self._app(96)          # F5
+        self._install(app)
+        self.assertEqual(self.created, [self.DEFAULT])
+        self.assertFalse(app._tap_listens)
+
+    def test_without_input_monitoring_it_works_as_before(self):
+        app = self._app(58)
+        self._install(app, allowed=False)
+        self.assertEqual(self.created, [self.DEFAULT])
+        self._install(app, refuse=(self.LISTEN,))
+        self.assertEqual(self.created, [self.LISTEN, self.DEFAULT])
+        self.assertFalse(app._tap_listens)
+
+    def test_the_lock_key_is_on_only_while_something_is_recorded(self):
+        app = self._app(58)
+        with mock.patch.dict(sys.modules, {"Quartz": self._quartz()}):
+            self.assertTrue(app._install_lock_tap())
+            tap = app._lock_tap
+            self.assertFalse(self.on[tap])                # idle: typing never waits
+            for requested, recording, want in ((True, False, True), (True, True, True),
+                                               (False, True, True), (False, False, False)):
+                app._capture_requested, app.recorder.recording = requested, recording
+                app._arm_lock_tap()
+                self.assertEqual(self.on[tap], want)
+            app.cfg["mode"], app._capture_requested = "toggle", True
+            app._arm_lock_tap()
+            self.assertFalse(self.on[tap])                # nothing to lock there
+
+    def test_macos_switching_the_lock_key_off_is_undone_only_while_recording(self):
+        app = self._app(58)
+        quartz = self._quartz()
+        with mock.patch.dict(sys.modules, {"Quartz": quartz}):
+            app._install_lock_tap()
+            tap = app._lock_tap
+            for why in (quartz.kCGEventTapDisabledByTimeout,
+                        quartz.kCGEventTapDisabledByUserInput):
+                app._capture_requested, self.on[tap] = False, False
+                app._lock_tap_callback(None, why, object(), None)
+                self.assertFalse(self.on[tap])
+                app._capture_requested = True
+                app._lock_tap_callback(None, why, object(), None)
+                self.assertTrue(self.on[tap])
+
+    def test_the_hotkey_going_down_switches_the_lock_key_on_at_once(self):
+        import Quartz
+        app = self._app(58)
+        app._key_down, app._locked, app._last_toggle = False, False, 0.0
+        app._capture_generation, app._capture_q = 0, queue.SimpleQueue()
+        app._lock_tap, app.debug = "lock tap", False
+        on = {"lock tap": False}
+        ev = Quartz.CGEventCreateKeyboardEvent(None, 58, True)
+        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUnixProcessID, 0)
+        Quartz.CGEventSetFlags(ev, 0x20 | int(Quartz.kCGEventFlagMaskAlternate))
+        with mock.patch.dict(flow._MODIFIER_MASK_BY_VK, {58: 0x20}), \
+                mock.patch.dict(flow._MODIFIER_DEVICE_BITS_BY_VK, {58: 0x60}), \
+                mock.patch.object(Quartz, "CGEventTapIsEnabled", on.__getitem__), \
+                mock.patch.object(Quartz, "CGEventTapEnable", on.__setitem__):
+            self.assertIs(app._tap_callback(None, Quartz.kCGEventFlagsChanged, ev, None), ev)
+        self.assertEqual(app._capture_q.get_nowait(), (1, True))
+        self.assertTrue(on["lock tap"])
+
+    def test_another_kind_of_hotkey_gets_another_kind_of_tap(self):
+        app = self._app(58)
+        app._perform_wake_recovery = mock.Mock()
+        app._tap, app._tap_listens = object(), True
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(app.apply_hotkey("cmd_r"))
+            app._perform_wake_recovery.assert_not_called()
+            self.assertTrue(app.apply_hotkey("vk:96"))
+        app._perform_wake_recovery.assert_called_once()
 
 
 class RebindHotkeyTests(unittest.TestCase):

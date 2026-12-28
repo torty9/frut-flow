@@ -628,8 +628,8 @@ HELP_GROUPS = (
          "“Light” and “Full” add a model that runs on this PC — no cloud, no API "
          "key, still private. “Light” fixes grammar, punctuation and sound-alike "
          "words (their/there, “should of” → “should have”) and never changes, "
-         "adds or drops any other word you said. “Full” lets the model correct "
-         "more freely, so now and then it rewords a phrase."),
+         "adds or drops any other word you said. “Full” also fixes a word that was "
+         "misheard, when the sentence makes clear which one you said."),
         ("Cleanup model",
          "The on-device model behind Light and Full cleanup and the writing styles. "
          "Qwen2.5 1.5B is the default. The lighter Llama 3.2 1B is a smaller "

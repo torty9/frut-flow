@@ -20,6 +20,7 @@ class Normaliser(unittest.TestCase):
              "two hundred and fourteen tickets"), ("a hundred", "100"),
             ("3.45 p.m.", "3:45 PM"), ("900ms", "900 milliseconds"),
             ("50%", "fifty percent"), ("2.5", "two point five"), ("OK.", "okay"),
+            ("$2.5 million", "two point five million dollars"),
         ]:
             self.same(a, b)
 

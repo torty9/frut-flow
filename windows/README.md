@@ -35,8 +35,8 @@ right-click for the classic menu.
   Flow like the real key (only früt Flow's own typing is ignored).
 - **Cleanup** (Settings ▸ Model): *None*, *Basic*, *Light* or *Full*. Light and
   Full use the on-device cleanup model; Light only fixes grammar, punctuation
-  and sound-alike words and never changes any other word you said, Full may
-  correct more freely.
+  and sound-alike words and never changes any other word you said, Full also
+  fixes words that were misheard.
 - **No sound / no text?** Windows may be blocking the microphone: Settings ▸
   Privacy & security ▸ Microphone ▸ turn on *Let desktop apps access your
   microphone*.

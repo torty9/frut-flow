@@ -182,9 +182,9 @@ class LocalRepairWiringTests(unittest.TestCase):
         with mock.patch.object(flow, "_get_local_repairer", return_value=Fake()):
             return flow.local_repair(self.SRC, cfg)
 
-    def test_full_is_the_default_and_behaves_as_before(self):
+    def test_full_is_the_default_and_keeps_your_words_too(self):
         self.assertEqual(flow.DEFAULT_CONFIG["local_repair_strength"], "full")
-        self.assertEqual(self.run_repair(), self.REPLY)
+        self.assertEqual(self.run_repair(), self.SRC)
 
     def test_light_puts_the_dropped_word_back(self):
         self.assertEqual(self.run_repair(local_repair_strength="light"), self.SRC)

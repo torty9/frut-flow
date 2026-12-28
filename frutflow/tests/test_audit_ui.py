@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import json
+import queue
 import sys
 import tempfile
 import threading
@@ -100,6 +101,7 @@ class TranscribePathTests(unittest.TestCase):
         app = flow.FlowApp.__new__(flow.FlowApp)
         app.cfg = {**flow.DEFAULT_CONFIG, "learn_vocab": False}
         app._transcribe_lock = threading.Lock()
+        app._work_q, app._processing_started = queue.Queue(), None
         test = self
 
         class _Tr:
@@ -111,11 +113,11 @@ class TranscribePathTests(unittest.TestCase):
         app.transcriber = _Tr()
         return app
 
-    def _run(self, app, seconds, **kw):
+    def _run(self, app, seconds, sleep=None, **kw):
         audio = np.ones(int(SR * seconds), dtype=np.float32) * 0.1
         with mock.patch.object(flow, "_load_audio_file", return_value=audio), \
                 mock.patch.object(flow, "clean", side_effect=lambda t, c, **k: t), \
-                mock.patch.object(flow.time, "sleep"):
+                mock.patch.object(flow.time, "sleep", side_effect=sleep):
             return app._transcribe_path("/x/a.m4a", **kw)
 
     def test_long_file_releases_the_lock_between_pieces(self):
@@ -131,6 +133,21 @@ class TranscribePathTests(unittest.TestCase):
         self.assertEqual(text, " ".join(f"part{i + 1}" for i in range(len(calls))))
         self.assertEqual([s[0] for s in seen], list(range(1, len(calls) + 1)))
         self.assertFalse(any(s[2] for s in seen))
+
+    def test_a_dictation_goes_first_until_it_is_typed(self):
+        calls, parts = [], []
+        app = self._app(calls)
+        app._work_q.put(("a clip",))
+
+        def sleep(_seconds):
+            parts.append(len(calls))
+            if len(parts) == 3:
+                app._processing_started = app._work_q.get() and 1.0
+            elif len(parts) == 6:
+                app._processing_started = None
+        text, _err = self._run(app, 200, sleep=sleep)
+        self.assertEqual(parts, [1] * 6 + [2])             # nothing between the two
+        self.assertEqual(text, "part1 part2 part3")
 
     def test_cancel_stops_between_pieces(self):
         calls = []

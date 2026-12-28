@@ -495,8 +495,36 @@ class PillTests(_CocoaCase):
         out = io.StringIO()
         with redirect_stdout(out):             # off screen counts as not visible
             hud.checkVisible_(None)
+            self.assertEqual(out.getvalue(), "")      # perhaps only drawn late
+            hud.checkVisible_(None)
         self.assertIn("HUD not visible after showing it", out.getvalue())
         self.assertTrue(hud._panel.isVisible())
+
+    def test_a_pill_that_was_only_late_is_left_alone(self):
+        # Ordering it out and in again fades it away for a quarter of a second.
+        hud = self._pill()
+        hud.showListening()
+        panel, orders = hud._panel, []
+
+        class Late:                            # visible from the second look on
+            looks = 0
+
+            def __getattr__(self, name):
+                if name.startswith("order"):
+                    orders.append(name)
+                return getattr(panel, name)
+
+            def occlusionState(self):
+                self.looks += 1
+                return AppKit.NSWindowOcclusionStateVisible * (self.looks > 1)
+
+        hud._panel = Late()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            hud.checkVisible_(None)
+            hud.checkVisible_(None)
+        self.assertEqual((out.getvalue(), orders), ("", []))
+        hud._panel = panel
 
     # -- listening ---------------------------------------------------------------
     def test_listening_and_transcribing_look_different(self):

@@ -59,7 +59,11 @@ class WinFlowApp(flow.FlowApp):
     def _start_the_press_that_waited(self) -> None:
         """Not on Windows: a press this soon may be the start of a shortcut
         (Ctrl+Win+Right), and one that comes while the microphone still closes is
-        not marked as having started the capture, so it could not be discarded."""
+        not marked as having started the capture, so it could not be discarded.
+        A ` pressed with it must not stay behind and lock the next recording."""
+        with self._state_lock:
+            if not self._capture_requested:
+                self._locked = False
 
     def _hud_apply(self, glyph: str) -> None:
         """The shell drives the HUD from the same status signal."""
@@ -325,6 +329,9 @@ class WinFlowApp(flow.FlowApp):
 
     def _install_lock_tap(self) -> bool:
         return True
+
+    def _arm_lock_tap(self) -> None:
+        """Nothing to switch on or off: the hook is there either way."""
 
     def _tap_enabled(self) -> bool:
         hook = self._hook

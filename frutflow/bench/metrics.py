@@ -119,7 +119,10 @@ def words(text: str) -> list:
                 while i < len(toks) and toks[i] in _UNITS and _UNITS[toks[i]] < 10:
                     frac += str(_UNITS[toks[i]])
                     i += 1
-                out.append(f"{value}.{frac}")
+                number = float(f"{value}.{frac}")
+                while i < len(toks) and toks[i] in _SCALES:     # "two point five million"
+                    number, i = number * _SCALES[toks[i]], i + 1
+                out.append(str(int(number)) if number == int(number) else f"{number:g}")
             else:
                 out.append(str(value))
             continue

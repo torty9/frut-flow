@@ -321,7 +321,7 @@ class ChoiceTests(_SettingsCase):
         self.assertIn("um", self.line(c, pop))
         for shown, words, cleanup, strength in (
                 ("Light", "keeps your wording", "local", "light"),
-                ("Full", "may reword", "local", "full"),
+                ("Full", "misheard", "local", "full"),
                 ("Off", "exactly as it was heard", "none", "full")):
             self.choose(c, "Clean up", shown)
             self.assertIn(words, self.line(c, pop))
@@ -452,6 +452,24 @@ class BannerTests(_SettingsCase):
             self.assertIsNotNone(c._banner)
         self.assertTrue(c._perm_rows["input"]["button"].isHidden())
         self.assertFalse(c._perm_rows["input"]["on"].isHidden())
+
+    def test_macos_is_asked_for_the_permissions_only_where_it_matters(self):
+        c, app = self.ctrl("General")
+        asked = mock.Mock(return_value=False)
+        with mock.patch.object(type(c), "_input_granted", asked):
+            c._tick()
+            asked.assert_not_called()            # 20-40 ms every second for nothing
+            app._tap_ok = False
+            c._tick()
+            asked.assert_called()
+            asked.return_value = True            # turned on in System Settings
+            c._tick()
+            self.assertIsNotNone(c._banner)      # "Restart früt Flow to finish…"
+            app._tap_ok = True
+            c.show_pane("Privacy")
+            asked.reset_mock()
+            c._tick()
+            asked.assert_called_once()
 
     def test_troubleshooting_buttons(self):
         c, app = self.ctrl("Advanced")

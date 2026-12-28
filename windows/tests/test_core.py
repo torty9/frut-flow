@@ -850,11 +850,14 @@ class SharedTextHelpers(unittest.TestCase):
 class QuickSecondPressTests(unittest.TestCase):
     def test_a_press_while_the_mic_closes_is_not_recorded_later(self):
         # The Mac starts it once the mic is closed; here it may be a shortcut.
+        import threading
         from frutflow_win.app import WinFlowApp
         app = WinFlowApp.__new__(WinFlowApp)
-        app._press_during_stop = app._key_down = True
+        app._state_lock, app._capture_requested = threading.RLock(), False
+        app._press_during_stop = app._key_down = app._locked = True
         app._request_capture = lambda *_a: self.fail("started a recording")
         app._start_the_press_that_waited()
+        self.assertFalse(app._locked)      # nor does its ` lock the next recording
 
 
 if __name__ == "__main__":

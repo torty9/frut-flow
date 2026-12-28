@@ -211,8 +211,8 @@ class Properties(unittest.TestCase):
         self.assertEqual(tidy_numbers(none), none)
         busy, idle = _best(text), _best(none)
         print(f"\n500 words: {busy * 1e6:.0f} us with 60 numbers, {idle * 1e6:.0f} us with none")
-        self.assertLess(busy, 0.001)
-        self.assertLess(idle, 0.0002)
+        self.assertLess(busy, 0.002)      # 0.55 ms alone, up to twice that beside 20 other suites
+        self.assertLess(idle, 0.0004)
 
     def test_no_catastrophic_backtracking(self):
         rng = random.Random(1)

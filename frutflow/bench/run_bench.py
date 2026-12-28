@@ -67,22 +67,31 @@ def load_real() -> list:
 
 
 def excluding_doubtful(clips: list, results: dict) -> "dict | None":
-    """WER with the differences review_real.py marked "reference doubtful" removed."""
+    """WER with the differences review_real.py marked "reference doubtful" removed.
+    raw_ideal and final share one reference, so their difference is what the cleanup
+    did; "wer_raw" is the engine against the words that were spoken. A mark counts only
+    where it still fits what was heard (they were made with an older engine setting)."""
     path = REAL / "doubtful.json"
     if not path.is_file():
         return None
     doubtful = json.loads(path.read_text("utf-8"))
-    t = dict.fromkeys(("er", "nr", "ef", "nf"), 0)
+    t = dict.fromkeys(("er", "nr", "ei", "ni", "ef", "nf"), 0)
     for c in clips:
         changes = doubtful.get(c.get("base", c["id"]), [])
-        for text, out, e, n in ((c["reference"], results[c["id"]]["raw"], "er", "nr"),
-                                (c["ideal"], results[c["id"]]["final"], "ef", "nf")):
-            s = metrics.score_words(metrics.adjust(metrics.words(text), changes), out)
+        r = results[c["id"]]
+        for text, out, e, n in ((c["reference"], r["raw"], "er", "nr"),
+                                (c["ideal"], r["raw"], "ei", "ni"),
+                                (c["ideal"], r["final"], "ef", "nf")):
+            ref = metrics.words(text)
+            s = min((metrics.score_words(x, out) for x in (metrics.adjust(ref, changes), ref)),
+                    key=lambda s: s["errors"])
             t[e] += s["errors"]
             t[n] += s["n"]
     return {"clips_marked": sum(c["id"] in doubtful for c in clips),
             "differences": sum(len(doubtful.get(c["id"], [])) for c in clips),
-            "wer_raw": t["er"] / max(1, t["nr"]), "wer_final": t["ef"] / max(1, t["nf"])}
+            "wer_raw": t["er"] / max(1, t["nr"]),
+            "wer_raw_vs_ideal": t["ei"] / max(1, t["ni"]),
+            "wer_final": t["ef"] / max(1, t["nf"])}
 
 
 def fingerprint(clips: list) -> str:
@@ -111,8 +120,8 @@ def select(synth: list, quick: bool) -> list:
 
 
 def summarise(clips: list, results: dict) -> dict:
-    """Accuracy totals. raw is scored against the spoken text; final, harm, fix
-    and clips worse/better against the ideal cleaned text."""
+    """Accuracy totals. wer_raw is scored against the spoken text; everything that
+    compares raw with final uses the ideal cleaned text for both."""
     t = dict.fromkeys((
         "words_spoken", "err_raw", "words_ideal", "err_final", "err_raw_ideal", "raw_correct", "harmed",
         "raw_wrong", "fixed", "ins_raw", "ins_final", "clips_worse", "clips_better",
@@ -144,9 +153,8 @@ def summarise(clips: list, results: dict) -> dict:
         t["names_total"] += len(c["names"])
         t["names_raw"] += metrics.name_hits(c["names"], r["raw"])
         t["names_final"] += metrics.name_hits(c["names"], r["final"])
-        for which, ref, hyp in (("raw", c["reference"], r["raw"]),
-                                ("final", c["ideal"], r["final"])):
-            pc = metrics.punct_caps(ref, hyp)
+        for which, hyp in (("raw", r["raw"]), ("final", r["final"])):
+            pc = metrics.punct_caps(c["ideal"], hyp)        # one reference: comparable
             t[f"cap_{which}"] += pc["cap"]
             t[f"end_{which}"] += pc["end"]
     n = max(1, len(clips))
@@ -302,8 +310,9 @@ def table(res: dict) -> str:
         x = acc.get("excluding_doubtful")
         if x:
             out.append(f"  excluding {x['differences']} 'reference doubtful' difference(s) in "
-                       f"{x['clips_marked']} clip(s): WER raw {x['wer_raw']:.2%}  "
-                       f"final {x['wer_final']:.2%}")
+                       f"{x['clips_marked']} clip(s): WER raw {x['wer_raw']:.2%} (vs spoken)"
+                       + (f"   vs ideal: raw {x['wer_raw_vs_ideal']:.2%} -> final "
+                          if "wer_raw_vs_ideal" in x else "  final ") + f"{x['wer_final']:.2%}")
         out.append(f"  name recall raw {o['name_recall_raw']:.1%}  final "
                    f"{o['name_recall_final']:.1%}  (of {o['counts']['names_total']})")
         out.append(f"  cleanup: harm {o['harm_rate']:.2%} ({o['counts']['harmed']}/"
