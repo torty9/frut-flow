@@ -1,7 +1,12 @@
 # früt Flow
 
-A local, private voice-dictation tool for macOS. Hold a hotkey, speak, release,
-and your words are typed into whatever app you're focused on.
+früt Flow is a free, open-source dictation app for Mac and Windows. Hold a hotkey,
+speak, release, and your words are typed into whatever app you're focused on.
+
+This page is about the Mac version: running it from source, permissions and
+settings. To just use it, get the [download](https://frut.energy/frutflow), which is
+signed by früt Flow's maker and approved by Apple. The Windows version has
+[its own page](../windows/README.md).
 
 Everything runs **on your machine** — Parakeet on the Apple-Silicon GPU by
 default. No account, no subscription, no API keys, and no audio or text ever
@@ -105,7 +110,7 @@ chmod +x run.sh
 otherwise any Python 3.10–3.14 it finds; it refuses 3.15+, for which
 onnxruntime has no macOS build yet), installs the Python deps, and launches the
 app. An existing `.venv` on a supported Python is reused, never rebuilt. The
-**first run downloads the speech model once** (~600 MB for the default Parakeet
+**first run downloads the speech model once** (about 2.5 GB for the default Parakeet
 model); after that it works fully offline.
 
 You can also just double-click **`Start früt Flow.command`** in Finder to launch
@@ -177,7 +182,7 @@ After granting, **fully quit and reopen** that program.
 
 1. Run `./run.sh`. You'll see `früt Flow is running.`
 2. Click into any text field (Slack, browser, Notes, your editor…).
-3. **Hold Right Option, speak, then release.** A second later the cleaned-up
+3. **Hold Right Option, speak, then release.** Right after that, the cleaned-up
    text is pasted at your cursor.
 
 Quit with `Ctrl-C`. (If you installed with `Install frut Flow.command`, the
@@ -241,8 +246,8 @@ took something back, and a transcribed recording keeps every word.
 ## Spoken punctuation
 
 The engines already punctuate from your pauses and intonation. On top of that,
-`cleanup: "basic"` (the default) converts punctuation you *say*, like Apple
-dictation or Wispr Flow:
+`cleanup: "basic"` (the default) converts punctuation you *say*, like other
+dictation apps do:
 
 | You say (English) | You get |
 |---|---|

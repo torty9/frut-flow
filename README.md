@@ -1,10 +1,15 @@
 # früt Flow
 
-**Free, open-source voice typing and dictation for Mac and Windows.** Hold a key,
-talk, let go, and your words are typed wherever your cursor is. The speech to text
-runs **on your own computer** (NVIDIA Parakeet), so no audio ever leaves your
-machine. No account, no subscription, no API keys, and it works offline after a
-one-time model download.
+**früt Flow is a free, open-source dictation app for Mac and Windows, and an offline
+alternative to other speech-to-text apps.** Hold a key, talk, let go, and your words
+are typed wherever your cursor is. The speech to text runs **on your own computer**
+(NVIDIA Parakeet), so no audio ever leaves your machine. No account, no subscription,
+no weekly word limit, no API keys, and it works offline after a one-time model
+download.
+
+**More than five times faster than Wispr Flow, a competing paid speech-to-text app, in our
+own test:** the text is there 0.09 seconds after you let go of the key, against 0.52.
+[How we tested](https://frut.energy/frutflow#speed)
 
 **[Website and downloads: frut.energy/frutflow](https://frut.energy/frutflow)**
 
@@ -25,7 +30,7 @@ app in Applications and opens it:
 curl -fsSL https://raw.githubusercontent.com/torty9/frut-flow/main/install.sh | sh
 ```
 
-**Mac, with the button.** Open the disk image, drag **frutflow** onto
+**Mac, with the button.** Open the disk image, drag **früt Flow** onto
 Applications, and open it from there. The app is signed and checked by Apple; the
 first time, macOS asks whether to open something from the internet: click **Open**.
 
@@ -64,6 +69,9 @@ Writing Style, Help, Settings and Quit.
 ## Features
 
 - **On‑device, private** transcription (Parakeet‑MLX on the GPU; `faster‑whisper` fallback).
+- **Works while you talk** (Mac): it transcribes and cleans up in your pauses, so most
+  of the text is ready when you let go of the key. On an M5 or newer it also uses the
+  chip's neural accelerators (macOS 26.2 or newer).
 - **Multilingual** — English, Spanish, and 23 more languages via the Parakeet v3
   model. Pick **Automatic / English / Español** in Settings ▸ General; Automatic detects the
   language of each dictation, and the cleanup rules follow (Spanish spoken
@@ -87,6 +95,31 @@ Writing Style, Help, Settings and Quit.
   that"*, *"actually never mind"*, …), the previous dictation is deleted instead of
   typed — but only while your cursor is still in the app you dictated into.
   Configurable in `~/.flowdictate/config.json` (`undo_phrases`).
+
+## Questions
+
+**Is früt Flow really free?** Yes. It's free and open source under the MIT license.
+There's no trial, no paid plan and no account.
+
+**How is it different from other speech-to-text apps?** Many of them work in the cloud, so
+your voice goes to a server. Many also want an account, or money once your free words
+run out. früt Flow runs on your own computer and is free, with no account and no weekly
+limit.
+
+**Does it work offline?** Yes. It downloads its speech models once (about 3.3 GB on a
+Mac, 1.8 GB on Windows). After that it needs no internet.
+
+**Which computers does it run on?** Macs with an Apple chip (M1 or newer) and macOS 14 or
+newer, and PCs with 64-bit Windows 10 or 11. There's no phone or Linux version.
+
+**How long can one recording be?** 2 minutes. You can change that in Settings, up to 10.
+
+**How fast is it?** In our own test, more than five times faster than Wispr Flow: with
+the same 63 recordings, the text was there 0.09 seconds after letting go of the key,
+and Wispr Flow's after 0.52. früt Flow was quicker every time (version 1.3.1, middle
+values, December 2026). Older Macs take longer, and we haven't timed Windows. früt Flow
+isn't connected to Wispr Flow or its makers.
+[How we tested](https://frut.energy/frutflow#timing)
 
 ## Windows
 
