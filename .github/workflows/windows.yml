@@ -58,6 +58,10 @@ jobs:
       - name: Fetch llama-server (pinned, checksummed)
         run: python windows/packaging/fetch_llama.py
 
+      # The models come from the cache above, so only this notices that they are gone.
+      - name: Are all models still where the app looks for them?
+        run: python windows/tests/check_sources.py
+
       - name: Tests that run anywhere
         working-directory: windows
         run: python -m unittest tests.test_core -v

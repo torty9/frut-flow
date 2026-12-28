@@ -20,6 +20,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import urllib.error
 import wave
 from pathlib import Path
 from unittest import mock
@@ -1149,6 +1150,94 @@ class Certificates(unittest.TestCase):
                 mock.patch.dict(sys.modules, {"certifi": None}):
             main._check_updates(report := {})
         self.assertEqual(self._verdict(**report)[0], 1)
+
+
+class ModelsThatMoved(unittest.TestCase):
+    """In December 2026 the speech models' pinned revisions vanished from Hugging Face:
+    every new setup ended with "404 Not Found"."""
+
+    DATA = b"the model" * 1000
+
+    def _fetch(self, *answers):
+        """Download one file; `answers` are what the places say, in turn. Returns the
+        repositories asked, and what is on disk afterwards."""
+        spec = models.ModelSpec(
+            "k", "Test model", "asr", "first/model", "0" * 40,
+            (models.ModelFile("a.bin", len(self.DATA), hashlib.sha256(self.DATA).hexdigest()),),
+            mirrors=(("second/model", "1" * 40), ("third/model", "2" * 40)))
+        asked, answers = [], list(answers)
+
+        def open_(req, timeout):
+            asked.append(req.full_url.split("/")[3])
+            answer = answers.pop(0)
+            if isinstance(answer, int):
+                raise urllib.error.HTTPError(req.full_url, answer, "no", {}, None)
+            if isinstance(answer, Exception):
+                raise answer
+            answer = io.BytesIO(answer)
+            answer.status = 200
+            return answer
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict("os.environ", {"LOCALAPPDATA": d}), \
+                mock.patch.object(models.time, "sleep"), mock.patch("builtins.print"), \
+                mock.patch.object(flow, "_web_opener") as opener:
+            opener.return_value.open = open_
+            try:
+                models.ensure(spec, log=lambda _line: None)
+                left = (spec.directory / "a.bin").read_bytes()
+            except Exception as e:  # noqa: BLE001
+                left = e
+        return asked, left
+
+    def test_a_file_that_is_gone_comes_from_the_next_place(self):
+        self.assertEqual(self._fetch(404, self.DATA), (["first", "second"], self.DATA))
+        self.assertEqual(self._fetch(401, 410, self.DATA),
+                         (["first", "second", "third"], self.DATA))
+
+    def test_a_place_with_another_file_is_not_believed(self):
+        other = bytes(len(self.DATA))
+        self.assertEqual(self._fetch(404, other, self.DATA),
+                         (["first", "second", "third"], self.DATA))
+        asked, problem = self._fetch(*[404, 404] + [other] * 4)
+        self.assertEqual(asked, ["first", "second"] + ["third"] * 4)
+        self.assertIn("checksum mismatch", str(problem))
+
+    def test_no_internet_is_not_tried_at_every_place(self):
+        asked, problem = self._fetch(*[OSError("offline")] * 4)
+        self.assertEqual((asked, str(problem)), (["first"] * 4, "offline"))
+        asked, problem = self._fetch(503, self.DATA)
+        self.assertEqual((asked, problem), (["first"] * 2, self.DATA))
+
+    def test_the_speech_models_have_several_places_and_every_file_a_checksum(self):
+        for spec in (*models.ASR_MODELS.values(), *models.LLM_MODELS.values()):
+            for f in spec.files:
+                self.assertRegex(f.sha256, r"^[0-9a-f]{64}$", f.name)
+            for _repo, revision in spec.sources:
+                self.assertRegex(revision, r"^[0-9a-f]{40}$")
+            self.assertEqual(len({repo for repo, _rev in spec.sources}), len(spec.sources))
+        for spec in models.ASR_MODELS.values():
+            self.assertGreaterEqual(len(spec.mirrors), 3)
+
+    def _check(self, answer):
+        spec = importlib.util.spec_from_file_location("check_sources",
+                                                      WIN / "tests/check_sources.py")
+        check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(check)
+        check.ask = answer
+        with mock.patch("builtins.print") as out:
+            return check.main(), " ".join(str(c.args[0]) for c in out.call_args_list)
+
+    def test_the_build_notices_when_a_model_has_no_place_left(self):
+        self.assertEqual(self._check(lambda _url: (302, {}))[0], 0)
+        self.assertEqual(self._check(lambda _url: (0, {}))[0], 0)          # no answer: no verdict
+        code, said = self._check(lambda url: (404 if "istupakov" in url else 302, {}))
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::", said)
+        for gone in ("parakeet-tdt-0.6b-v3", "Qwen2.5-3B", "mlx-community/Qwen"):
+            code, said = self._check(lambda url, gone=gone: (404 if gone in url else 302, {}))
+            self.assertEqual(code, 1, gone)
+        wrong = {"X-Linked-Size": "5", "X-Linked-ETag": '"' + "0" * 64 + '"'}
+        self.assertEqual(self._check(lambda _url: (302, wrong))[0], 1)
 
 
 class SilentUninstallNeverAsks(unittest.TestCase):

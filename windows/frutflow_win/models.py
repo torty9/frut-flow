@@ -13,7 +13,10 @@ the files that implement it here.
 
 Every file is pinned to a repository revision AND checked against its SHA-256
 after download, so what runs on your friend's PC is byte-for-byte what was
-tested. Downloads resume after an interruption.
+tested. That also allows several places for one model: in December 2026 the
+author of the speech models rebuilt both repositories, the pinned revisions were
+gone, and nobody could set up the app any more. Downloads resume after an
+interruption. tests/check_sources.py asks whether every file is still there.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import hashlib
 import os
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -39,7 +43,7 @@ def models_dir() -> Path:
 class ModelFile:
     name: str
     size: int
-    sha256: str | None = None   # None for tiny text files (config, vocab)
+    sha256: str
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,7 @@ class ModelSpec:
     revision: str
     files: tuple[ModelFile, ...]
     runtime_name: str = ""      # onnx-asr model name (asr) / gguf file (llm)
+    mirrors: tuple[tuple[str, str], ...] = ()   # (repo, revision): the same files again
     notes: dict = field(default_factory=dict, compare=False, hash=False)
 
     @property
@@ -58,13 +63,19 @@ class ModelSpec:
         return sum(f.size for f in self.files)
 
     @property
+    def sources(self) -> tuple[tuple[str, str], ...]:
+        return ((self.repo, self.revision), *self.mirrors)
+
+    @property
     def directory(self) -> Path:
         return models_dir() / self.repo.replace("/", "--") / self.revision[:12]
 
 
 _PARAKEET_FILES_V2 = (
-    ModelFile("config.json", 97),
-    ModelFile("vocab.txt", 9384),
+    ModelFile("config.json", 97,
+              "666903c76b9798caf2c210afd4f6cd60b08a8dbf9800ec8d7a3bc0d2148ac466"),
+    ModelFile("vocab.txt", 9384,
+              "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d"),
     ModelFile("nemo128.onnx", 139764,
               "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"),
     ModelFile("decoder_joint-model.int8.onnx", 8998286,
@@ -73,8 +84,10 @@ _PARAKEET_FILES_V2 = (
               "3e0581fda6ab843888b51e56d7ee78b6d5bc3237ec113af1f732d1d5286aa155"),
 )
 _PARAKEET_FILES_V3 = (
-    ModelFile("config.json", 97),
-    ModelFile("vocab.txt", 93939),
+    ModelFile("config.json", 97,
+              "666903c76b9798caf2c210afd4f6cd60b08a8dbf9800ec8d7a3bc0d2148ac466"),
+    ModelFile("vocab.txt", 93939,
+              "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"),
     ModelFile("nemo128.onnx", 139764,
               "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f"),
     ModelFile("decoder_joint-model.int8.onnx", 18202004,
@@ -88,12 +101,28 @@ ASR_MODELS = {
         "mlx-community/parakeet-tdt-0.6b-v2", "Parakeet v2 (English)", "asr",
         "istupakov/parakeet-tdt-0.6b-v2-onnx",
         "0bbb45a3365852604aef28b538a8f066f4ccaa85", _PARAKEET_FILES_V2,
-        runtime_name="nemo-parakeet-tdt-0.6b-v2"),
+        runtime_name="nemo-parakeet-tdt-0.6b-v2", mirrors=(
+            ("PalatineVision/parakeet-tdt-0.6b-v2-onnx",
+             "052046e18a9a122a786357e4fab1c0de0f7b9816"),
+            ("flowmind-app/parakeet-tdt-0.6b-v2-onnx",
+             "09a1206ca4a6744be3cf73fa8f49f96f7f1d3984"),
+            ("Unravler/parakeet-tdt-0.6b-v2-onnx",
+             "b441e556393fcefd2d041988660ff3e77d7c4a7d"),
+            ("WisemeAI/parakeet-tdt-0.6b-v2-int8",
+             "67ba3b8be1f710c74b8506eb3959193456bb0aa7"))),
     "mlx-community/parakeet-tdt-0.6b-v3": ModelSpec(
         "mlx-community/parakeet-tdt-0.6b-v3", "Parakeet v3 (25 languages)", "asr",
         "istupakov/parakeet-tdt-0.6b-v3-onnx",
         "8f23f0c03c8761650bdb5b40aaf3e40d2c15f1ce", _PARAKEET_FILES_V3,
-        runtime_name="nemo-parakeet-tdt-0.6b-v3"),
+        runtime_name="nemo-parakeet-tdt-0.6b-v3", mirrors=(
+            ("PalatineVision/parakeet-tdt-0.6b-v3-onnx",
+             "dd8c3667d2d809c335e70e874a8c832006c45cbc"),
+            ("DictionLabs/parakeet-tdt-0.6b-v3-onnx",
+             "9b3286ec44a7b31432247ca92ba9da9c84142f45"),
+            ("CoderViking/parakeet-tdt-0.6b-v3-onnx",
+             "ad1849a1fe068959738cdbf30f5c823b0e49553e"),
+            ("WisemeAI/parakeet-tdt-0.6b-v3-int8",
+             "b49f325517be55a28b4b03accad19d3a17c7180c"))),
 }
 
 LLM_MODELS = {
@@ -176,9 +205,8 @@ def _lock_for(spec: ModelSpec) -> threading.Lock:
         return _LOCKS.setdefault(spec.key + spec.revision, threading.Lock())
 
 
-def _url(spec: ModelSpec, name: str) -> str:
-    return (f"https://huggingface.co/{spec.repo}/resolve/{spec.revision}/"
-            f"{urllib.parse.quote(name)}")
+def file_url(repo: str, revision: str, name: str) -> str:
+    return f"https://huggingface.co/{repo}/resolve/{revision}/{urllib.parse.quote(name)}"
 
 
 def ensure(spec: ModelSpec, progress=None, cancel: threading.Event | None = None,
@@ -201,7 +229,7 @@ def ensure(spec: ModelSpec, progress=None, cancel: threading.Event | None = None
         for f in spec.files:
             final = d / f.name
             if final.is_file() and final.stat().st_size == f.size and (
-                    f.sha256 is None or _sha256(final) == f.sha256):
+                    _sha256(final) == f.sha256):
                 done_before += f.size
                 if progress:
                     progress(done_before, total)
@@ -221,19 +249,23 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+class _WrongFile(OSError):
+    """All of it arrived, but it isn't the file we know."""
+
+
 def _download_file(spec, f: ModelFile, final: Path, done_before: int, total: int,
                    progress, cancel) -> None:
     part = final.with_name(final.name + ".part")
+    sources = list(spec.sources)
     attempts = 0
     while True:
-        attempts += 1
         have = part.stat().st_size if part.exists() else 0
         if have > f.size:
             part.unlink()
             have = 0
         try:
             if have < f.size:
-                req = urllib.request.Request(_url(spec, f.name), headers={
+                req = urllib.request.Request(file_url(*sources[0], f.name), headers={
                     "User-Agent": "frutflow-windows",
                     **({"Range": f"bytes={have}-"} if have else {}),
                 })
@@ -257,16 +289,22 @@ def _download_file(spec, f: ModelFile, final: Path, done_before: int, total: int
                                 progress(done_before + min(have, f.size), total)
             if part.stat().st_size != f.size:
                 raise OSError(f"{f.name}: got {part.stat().st_size} of {f.size} bytes")
-            if f.sha256 is not None and _sha256(part) != f.sha256:
+            if _sha256(part) != f.sha256:
                 part.unlink()
-                raise OSError(f"{f.name}: checksum mismatch (download corrupted)")
+                raise _WrongFile(f"{f.name}: checksum mismatch (download corrupted)")
             os.replace(part, final)
             if progress:
                 progress(done_before + f.size, total)
             return
         except DownloadCancelled:
             raise
-        except Exception:
+        except Exception as e:
+            gone = isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404, 410, 451)
+            if (gone or isinstance(e, _WrongFile)) and len(sources) > 1:
+                print(f"[flow] {sources.pop(0)[0]} doesn't have {f.name} any more ({e}); "
+                      f"asking {sources[0][0]}.", flush=True)
+                continue
+            attempts += 1
             if attempts >= 4:
                 raise
             time.sleep(min(10, 2 ** attempts))
