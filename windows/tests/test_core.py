@@ -559,6 +559,25 @@ def _windows_seeds(reach: MacReach) -> set[str]:
     return seeds
 
 
+class HomeCurrency(unittest.TestCase):
+    """"Lunch was twelve fifty" is only written with "$" where people pay in dollars."""
+
+    def test_the_region_decides(self):
+        for code, dollars in (("USD", True), ("CAD", True), ("EUR", False), ("GBP", False), ("", True)):
+            with self.subTest(code), mock.patch.object(winplat, "home_currency", return_value=code):
+                self.assertEqual(platform_bind._dollars_at_home(), dollars)
+
+    def test_windows_is_asked_and_may_say_nothing(self):
+        def answer(locale, what, buf, size):
+            self.assertEqual((locale, what), (None, 0x15))
+            buf.value = "EUR "
+            return 5
+        with mock.patch.object(winplat, "kernel32", mock.Mock(GetLocaleInfoEx=answer)):
+            self.assertEqual(winplat.home_currency(), "EUR")
+        with mock.patch.object(winplat, "kernel32", None):
+            self.assertEqual(winplat.home_currency(), "")
+
+
 class SharedCodeStaysPortable(unittest.TestCase):
     """The flow.py code the Windows build runs must not reach a macOS API that
     platform_bind doesn't rebind — a Mac-side edit would otherwise break the

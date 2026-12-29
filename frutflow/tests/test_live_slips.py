@@ -21,6 +21,14 @@ class SecondHearingTests(unittest.TestCase):
         was = ["so it went up.".split()]
         self.assertEqual(flow._put_right(was, was)[0][0], "So")
 
+    def test_wanna_it(self):
+        for said, typed in (("I basically wanna it to look good.", "I basically want it to look good."),
+                            ("Wanna them to call you?", "Want them to call you?"),
+                            ("I wanna you to see it.", "I want you to see it.")):
+            self.assertEqual(flow.basic_cleanup(said), typed)
+        for said in ("I wanna go home.", "I wanna you know, go home.", "Do you wanna item two?", "Tell Hanna it broke."):
+            self.assertEqual(flow.basic_cleanup(said), said)
+
 
 if __name__ == "__main__":
     unittest.main()

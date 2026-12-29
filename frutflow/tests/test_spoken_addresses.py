@@ -130,7 +130,7 @@ class SpokenAddressTests(unittest.TestCase):
 
     def test_a_path_that_begins_with_its_slash(self):
         self._typed([
-            ("Create an endpoint at slash API slash users.", "Create an endpoint at /API/users."),
+            ("Create an endpoint at slash API slash users.", "Create an endpoint at /api/users."),
             ("When I open slash admin slash users I get a blank page.",
              "When I open /admin/users I get a blank page."),
             ("Rename the route from slash items slash all to slash items.",
@@ -138,9 +138,9 @@ class SpokenAddressTests(unittest.TestCase):
             ("Go to https colon slash slash northwind dot com slash about.",
              "Go to https://northwind.com/about."),
             ("Edit slash etc slash hosts and add this line.", "Edit /etc/hosts and add this line."),
-            ("What does slash API slash users return?", "What does /API/users return?"),
+            ("What does slash API slash users return?", "What does /api/users return?"),
             ("Our slash about slash team page is outdated.", "Our /about/team page is outdated."),
-            ("Open localhost 3000 slash admin slash users.", "Open localhost 3000/admin/users."),
+            ("Open localhost 3000 slash admin slash users.", "Open localhost:3000/admin/users."),
         ])
 
     def test_words_with_slashes_between_them_are_no_path(self):

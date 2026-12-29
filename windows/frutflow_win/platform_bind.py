@@ -52,6 +52,7 @@ REBOUND = (
     "_relaunch_app_detached", "_display_is_awake", "relative_time",
     "_stop_hang_diagnostics",
     "ensure_microphone_access", "_load_audio_file", "_write_private_text", "_this_version",
+    "_dollars_at_home",
 )
 
 
@@ -76,6 +77,13 @@ def _load_english_wordlist() -> None:
               flush=True)
     flow._ENGLISH_WORDS = frozenset(w.lower() for w in entries)
     flow._ENGLISH_PROPER_NOUNS = frozenset(w.lower() for w in entries if w[:1].isupper())
+    flow._ENGLISH_ONLY_NAMES = flow._ENGLISH_PROPER_NOUNS.difference(entries)
+
+
+def _dollars_at_home() -> bool:
+    """flow._dollars_at_home for Windows: the currency of the region you set."""
+    code = winplat.home_currency()
+    return not code or code in flow._DOLLAR_COUNTRIES
 
 
 def _focused_app_info():
@@ -263,6 +271,7 @@ def install() -> None:
     f.DEFAULT_CONFIG["hotkey"] = "ctrl+cmd"
     f._SUGGESTED_APP_STYLES = SUGGESTED_APP_STYLES
 
+    f._dollars_at_home = _dollars_at_home
     f._focused_app_name = _focused_app_name
     f._focused_app_info = _focused_app_info
     f.capture_dictation_context = capture_dictation_context

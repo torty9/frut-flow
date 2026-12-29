@@ -315,6 +315,18 @@ def _send(inputs: list) -> int:
     return sent
 
 
+def home_currency() -> str:
+    """The currency of the region set in Windows, as "USD" or "EUR"; "" if Windows doesn't say."""
+    if kernel32 is None:
+        return ""
+    buf = ctypes.create_unicode_buffer(16)
+    try:
+        kernel32.GetLocaleInfoEx(None, 0x15, buf, len(buf))        # LOCALE_SINTLSYMBOL
+    except Exception:  # noqa: BLE001
+        return ""
+    return buf.value.strip()[:3].upper()
+
+
 def key_is_down(vk: int) -> bool:
     return bool(user32.GetAsyncKeyState(vk) & 0x8000)
 

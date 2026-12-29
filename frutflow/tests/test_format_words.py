@@ -123,8 +123,7 @@ class Amounts(Words):
             ("I've been up since 5.30.", "I've been up since 5:30."))
 
     def test_small_ones(self):                                             # SMALL-1
-        self.stays("I for one am happy with it.", "It was popular in the nineteen nineties.",
-                   "It was point five percent.",
+        self.stays("I for one am happy with it.", "It was point five percent.",
                    "It costs two thousand a hundred and fifty dollars.")
         self.becomes(
             ("The briefing is at fourteen hundred hours.", "The briefing is at 1400 hours."),

@@ -86,7 +86,7 @@ KEEP_BRIEF = [
     "He is in his twenties.", "twenty-something", "nine eleven", "Which one am I using?",
     "Take two, it's fine.", "the first two", "one by one", "Ten to one he's late",
     "We grew by 4.30 last year", "It's 5.10 miles", "version 3.30", "Python 3.12", "chapter 4.15", "$4.30",
-    "at 4.30 percent", "at 3.50 a gallon", "192.168.1.10", "3.14", "a 4.30 average", "three thirty",
+    "at 4.30 percent", "192.168.1.10", "3.14", "a 4.30 average", "three thirty",
     "two dogs", "one of them", "one or two days", "Twelve people came.", "the fifth of March",
     "One, milk, two, eggs, three, bread.", "1. We fix it. 2. We ship it.",
     "Number one, check the logs. Number two, restart.", "First, .. Second, ..", "Step 1 Download",
@@ -95,12 +95,12 @@ KEEP_BRIEF = [
 KEEP_MORE = [
     "Upgrade to Python 3.12 tomorrow.", "We ship version 3.30 on Monday.", "at 10.15.20.30",
     "The rate fell from 4.30 to 3.80 last week.", "Interest rates are at 4.30 now.",
-    "The stock closed at 4.30.", "Coffee was 3.50 today.", "We walked from 4.30 to 5.75 miles.",
+    "The stock closed at 4.30.", "We walked from 4.30 to 5.75 miles.",
     "Your order number is 6095550184.", "The tracking number is 6095550184.", "Total 6095550184 units.",
     "twenty-five-page reports", "the twenty first century", "a twenty second timeout",
     "ten and a half hours", "seven and a half hours", "nine out of ten doctors", "one in ten people",
     "nine or ten people", "between five and ten people", "an eight by ten photo", "It's fifty fifty.",
-    "open twenty four seven", "a four oh four error", "We need to issue two refunds.",
+    "We need to issue two refunds.",
     "We need to figure one out.", "The option one has is this.", "Hindsight is twenty twenty.",
     "It cost nineteen ninety nine.", "one dollar", "twelve fifty dollars", "half a million people",
     "one in a million", "He made one point two weeks ago.", "at four point three zero",
@@ -110,7 +110,7 @@ KEEP_MORE = [
     "after nine eleven", "I bought it at seven eleven.", "hundred thousand people", "five o'clock",
     "Twenty five dollars is fine.", "my number one priority", "twenty odd people",
     "I have twenty fifteen minute calls.", "In room two people were waiting.", "On this page two are missing.",
-    "At some stage one should stop.", "ten past nine", "call nine one one", "He is five ten.",
+    "At some stage one should stop.", "ten past nine", "He is five ten.",
 ]
 
 

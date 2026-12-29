@@ -1151,15 +1151,21 @@ class StopTests(unittest.TestCase):
     def test_a_long_computation_stops_in_the_middle(self):
         import mlx.core as mx
         self.addCleanup(setattr, flow._AHEAD, "wanted", None)
-        for wanted in (None, lambda: True):              # a clip, or a pass that is still wanted
-            flow._AHEAD.wanted = wanted
-            flow._stop_inside(mx.zeros(3))
+        given = []
+        flow._AHEAD.wanted = None                        # a clip: nothing is waited for
+        flow._stop_inside(mx.zeros(3), given)
+        self.assertEqual(given, [])
+        flow._AHEAD.wanted = lambda: True                # a pass that is still wanted
+        for n in range(3):
+            flow._stop_inside(mx.full(3, n), given)
+            self.assertEqual([x.tolist() for x in given], [[n] * 3])     # never more on its way
         flow._AHEAD.wanted = lambda: False
         with self.assertRaises(flow._TalkedOn):
-            flow._stop_inside(mx.zeros(3))
+            flow._stop_inside(mx.zeros(3), given)
+        self.assertEqual(given, [])                      # nothing of it stays in memory
 
     @unittest.skipUnless(sys.platform == "darwin", "MLX")
-    def test_every_fourth_layer_of_the_encoder_can_stop(self):
+    def test_every_second_layer_of_the_encoder_can_stop(self):
         import mlx.core as mx
         from parakeet_mlx.attention import RelPositionMultiHeadAttention as Attention
         layers = [types.SimpleNamespace(self_attn=Attention.__new__(Attention)) for _ in range(9)]
@@ -1169,11 +1175,12 @@ class StopTests(unittest.TestCase):
             encoder=types.SimpleNamespace(layers=layers)))
         flow.ParakeetTranscriber._use_fast_attention(engine)
         scores, stopped = mx.arange(2 * 3 * 5, dtype=mx.float32).reshape(1, 2, 3, 5), []
-        with mock.patch.object(flow, "_stop_inside", lambda _x: stopped.append(1)):
+        with mock.patch.object(flow, "_stop_inside", lambda _x, given: stopped.append(given) or given.append(1)):
             for i, layer in enumerate(layers):
                 got = layer.self_attn.rel_shift(scores)
                 self.assertTrue(mx.array_equal(got, flow._shift_in_place(scores)))
-                self.assertEqual(len(stopped), i // 4 + 1)
+                self.assertEqual(len(stopped), i // 2 + 1)
+        self.assertEqual(stopped[-1], [])                # with the last layer it lets go of all
 
     @unittest.skipUnless(sys.platform == "darwin", "MLX")
     def test_the_speech_decoder_stops_between_two_steps(self):

@@ -257,7 +257,7 @@ class ParagraphTests(unittest.TestCase):
                 "yeah. Also, there will be a second page for the prices, and it should have a table with three "
                 "columns and a button under each of them. Put the smallest one on the left.")
         self.assertEqual([p.split()[0] for p in flow._paragraphs(text)], ["I", "Also,"])
-        self.assertEqual(len(flow._paragraphs(text.replace("But yeah.", "Part 2."))), 1)
+        self.assertEqual([p.split()[0] for p in flow._paragraphs(text.replace("But yeah.", "Part 2."))], ["I", "Part"])
 
 
 if __name__ == "__main__":
