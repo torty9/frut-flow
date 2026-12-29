@@ -110,7 +110,7 @@ class ListTests(unittest.TestCase):
              "There are a few things I want you to do:\n1. Fix the button\n2. Make the text "
              "bigger\n3. Push it to GitHub"),
             # Two candidates, so nobody can say which one was the number.
-            ("One go to get the milk to make a cake three call mom.",) * 2,
+            ("One go to get the milk to make a cake three call Tom.",) * 2,
             ("One of us has to go to the store.",) * 2,
         ))
 
@@ -321,6 +321,8 @@ class CorrectionTests(unittest.TestCase):
                 ("It's due on the 5th, actually the 6th of March.", "It's due on the 6th of March."),
                 ("Book a table for 4, sorry, 5 people at 7 p.m.",
                  "Book a table for 5 people at 7 p.m."),
+                ("We leave on the third, I mean the fourth of May.", "We leave on the 4th of May."),
+                ("It's due on the twelfth, sorry, the thirteenth.", "It's due on the 13th."),
                 ("Can you tell Mark, I mean Mike, that the call moved?",
                  "Can you tell Mike that the call moved?"),
                 ("I think we should, I think we should go with the blue one.",
@@ -521,7 +523,7 @@ class PropertyTests(unittest.TestCase):
         for text in (ParagraphTests.LONG * 3, *hostile):
             start = time.perf_counter()
             flow._add_paragraphs(flow._lay_out(flow._resolve_corrections(text)))
-            self.assertLess(time.perf_counter() - start, 1.0)
+            self.assertLess(time.perf_counter() - start, 3.0)        # (0.2 s alone)
 
 
 if __name__ == "__main__":

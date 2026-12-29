@@ -149,6 +149,12 @@ class ProofTests(unittest.TestCase):
                                  (" to| cold| too", 0, " too", 1), (" stop|.| Then", 1, " then", 2)):
             self.assertEqual(self._choose(says, p, new), on, (says, new))
 
+    def test_a_mark_that_is_there_already_is_not_put_in_again(self):
+        # "At 9 a..m.", "example..com": the model spells ".m" as two tokens.
+        for says, p, new in ((" 9| a|.m|.| We", 2, "."), (" example|.com| is", 1, "."),
+                             (" branch|.how| do", 1, "."), (" don|'t| go", 1, "'")):
+            self.assertIsNone(self._choose(says, p, new), (says, new))
+
     def test_a_small_word_may_be_misheard_too(self):
         self.assertEqual(self._choose(" it| of| and", 1, " off"), 2)
         self.assertIsNone(self._choose(" it| of| and", 1, " off", None))           # not for Light
@@ -318,14 +324,14 @@ class ProofreadTests(unittest.TestCase):
     def test_only_a_comma_in_front_of_a_link_costs_no_pass(self):
         self.assertEqual(self._run("We went home and it was late", {3: (0, ",")}),
                          ("We went home, and it was late", 1))
-        # A pair: the model sees the first before it can think of the second.
+        # A pair: the first pass wants the second one, too, so another confirms both.
         self.assertEqual(self._run("That is however not true and I know it",
                                    {2: (0, ","), 3: (0, ","), 5: (0, ",")}),
-                         ("That is, however, not true, and I know it", 3))
+                         ("That is, however, not true, and I know it", 2))
 
     def test_it_always_comes_to_an_end(self):
         # A comma behind every comma, a stop in the middle: nothing may keep it at one place.
-        for text, passes in (("Yes we can", 3), ("Yes and so", 1)):
+        for text, passes in (("Yes we can", 2), ("Yes and so", 1)):
             self.assertEqual(self._run(text, {}, wild=lambda last, n: ","),
                              (", ".join(text.split()), passes))
         self.assertEqual(self._run("we call them call them", {}, wild=lambda last, n: None),

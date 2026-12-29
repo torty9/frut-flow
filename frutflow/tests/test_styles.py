@@ -375,7 +375,7 @@ class StylePromptTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class StyledCleanTests(_Hermetic):
-    RAW = ("yeah that works for me, um, I'll I'll send over the deck tonight and we can "
+    RAW = ("yeah that works for me, um, I'll send over send over the deck tonight and we can "
            "go through it on the call tomorrow at 10.")
     GOOD = ("Yeah, that works for me. I'll send over the deck tonight, and we can go "
             "through it on the call tomorrow at 10.")
@@ -393,7 +393,7 @@ class StyledCleanTests(_Hermetic):
         out = flow.clean(self.RAW, self.cfg(style="polish"))
         self.assertEqual(str(out), self.GOOD)
         self.assertEqual(out.style, "polish")
-        self.assertIn("I'll I'll", out.verbatim)
+        self.assertIn("send over send over", out.verbatim)
         self.assertEqual(rep.calls[0]["cache_key"], "style:polish")
         self.assertTrue(rep.calls[0]["messages"][-1]["content"]
                         .startswith("<dictation>\n"))
@@ -402,7 +402,7 @@ class StyledCleanTests(_Hermetic):
         self.use_model("Sure! Here is a poem about decks.")
         out, log = self.quiet(flow.clean, self.RAW, self.cfg(style="polish"))
         self.assertEqual(out.style, "verbatim")
-        self.assertIn("I'll I'll send over the deck", str(out))
+        self.assertIn("I'll send over send over the deck", str(out))
         self.assertIn("not faithful", log)
         self.assertNotIn("deck", log)             # the log never quotes the dictation
 
@@ -475,9 +475,9 @@ class StyledCleanTests(_Hermetic):
                          "Hi Tom,\n\nSounds good to me.")
 
     def test_taught_corrections_and_fuzzy_still_run_after_the_model(self):
-        self.use_model("Please deploy the new build to Versal before the demo today.")
+        self.use_model("Please deploy the new build to Versel before the demo today.")
         with mock.patch.object(flow, "distinctive_terms", return_value=["Vercel"]):
-            out = flow.clean("please deploy the new build to Versal before the demo "
+            out = flow.clean("please deploy the new build to Versel before the demo "
                              "today", self.cfg(style="polish"))
         if flow.FUZZY_AVAILABLE:
             self.assertIn("Vercel", str(out))
@@ -642,11 +642,11 @@ class ContextCleanTests(_Hermetic):
     @unittest.skipUnless(flow.FUZZY_AVAILABLE, "rapidfuzz/jellyfish not installed")
     def test_clean_uses_screen_terms_only_when_allowed(self):
         ctx = {"app": "Mail", "terms": ["Vercel"]}
-        raw = "the deploy to Versal failed"
+        raw = "the deploy to Versel failed"
         self.assertIn("Vercel", str(flow.clean(raw, self.cfg(), ctx)))
-        self.assertIn("Versal", str(flow.clean(raw, self.cfg(context_awareness=False), ctx)))
-        self.assertIn("Versal", str(flow.clean(raw, self.cfg(fuzzy_correct=False), ctx)))
-        self.assertIn("Versal", str(flow.clean(raw, self.cfg(), {"app": "Mail"})))
+        self.assertIn("Versel", str(flow.clean(raw, self.cfg(context_awareness=False), ctx)))
+        self.assertIn("Versel", str(flow.clean(raw, self.cfg(fuzzy_correct=False), ctx)))
+        self.assertIn("Versel", str(flow.clean(raw, self.cfg(), {"app": "Mail"})))
 
     def test_capture_without_accessibility_is_empty_and_never_raises(self):
         with mock.patch.object(flow, "_ax_trusted", return_value=False):

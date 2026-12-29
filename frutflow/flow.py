@@ -18,6 +18,8 @@ First-time setup: python3 flow.py --setup   (writes ~/.flowdictate/config.json
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
 import functools
 import gc
 import json
@@ -1719,6 +1721,49 @@ def _clear_mlx_cache() -> int:
         return 0
 
 
+def _bring_back(models: list) -> int:
+    """Read a number from every 4 KB of the models' memory, eight places at a time, if macOS has
+    put it away on the SSD; how many MB of ours were there. It does so with what is not used,
+    within a minute if memory is short, and a pass gets it back one page after the other: 2 to
+    5 s for each model, when half of all dictations are over after 5. Asked for many at once the
+    SSD is five times as fast, and meanwhile numpy lets the microphone have Python. Once through
+    and never longer than 5 s: with hardly any memory left, what comes in pushes something else
+    out."""
+    began = time.monotonic()
+    try:
+        import ctypes
+        from concurrent.futures import ThreadPoolExecutor
+        from mlx.utils import tree_flatten
+        system, info = ctypes.CDLL(None), (ctypes.c_uint64 * 50)()
+        failed = system.task_info(system.mach_task_self(), 22, info,
+                                  ctypes.byref(ctypes.c_uint32(100)))
+        put_away = 0 if failed else info[15] >> 20           # TASK_VM_INFO, "compressed"
+        if put_away < 64:
+            return 0                                         # all there: this took no time
+        arrays = [a for m in models for _name, a in tree_flatten(m.model.parameters())]
+        # What the cleanup model has read of its prompt is of use only if it is there, too.
+        arrays += [a for m in models for c in getattr(m, "_cache", None) or ()
+                   for a in (getattr(c, "keys", None), getattr(c, "values", None)) if a is not None]
+        parts = []
+        for a in arrays:
+            try:
+                memory = np.array(a, copy=False).reshape(-1)         # the same, not a copy
+            except Exception:  # noqa: BLE001  a kind of number numpy doesn't know: a few MB
+                continue
+            # (At least 500 numbers each: with fewer numpy keeps Python to itself.)
+            memory = memory[::max(1, min(4096, memory.nbytes // 600) // memory.itemsize)]
+            parts += [memory[i:i + 2000] for i in range(0, len(memory), 2000)]
+
+        def read(part) -> None:
+            if time.monotonic() - began < 5.0:
+                np.max(part)
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(read, parts))
+        return put_away
+    except Exception:  # noqa: BLE001  then the models' own passes fetch them
+        return 0
+
+
 def _cap_mlx_cache(limit: "int | None") -> "int | None":
     """Let MLX keep at most `limit` bytes of scratch buffers; returns the cap before."""
     mx = sys.modules.get("mlx.core")
@@ -1862,6 +1907,17 @@ def _quiet_spot(audio, lo: int, hi: int) -> int:
     return lo + int(np.argmin(np.convolve(levels, np.ones(3), "valid"))) * _FRAME
 
 
+def _lost_its_end(before: list, now: list, whole: bool) -> bool:
+    """Are the words of `now` those of `before` without the last one or two? With `whole` they
+    were heard from the same moment on, otherwise only the end of `before` was heard again.
+    (An "um" at the end is no loss, nor is a letter: "because you are l" broke off there.)"""
+    return before[-1:] != [] and before[-1] not in _LIGHT_FILLERS and (
+        len(before[-1]) > 1 or before[-1].isdigit()) and any(
+        len(before) > n and (now == before[:-n] if whole else
+                             len(now) > 2 and now[-3:] == before[-3 - n:-n])
+        for n in (1, 2))
+
+
 class _TalkedOn(BaseException):
     """Ends a pass that was run ahead of the clip and has lost its point. Not an
     Exception, so that no fallback on the way up takes it for a failure and tries
@@ -1870,6 +1926,9 @@ class _TalkedOn(BaseException):
 
 _AHEAD = threading.local()      # .wanted: is the running pass still worth finishing?
                                 # .settled: so is this piece of the cleanup, come what may
+                                # .noted: what the judge is to be asked; .judging: it is; and
+                                # .seconds: so long it may take (clean); .words_first: see
+                                # local_repair
 
 
 def _stop_if_unwanted() -> None:
@@ -1893,7 +1952,8 @@ def _tdt_greedy_decode(model, features, lengths=None):
     tokens without waiting for the GPU at every step. The library fetches each token
     and duration before it goes on. Here the position and the predictor's state stay
     on the GPU, which gets the next four steps while the last four are read. What it
-    does past the end is thrown away. Nobody reads the confidence (1.0 below)."""
+    does past the end is thrown away. Nobody reads the confidence (1.0 below): where
+    the model wasn't sure, the words it might have written instead are noted (_rivals)."""
     import mlx.core as mx
     from parakeet_mlx import tokenizer
     from parakeet_mlx.alignment import AlignedToken
@@ -1907,14 +1967,14 @@ def _tdt_greedy_decode(model, features, lengths=None):
              + mx.expand_dims(predicted, 1))
         for layer in joint.joint_net:
             x = layer(x)
-        x = x[0, 0]
+        heard = x = x[0, 0]
         token = mx.argmax(x[:, :blank + 1], axis=1).astype(step.dtype)
         duration = durations[mx.argmax(x[:, blank + 1:], axis=1)]
         out, (h2, c2) = model.decoder(token[None], (h, c))
         spoken = token != blank              # only a new token changes the predictor
         stuck = mx.where(duration == 0, stuck + 1, 0)
         forced = stuck >= max_symbols
-        return (mx.concatenate([step, token, duration]),
+        return (mx.concatenate([step, token, duration]), heard,
                 step + duration + forced, mx.where(forced, 0, stuck),
                 mx.where(spoken, joint.pred(out), predicted),
                 mx.where(spoken, h2, h), mx.where(spoken, c2, c))
@@ -1922,6 +1982,7 @@ def _tdt_greedy_decode(model, features, lengths=None):
     results = []
     for b in range(batch):
         found, queued, step, length = [], [], 0, int(lengths[b])
+        rows, kept = [], []                  # of every step: what was chosen, and out of what
         encoded = joint.enc(features[b:b + 1])
         out, (h, c) = model.decoder(None, None)
         state = (mx.array([0]), mx.array([0]), joint.pred(out), h, c)
@@ -1929,8 +1990,10 @@ def _tdt_greedy_decode(model, features, lengths=None):
             _stop_if_unwanted()
             seen = []
             for _ in range(4):
-                row, *state = one_step(encoded, length - 1, *state)
+                before = state
+                row, heard, *state = one_step(encoded, length - 1, *state)
                 seen.append(row)
+                kept.append((heard, before))
             queued.append(mx.stack(seen))
             mx.async_eval(queued[-1], state)
             if len(queued) < 2:
@@ -1938,13 +2001,587 @@ def _tdt_greedy_decode(model, features, lengths=None):
             for step, token, duration in queued.pop(0).tolist():
                 if step >= length:
                     break
+                rows.append((step, token, duration))
                 if token != blank:
                     found.append(AlignedToken(
                         token, start=step * model.time_ratio,
                         duration=duration * model.time_ratio, confidence=1.0,
                         text=tokenizer.decode([token], model.vocabulary)))
+        # (It gets copies of the tokens. If it held the tokens that hold it, all the GPU has worked
+        # out here would stay in memory until Python looks for such circles.)
+        look = _Later(_rivals, model, encoded[0], length, rows, kept, [*map(copy.copy, found)])
+        for n, token in enumerate(found):
+            token.look, token.number = look, n
         results.append(found)
     return results, [None] * batch
+
+
+_MARKS = frozenset(".,?!:;")
+#: How much likelier the end of a sentence gets in a pause, after so many words without a mark
+#: (in the units of the model's own scores: 1.0 is nearly three times).
+_EASIER_END = [0.0] * 8 + [1.0] * 12 + [2.0] * 10 + [3.0] * 10 + [4.0] * 10 + [6.0]
+
+
+def _write_pieces(model, features, pieces: list, quiet) -> "list[list]":
+    """What the speech model writes for these pieces of a clip, each (first step, behind the
+    last) of what the encoder heard, as if a period stood in front of it. They are written side
+    by side: two minutes in pieces of seven seconds take hardly longer than one of them. In a
+    pause (`quiet`: 1.0 for each step of 80 ms in one, else 0.0) it ends a sentence the sooner,
+    the longer it has written on without a mark."""
+    import mlx.core as mx
+    from parakeet_mlx.alignment import AlignedToken
+    names, joint, blank = [*model.vocabulary, ""], model.joint, len(model.vocabulary)
+    begins, marks, ends = (mx.array([int(so(n)) for n in names]) for so in (
+        lambda n: n[:1] == "\u2581", _MARKS.__contains__, lambda n: n in (".", "?", "!")))
+    durations, easier = mx.array(model.durations), mx.array(_EASIER_END)
+    low, count, most = min(a for a, _b in pieces), len(pieces), model.max_symbols or 2 ** 30
+    sound = joint.enc(features[:, low:max(b for _a, b in pieces)])[0]
+    quiet = quiet[low:low + sound.shape[0]]
+    step, last = mx.array([a - low for a, _b in pieces]), mx.array([b - low - 1 for _a, b in pieces])
+    _out, state = model.decoder(None, None)
+    out, state = model.decoder(mx.array([[names.index(".")]]), state)
+    predicted = mx.repeat(joint.pred(out)[0], count, axis=0)
+    h, c = (mx.repeat(x, count, axis=1) for x in state)
+    plain = stuck = mx.zeros(count, dtype=step.dtype)
+    found, queued, going = [[] for _ in pieces], [], set(range(count))
+    while going:
+        _stop_if_unwanted()
+        seen = []
+        for _ in range(4):
+            at = mx.minimum(step, last)
+            x = sound[at] + predicted
+            for layer in joint.joint_net:
+                x = layer(x)
+            nearer = quiet[at] * easier[mx.minimum(plain, easier.size - 1)]
+            token = mx.argmax(x[:, :blank + 1] + ends * nearer[:, None], axis=1).astype(step.dtype)
+            jump = durations[mx.argmax(x[:, blank + 1:], axis=1)]
+            seen.append(mx.stack([step, token, jump]))
+            out, h2, c2 = _piece_on(model, token, h, c)
+            spoken = (token != blank)[:, None]
+            plain = mx.where(marks[token] == 1, 0, plain + begins[token])
+            stuck = mx.where(jump == 0, stuck + 1, 0)
+            forced = stuck >= most
+            step, stuck = step + jump + forced, mx.where(forced, 0, stuck)
+            predicted = mx.where(spoken, joint.pred(out), predicted)
+            h, c = mx.where(spoken, h2, h), mx.where(spoken, c2, c)
+        queued.append(mx.stack(seen))
+        mx.async_eval(queued[-1], step, stuck, plain, predicted, h, c)
+        if len(queued) < 2:
+            continue
+        for steps, tokens, jumps in queued.pop(0).tolist():
+            for n in list(going):
+                if steps[n] + low >= pieces[n][1]:
+                    going.discard(n)
+                elif tokens[n] != blank:
+                    found[n].append(AlignedToken(
+                        tokens[n], start=(steps[n] + low) * model.time_ratio,
+                        duration=jumps[n] * model.time_ratio,
+                        text=names[tokens[n]].replace("\u2581", " ")))
+    return found
+
+
+class _Later:
+    """Worked out when somebody first asks for it."""
+
+    def __init__(self, work, *args):
+        self.work, self.args, self.answer = work, args, None
+
+    def __call__(self):
+        if self.work is not None:
+            self.answer, self.work, self.args = self.work(*self.args), None, ()
+        return self.answer
+
+
+_UNSURE = math.log(0.95)     # a piece the speech model was less sure of has rivals:
+_RIVALS = 2                  # the next best ones, if they are
+_RIVAL_GAP = -2.5            # at most twelve times less likely
+_RIVAL_STEPS = 24            # behind one, the decoder has so many steps to find back to its way
+
+
+def _rivals(model, encoded, length: int, rows: list, kept: list, found: list) -> dict:
+    """The decoder takes the likeliest piece and never looks back: "if you have a store
+    idea". Where it wasn't sure, take the second or third best piece instead and let it go on
+    from there, all these ways side by side, until it is back on the way it went before. The
+    words that come out ("story") are noted at the word they would replace, by the number of its
+    first piece: {number: [(words written, words instead, how much less likely they sound)]}. In
+    half of the places where a word is wrong the right one is among them. Which it is the sound
+    can't tell, but the sentence can (_settle_rivals)."""
+    import mlx.core as mx
+    noted: "dict[int, list]" = {}
+    try:
+        blank, names, joint = len(model.vocabulary), model.vocabulary, model.joint
+        x = mx.concatenate([heard for heard, _state in kept[:len(rows)]])
+        pieces, jumps = x[:, :blank + 1], x[:, blank + 1:]
+        pieces = pieces - mx.logsumexp(pieces, axis=1, keepdims=True)
+        jumps = jumps - mx.logsumexp(jumps, axis=1, keepdims=True)
+        best, sure, rest = [], [], pieces
+        for _ in range(1 + _RIVALS):
+            best.append(mx.argmax(rest, axis=1, keepdims=True))
+            sure.append(mx.take_along_axis(rest, best[-1], axis=1))
+            rest = mx.put_along_axis(rest, best[-1], mx.array(-math.inf, rest.dtype), axis=1)
+        best, sure = mx.concatenate(best, axis=1), mx.concatenate(sure, axis=1)
+        mx.eval(best, sure, jumps)
+        best, sure, jumps = best.tolist(), sure.tolist(), jumps.tolist()
+        letters = _piece_letters(tuple(names))
+
+        # The way it went: where it stood after each step, and what the last two pieces were.
+        way, worth, last, count, before = {}, [0.0], (-1, -1), 0, []
+        for i, (_step, piece, _jump) in enumerate(rows):
+            before.append((last, count))
+            if piece != blank:
+                last, count = (last[1], piece), count + 1
+            worth.append(worth[-1] + sure[i][0] + max(jumps[i]))
+            way.setdefault((rows[i + 1][0] if i + 1 < len(rows) else length, *last), (i + 1, count))
+
+        # Where it wasn't sure of a word, or of one of two, the ear can still be asked about any
+        # other: then there is (words written, None, how to ask). See _names_it_may_be.
+        row = [i for i, (_step, piece, _jump) in enumerate(rows) if piece != blank]
+        words = []                           # [first piece, piece behind the last letters]
+        for k, token in enumerate(found):
+            if token.text[:1] == " " or not words:
+                words.append([k, k + 1])
+            elif letters[token.id]:
+                words[-1][1] = k + 1
+        doubtful = [min(s[0] for s in sure[row[a]:row[b - 1] + 1]) < _UNSURE for a, b in words]
+        for size in (1, 2):
+            for k in range(len(words) - size + 1):
+                a, b = words[k][0], words[k + size - 1][1]
+                text = "".join(t.text for t in found[a:b]).strip()
+                if not text or not any(doubtful[k:k + size]) and text not in _WANT_IT:
+                    continue
+                # From behind the piece in front of it to the one that comes next.
+                begin, end = row[a - 1] + 1 if a else 0, row[b] if b < len(row) else len(rows)
+                stop = rows[end][0] if end < len(rows) else length
+                if stop > rows[begin][0]:
+                    noted.setdefault(a, []).append((
+                        text, None, functools.lru_cache(maxsize=None)(functools.partial(
+                            _sounds_like, model, encoded[rows[begin][0]:stop], kept[begin][1][2:],
+                            worth[end] - worth[begin], end == len(rows)))))
+
+        ways = []                            # [step, piece, jump, worth]
+        for i, (first, *others) in enumerate(best):
+            if sure[i][0] >= _UNSURE:
+                continue
+            for piece, share in zip(others, sure[i][1:]):
+                if (share - sure[i][0] < _RIVAL_GAP or letters[piece] == letters[first]
+                        or re.search(r"\d", letters[piece] + letters[first])):
+                    continue                 # (only a mark or a capital; numbers stay)
+                jump = max(range(piece == blank, len(jumps[i])), key=jumps[i].__getitem__)
+                ways.append((i, piece, jump, share + jumps[i][jump]))
+        if not ways:
+            return noted
+
+        steps = mx.array(model.durations)
+        step, stuck = (mx.concatenate([kept[i][1][k] for i, *_ in ways]) for k in (0, 1))
+        predicted = mx.concatenate([kept[i][1][2] for i, *_ in ways])[:, 0]
+        h, c = (mx.concatenate([kept[i][1][k] for i, *_ in ways], axis=1) for k in (3, 4))
+        piece, jump, share = (mx.array([w[k] for w in ways]) for k in (1, 2, 3))
+        piece = piece.astype(step.dtype)
+        max_symbols, share = model.max_symbols or 2 ** 30, share.astype(encoded.dtype)
+        open_ways = {n: ([], *before[i], 0.0) for n, (i, *_rest) in enumerate(ways)}
+        for turn in range(_RIVAL_STEPS):
+            if turn:
+                x = encoded[mx.minimum(step, length - 1)] + predicted
+                for layer in joint.joint_net:
+                    x = layer(x)
+                said, ahead = x[:, :blank + 1], x[:, blank + 1:]
+                piece, jump = mx.argmax(said, axis=1).astype(step.dtype), mx.argmax(ahead, axis=1)
+                share = (mx.max(said, axis=1) - mx.logsumexp(said, axis=1)
+                         + mx.max(ahead, axis=1) - mx.logsumexp(ahead, axis=1))
+            else:
+                seen = []
+            duration = steps[jump]
+            out, h2, c2 = _piece_on(model, piece, h, c)
+            seen.append(mx.stack([step.astype(share.dtype), piece.astype(share.dtype),
+                                  duration.astype(share.dtype), share], axis=1))
+            stuck = mx.where(duration == 0, stuck + 1, 0)
+            forced, spoken = stuck >= max_symbols, (piece != blank)[:, None]
+            step, stuck = step + duration + forced, mx.where(forced, 0, stuck)
+            predicted = mx.where(spoken, joint.pred(out), predicted)
+            h, c = mx.where(spoken, h2, h), mx.where(spoken, c2, c)
+            if len(seen) < 4:
+                continue
+            _stop_if_unwanted()
+            for table in mx.stack(seen).tolist():
+                for n, (new, last, count, value) in list(open_ways.items()):
+                    at, token, forward, share_ = table[n]
+                    if token != blank:
+                        new, last = [*new, int(token)], (last[1], int(token))
+                    i, value = ways[n][0], value + share_
+                    at = min(int(at + forward), length)
+                    met = (len(rows), len(found)) if at == length else way.get((at, *last))
+                    if met is None or met[0] <= i:
+                        open_ways[n] = (new, last, count, value)
+                        continue
+                    del open_ways[n]
+                    end, upto = met
+                    # (Every piece makes a way less likely, so a longer one would never win.)
+                    value += 0.5 * (len(new) - (upto - count)) - (worth[end] - worth[i])
+                    swap = _whole_words([t.text for t in found], count, upto,
+                                        [names[t].replace("▁", " ") for t in new])
+                    if value > _RIVAL_GAP and swap and _may_be_rivals(*swap[1:]):
+                        noted.setdefault(swap[0], []).append((*swap[1:], value))
+            if not open_ways:
+                break
+            seen = []
+    except Exception as e:  # noqa: BLE001  a second opinion only
+        print(f"[flow] couldn't look for what else it may have been ({_what(e)}).", flush=True)
+    return noted
+
+
+@functools.lru_cache(maxsize=512)
+def _pieces_of(text: str, vocabulary: tuple) -> "list[int] | None":
+    """`text` in the pieces the speech model writes it with: the two neighbours that make the
+    piece with the lowest number are joined first, and so on. (The same as the model's own
+    pieces in all 1,544 words looked at.)"""
+    number = _piece_numbers(vocabulary)
+    parts = list(text.replace(" ", "▁"))
+    while True:
+        best = min(((number.get(a + b, math.inf), i) for i, (a, b) in enumerate(zip(parts, parts[1:]))),
+                   default=(math.inf, 0))
+        if best[0] == math.inf:
+            break
+        i = best[1]
+        parts[i:i + 2] = [parts[i] + parts[i + 1]]
+    return [number[p] for p in parts] if all(p in number for p in parts) else None
+
+
+@functools.lru_cache(maxsize=2)
+def _piece_numbers(vocabulary: tuple) -> dict:
+    return {piece: i for i, piece in enumerate(vocabulary)}
+
+
+@functools.lru_cache(maxsize=2)
+def _piece_letters(vocabulary: tuple) -> list:
+    return [_letters(piece) for piece in vocabulary] + [""]      # the last: nothing said
+
+
+def _sounds_like(model, sound, state: tuple, was: float, at_the_end: bool,
+                 text: str) -> "float | None":
+    """How likely is it that exactly `text` was said in these steps of 80 ms (`sound`), compared
+    with the words written there, whose worth `was` so much? 0: as likely; -3: 20 times less. The
+    best of all ways to spread its pieces over the steps. `state`: the predictor's in front."""
+    import mlx.core as mx
+    blank, durations = len(model.vocabulary), model.durations
+    pieces = _pieces_of(" " + text, tuple(model.vocabulary))
+    if not pieces:
+        return None
+    predicted, h, c = state
+    out, _state = model.decoder(mx.array([[p] for p in pieces]), (h, c))      # (time first)
+    x = sound[:, None] + mx.concatenate([predicted[0], model.joint.pred(out[:, 0])])[None]
+    for layer in model.joint.joint_net:
+        x = layer(x)
+    names, jumps = x[..., :blank + 1], x[..., blank + 1:]
+    names = names - mx.logsumexp(names, axis=-1, keepdims=True)
+    jumps = jumps - mx.logsumexp(jumps, axis=-1, keepdims=True)
+    said = names[:, mx.arange(len(pieces)), mx.array(pieces)]
+    mx.eval(said, none := names[..., blank], jumps)
+    said, none, jumps = said.tolist(), none.tolist(), jumps.tolist()
+    steps, last = len(said), len(pieces)
+    best = [[-math.inf] * (last + 1) for _ in range(steps + 1)]
+    best[0][0] = 0.0
+    for t in range(steps):
+        for u in range(last + 1):
+            value = best[t][u]
+            if value == -math.inf:
+                continue
+            for jump, share in zip(durations, jumps[t][u]):
+                to = t + jump
+                if to > steps:
+                    if not at_the_end:
+                        continue             # that would be past the next word
+                    to = steps
+                if u < last:
+                    best[to][u + 1] = max(best[to][u + 1], value + said[t][u] + share)
+                if jump:
+                    best[to][u] = max(best[to][u], value + none[t][u] + share)
+    got = best[steps][last]
+    return None if got == -math.inf else got - was
+
+
+def _piece_on(model, piece, h, c) -> tuple:
+    """The predictor one piece further, in several ways side by side. (Called as a whole it
+    takes them for one way with so many pieces.)"""
+    import mlx.core as mx
+    x, hs, cs = model.decoder.prediction["embed"](piece), [], []
+    for layer, h1, c1 in zip(model.decoder.prediction["dec_rnn"].lstm, h, c):
+        h2, c2 = layer(x[:, None], hidden=h1, cell=c1)
+        x = h2[:, 0]
+        hs.append(x)
+        cs.append(c2[:, 0])
+    return x, mx.stack(hs), mx.stack(cs)
+
+
+def _rivals_by_word(tokens: list) -> tuple:
+    """What _rivals noted for the words of a transcript: (number of the word, what is written
+    from there, what it may have been, how much less likely that sounded). With None for the
+    third, the fourth is a way to ask."""
+    out, k = [], -1
+    for t in tokens:
+        if k < 0 or t.text.startswith(" "):
+            k += 1
+            look = vars(t).get("look")
+            out += [(k, *rival) for rival in (look().get(t.number, ()) if look else ())]
+    return tuple(out)
+
+
+def _rivals_moved(rivals: list, was: list, now: list) -> "tuple[list, set]":
+    """(the rivals of the words `was`, where those stand in `now`; the numbers of all words there
+    that are the same). A rival whose words are not all there, side by side, is gone."""
+    from difflib import SequenceMatcher
+    to = {i + d: j + d for i, j, size in SequenceMatcher(
+        None, [*map(_letters, was)], [*map(_letters, now)], autojunk=False).get_matching_blocks()
+        for d in range(size)}
+    out = []
+    for k, old, *rest in rivals:
+        at = [to.get(i) for i in range(k, k + len(old.split()))]
+        if at and None not in at and at == [*range(at[0], at[0] + len(at))]:
+            out.append((at[0], old, *rest))
+    return out, set(to.values())
+
+
+def _whole_words(pieces: list, a: int, b: int, new: list) -> "tuple[int, str, str] | None":
+    """The pieces of a transcript from `a` to `b` might also be `new`. In whole words: (index of the
+    first piece, what is written there, what it would be). None unless both sides have words."""
+    first = a
+    if [*new, *pieces[b:], " "][0][:1] != " " or a < len(pieces) and pieces[a][:1] != " ":
+        first = max(0, a - 1)                # in the middle of a word
+        while first and pieces[first][:1] != " ":
+            first -= 1
+    end = b
+    while end < len(pieces) and pieces[end][:1] != " ":
+        end += 1
+    old = "".join(pieces[first:end]).split()
+    instead = "".join([*pieces[first:a], *new, *pieces[b:end]]).split()
+    starts = [i for i in range(first, end) if i == first or pieces[i][:1] == " "]
+    while old and instead and _letters(old[0]) == _letters(instead[0]):
+        del old[0], instead[0], starts[:1]
+    while old and instead and _letters(old[-1]) == _letters(instead[-1]):
+        old.pop(), instead.pop()
+    if not old or not instead or not starts:
+        return None
+    return starts[0], " ".join(old), " ".join(instead)
+
+
+_SAYS_THE_SAME = tuple(pair.split("=") for pair in (
+    "gonna=going to|wanna=want to|gotta=got to|kinda=kind of|sorta=sort of|dunno=don't know|"
+    "'cause=because|'em=them|can't=can not|won't=will not|n't= not|'re= are|'ll= will|"
+    "'ve= have|'m= am|'d= would|'s= is").split("|"))
+
+
+def _may_be_rivals(old: str, new: str, a_name: bool = False) -> bool:
+    """May the sentence decide between these words? Not about a number ("150", "850") or a
+    negation, which it can't know, not about more than three words, and not when both say the
+    same ("health care", "healthcare"; "I'm", "I am"). Not about addresses and single letters,
+    either, it makes a word of every "FM", and small words that sound the same it has settled
+    before ("their", "there are")."""
+    if not all(re.fullmatch(r"\W*[^\W\d_]+(?:['’-][^\W\d_]+)*\W*", w)
+               and (len(_letters(w)) > 1 or _letters(w) in ("a", "i")) for w in f"{old} {new}".split()):
+        return False
+    shouted = [w for w in old.split() if len(_letters(w)) > 1 and w.isupper()]
+    if shouted and not new.isupper() and not a_name:
+        return False
+    olds, news = ([_light_core(w) for w in t.split()] for t in (old, new))
+    if any(_LIGHT_SWAPS.get(a, frozenset()) & _LIGHT_SWAPS.get(b, frozenset()) for a in olds for b in news):
+        return False
+    if (max(len(olds), len(news)) > 3 or re.search(r"[\d$€£%]", old + new)
+            or _american(_letters(old)) == _american(_letters(new))):       # "flavour"
+        return False
+    if any([_light_meaning_word(w) for w in ws if _light_meaning_word(w)] for ws in (olds, news)):
+        return False
+
+    def spelled_out(t):
+        t = t.lower().replace("’", "'")
+        for short, long in _SAYS_THE_SAME:
+            t = t.replace(short, long)
+        return _letters(t)
+    return spelled_out(old) != spelled_out(new) and all(olds) and all(news)
+
+
+def _token_words(tokens: list) -> list:
+    """The tokens as one list for each word, its marks with it."""
+    out = []
+    for t in tokens:
+        if t.text.startswith(" ") or not out:
+            out.append([])
+        out[-1].append(t)
+    return out
+
+
+def _token_letters(word: list) -> str:
+    return "".join(c for t in word for c in t.text.lower() if c.isalnum() or c == "'")
+
+
+def _plain_words_in_a_row(words: list) -> "list[int]":
+    """For each of these words (_token_words): how many stand together without a mark there."""
+    out, run = [], 0
+    for word in words:
+        run += 1
+        if word[-1].text in _MARKS:
+            out += [run] * run
+            run = 0
+    return out + [run] * run
+
+
+def _same_words(old: list, new: list) -> list:
+    """Which words two transcripts of the same sound share, as difflib puts it, but only words that
+    were said at the same time ("no, no, we"). It is quicker, too."""
+    letters, out, i, m, j = [_token_letters(w) for w in new], [], 0, 0, 0
+    for x, word in enumerate(old):
+        said, at = _token_letters(word), word[0].start
+        while j < len(new) and new[j][0].start < at - 0.35:
+            j += 1
+        y = j
+        while y < len(new) and new[y][0].start <= at + 0.35 and letters[y] != said:
+            y += 1
+        if y < len(new) and new[y][0].start <= at + 0.35:
+            if x > i:
+                out.append(("replace" if y > m else "delete", i, x, m, y))
+            out.append(("equal", x, x + 1, y, y + 1))
+            i, m, j = x + 1, y + 1, y + 1
+    if i < len(old):
+        out.append(("replace" if m < len(new) else "delete", i, len(old), m, len(new)))
+    return out
+
+
+def _cut_up(begin: float, end: float, pauses: list, words: list, most: float) -> list:
+    """The seconds from `begin` to `end` in pieces of up to `most`, each cut at the end of the
+    longest of the `pauses` [(from, to)] in its second half, else where one of the `words` begins."""
+    out = []
+    while end - begin > most:
+        at = max(((b - a, b) for a, b in pauses if begin + most / 2 < b <= begin + most), default=(0, None))[1]
+        if at is None:
+            at = max((w for w in words if begin + most / 2 < w <= begin + most), default=begin + most)
+        out.append((begin, at))
+        begin = at
+    return [*out, (begin, end)]
+
+
+def _marks_from(tokens: list, again: list, least: int) -> list:
+    """The words of `tokens` with the marks and capitals that `again`, written from the same
+    sound, has where at least so many of them stand without a mark. No word comes from there,
+    none gets lost, and a mark that is there stays."""
+    def ends(word):
+        return word[-1].text in (".", "?", "!")
+
+    def written(word, capital, like):
+        """`word` with a capital or as it is, its other letters as large as those of `like`."""
+        if not capital and all(t.text == t.text.lower() for t in [*word, *like]):
+            return word
+        word = [copy.copy(t) for t in word]
+        large = [c.isupper() for t in like for c in t.text if c.isalnum() or c == "'"]
+        large[:1] = [capital]
+        for t in word:
+            t.text = "".join(c.upper() if (c.isalnum() or c == "'") and large and large.pop(0) else c
+                             for c in t.text)
+        return word
+
+    again = [t for t, then in zip(again, [*again[1:], None])     # "any patterns. in which": it
+             if then is None or t.text != "." or not re.match(r" [^\W\d_A-Z]", then.text)]   # went on
+    old, new = _token_words(tokens), _token_words(again)
+    plain, out, opens = _plain_words_in_a_row(old), [], False
+    for op, i, k, m, n in _same_words(old, new):
+        for x, word in enumerate(old[i:k], i):
+            # The words there now for its beginning and its end: "twelve we" is "12. We".
+            first, last = ((m + x - i,) * 2 if op == "equal" else
+                           (m if op == "replace" and x == i else None,
+                            n - 1 if op == "replace" and x == k - 1 else None))
+            if plain[x] >= least:
+                capital, like, marks = opens, [], []
+                if first is not None and new[first][0].text[1:2].isupper():
+                    # That of a sentence only behind the end of another: "break things. What you
+                    # need to move" may be here, and only the second "what you need" there.
+                    capital |= not out or ends(out[-1]) or first > 0 and not ends(new[first - 1])
+                if last is not None:
+                    like = new[last] if op == "equal" else []
+                    marks = [copy.copy(t) for t in new[last] if t.text in _MARKS and new[last][-1].text in _MARKS]
+                word = written(word, capital, like)
+                if marks and _token_letters(new[last]) and word[-1].text not in _MARKS:
+                    for t in marks[-1:]:         # at the end of this word, not where the other was
+                        t.start, t.duration = word[-1].end, 0.0
+                        t.end = t.start
+                        word.append(t)
+                opens = bool(marks) and ends(word)
+            else:
+                opens = False
+            out.append(word)
+    return [t for word in out for t in word]
+
+
+def _mend(left: list, again: list, right: list, end: float, start: float,
+          english: bool = True) -> "tuple[list, list, list]":
+    """(`left`, the words that were missing, `right`). There was a gap from `end` to `start`, in
+    seconds, and `again` was heard there, with about a second of the words on both sides. So
+    what is new lies between the last word known and the next one. Those two get the mark and
+    the capital they have now, because a sentence may go on there, or end."""
+    words, before, after = _token_words(again), _token_words(left[-12:]), _token_words(right[:12])
+
+    def twin(known, two, first):
+        """(start, end) of the same word at the same time (the two passes differ by a few steps of
+        80 ms). Perhaps it was written in two words there, or here it is `two`: "Goldfish", "Gold
+        fish". Or one of the passes misheard it."""
+        for said, n, alike, near in (([known], 1, 1.0, 0.35), ([known], 2, 1.0, 0.35),
+                                     (two, 1, 1.0, 0.35), ([known], 1, 0.6, 0.2)):
+            letters, at = "".join(map(_token_letters, said)), said[0][0].start
+            same = [k for k in range(first, len(words) - n + 1) if letters
+                    and _lev_sim("".join(map(_token_letters, words[k:k + n])), letters) >= alike
+                    and abs(words[k][0].start - at) < near]
+            if same:
+                k = min(same, key=lambda k: abs(words[k][0].start - at))
+                return k, k + n
+        return None
+
+    def behind(seconds, first):
+        return next((k for k in range(first, len(words))
+                     if (words[k][0].start + words[k][-1].end) / 2 > seconds), len(words))
+
+    known = twin(before[-1], before[-2:], 0) if before else None
+    first = known[1] if known is not None else behind(end, 0) if before else 0
+    follows = twin(after[0], after[:2], first) if after else None
+    last = follows[0] if follows is not None else behind(start, first) if after else len(words)
+    new = [t for word in words[first:last] for t in word]
+    if known is None:
+        new = _seam(left, new, right if follows is None else [], english)
+    if new and follows is not None and _token_letters(words[last]) == _token_letters(after[0]):
+        # "at most four times. Wait 2 seconds"
+        small = words[last][0].text.lstrip()[:1].islower()
+        right = [copy.copy(right[0]), *right[1:]]
+        right[0].text = re.sub(r"[^\W\d_]", lambda m: m.group().lower() if small else m.group().upper(),
+                               right[0].text, count=1)
+    elif new and after and after[0][0].text.lstrip()[:1].islower() and new[-1].text in (".", "?", "!"):
+        new.pop()
+    if new and known is not None:
+        size = len(left)
+        while size and not _token_letters([left[size - 1]]):
+            size -= 1
+        left = left[:size] + [t for t in words[first - 1] if not _token_letters([t])]
+    return left, new, right
+
+
+def _seam(left: list, new: list, right: list, english: bool = True) -> list:
+    """The tokens `new`, heard without their neighbours, made to fit between `left` and
+    `right`: without a word that is there already, a small letter where the sentence goes
+    on, no period in the middle of one."""
+    mine, before, after = _token_words(new), _token_words(left[-12:]), _token_words(right[:12])
+    if mine and before and _token_letters(mine[0]) == _token_letters(before[-1]):
+        mine = mine[1:]
+    if mine and after and _token_letters(mine[-1]) == _token_letters(after[0]):
+        mine = mine[:-1]
+    if not mine:
+        return []
+    if before and re.search(r"[.?!]\W*$", before[-1][-1].text):
+        head = mine[0][0]
+        head.text = re.sub(r"[^\W\d_]", lambda m: m.group().upper(), head.text, count=1)
+    elif english and before:
+        first, whole = mine[0][0], "".join(t.text for t in mine[0]).strip(" .,;:!?")
+        low = whole.lower()
+        if whole.istitle() and not re.match(r"I(?!\w)", whole) and (
+                low in _STYLE_STOPWORDS
+                or _is_ordinary_english(low) and low not in _english_proper_nouns()):
+            first.text = first.text.lower()
+    if after and after[0][0].text.lstrip()[:1].islower() and mine[-1][-1].text in (".", "?", "!"):
+        mine[-1].pop()
+    return [t for word in mine for t in word]
 
 
 def _cut_words(pieces: list, vocabulary: list) -> dict:
@@ -1973,7 +2610,12 @@ class Transcript(str):
     words: tuple = ()            # (word, start), only if these are the words of the text
     last_at: float = math.inf
     hole: bool = False           # the model went blank for a while, it seems (_lost_speech)
+    mended: float = math.inf     # it did, at that second, and was heard again there
     kept: float = 0.0            # so many seconds had been heard and settled before (_Kept)
+    look: "_Later | None" = None     # for the words it may have been instead (_rivals_by_word)
+
+    def __getstate__(self) -> dict:
+        return {k: v for k, v in vars(self).items() if k != "look"}      # (another process can't)
 
 
 _PAUSE_SECONDS = 0.8      # word start to word start across a sentence end; talking
@@ -1985,6 +2627,79 @@ def _sentence_pauses(words) -> tuple:
     return tuple((_plain_words(a[0])[-1:], _plain_words(b[0] + " " + c[0])[:2])
                  for a, b, c in zip(words, words[1:], words[2:])
                  if a[0][-1:] in (".", "?", "!") and b[1] - a[1] >= _PAUSE_SECONDS)
+
+
+def _put_right(was: list, now: list) -> list:
+    """The parts of a dictation in `was`, each a list of words, put right where they were heard
+    otherwise with more sound around them (`now`: the same parts). Where the words are the same,
+    their marks and capitals stay: a longer pass doesn't set them any better, and what is as it
+    was needn't be tidied up again. And where it passed over three words and more, those stay,
+    too: the longer a pass, the more likely the model goes blank for a moment."""
+    import difflib
+    a, b = ([x for n, part in enumerate(parts) for x in (*part, n)] for parts in (was, now))
+    word = lambda x: isinstance(x, str)              # (a number: here a part ends)
+    plain = lambda x: "".join(_plain_words(x)) if word(x) else x
+    count = lambda part: sum(word(x) and plain(x) not in ("", *_LIGHT_FILLERS) for x in part)
+    places = difflib.SequenceMatcher(None, [*map(plain, a)], [*map(plain, b)],
+                                     autojunk=False).get_opcodes()
+    new, group, stays = set(), [], set()             # the places that are taken from `now`
+    for n, (op, i, j, k, m) in enumerate([*places, ("equal", 0, len(a), 0, 0)]):
+        if op != "equal":
+            if not all(map(word, a[i:j] + b[k:m])):
+                return was                           # out of step
+            group.append((n, max(0, count(a[i:j]) - (m - k))))
+        elif count(a[i:j]):                          # (what is missing may go on behind a cut)
+            if sum(missing for _n, missing in group) < 3:
+                new.update(n for n, _missing in group)
+            else:
+                stays.update(plain(x) for n, _missing in group for x in a[places[n][1]:places[n][2]])
+            group = []
+    # "Hazel ladybug elbow glacier. Flour ladybug elbow glacier olive": said twice, and held against
+    # the wrong one. What stays would come once more.
+    if any(len(stays.intersection(map(plain, b[places[n][3]:places[n][4]]))) > 1 for n in new):
+        return was
+    said: list = [[]]
+    for n, (op, i, j, k, m) in enumerate(places):
+        part = b[k:m] if n in new else a[i:j]
+        if op == "equal":                            # the mark in front of what is new, and the
+            if n - 1 in new and word(part[0]) and b[k][0].lower() == part[0][0].lower():
+                part[0] = b[k][0] + part[0][1:]      # capital behind it, belong to it. No more
+            if n + 1 in new and word(part[-1]):      # than that: "turns, Hazel", "red. zebras"
+                part[-1] = part[-1].rstrip(".,;:?!") + b[m - 1][len(b[m - 1].rstrip(".,;:?!")):]
+        for x in part:
+            if word(x):
+                said[-1].append(x)
+            else:
+                said.append([])
+    for old, part in zip(was, said):
+        while part and not plain(part[-1]):          # a dash
+            part.pop()
+        while part and not plain(part[0]):
+            part.pop(0)
+        part[:] = part or old
+        if part and part[-1][-1] not in ".?!":       # the words behind it begin a new sentence
+            part[-1] = part[-1].rstrip(",;:-") + old[-1][-1]
+        if part and _may_capitalize(part[0], 0):     # ("iPhone sales went up" begins small)
+            part[0] = part[0][0].upper() + part[0][1:]
+    return said[:-1]
+
+
+_HEARD_FIRST = 1.5           # so far ahead (see _RIVAL_GAIN) is what was heard first
+
+
+def _heard_first(was: list, said: list) -> list:
+    """The words that `said` has in place of others in `was`, and those, as rivals (_rivals_by_word)."""
+    from difflib import SequenceMatcher
+    places = SequenceMatcher(None, [*map(_letters, was)], [*map(_letters, said)], autojunk=False)
+    rivals = []
+    for op, i, j, k, m in places.get_opcodes():
+        now, then = " ".join(said[k:m]), " ".join(was[i:j])
+        if op == "replace" and _may_be_rivals(now, then):
+            if now[:1].islower() and (not i or was[i - 1][-1] in ".?!"):
+                # It began a sentence then, and doesn't now: "harbor, Scarlet flowers".
+                then = re.sub(r"[\w'’]+", lambda m: _in_small(m.group()), then, count=1)
+            rivals.append((k, now, then, _HEARD_FIRST))
+    return rivals
 
 
 class _Kept(NamedTuple):
@@ -1999,6 +2714,9 @@ class _Kept(NamedTuple):
                                          # or up to the first other one ("no, no, no, we")
     before: "_Kept | None" = None        # as it was before the cut
     tried: int = 0                       # no cut up to here again: it was no good
+    between: float = 0.0                 # the second half way between the words around the cut
+    sure: bool = False                   # heard once more since, with more behind it (heard_better)
+    look: "_Later | None" = None         # Transcript.look for the text
 
     def further(self, heard, upto: int, pauses: _Pauses) -> "_Kept":
         """`heard` is what a pass found from here to the sample `upto`. Keep its last finished
@@ -2006,15 +2724,17 @@ class _Kept(NamedTuple):
         wrote a period and a capital, it took you 0.6 s to the next word, and it was quiet.
         And it must have heard 1.5 s behind that: the end of a recording is easily misheard.
         (Nor is a cut made behind less than 5 s: it would not be worth it.) A transcript with
-        a hole settles nothing, because nobody would listen to that place again."""
+        a hole settles nothing, because nobody would listen to that place again, and a mended
+        one only what is in front of it: next time the model may not go blank at all."""
         if getattr(heard, "hole", False):
             return self
+        mended = getattr(heard, "mended", math.inf)
         words, now = getattr(heard, "words", ()), (upto - self.at) / SAMPLE_RATE
         for k in range(len(words) - 1, 0, -1):
             (last, began), (first, at) = words[k - 1], words[k]
             if at < 5.0:
                 break
-            if (now - at < 1.5 or at - began < 0.6 or last[-1] not in ".?!"
+            if (now - at < 1.5 or at > mended or at - began < 0.6 or last[-1] not in ".?!"
                     or not first[:1].isupper()):
                 continue
             behind = _plain_words(" ".join(w for w, _at in words[k:]))
@@ -2025,7 +2745,8 @@ class _Kept(NamedTuple):
             if other and cut is not None and cut > max(self.at, self.tried):
                 return _Kept(cut, " ".join([self.text, *(w for w, _at in words[:k])]).strip(),
                              self.pauses + _sentence_pauses(words[:k + 2]),
-                             tuple(behind[:other + 1]), self)
+                             tuple(behind[:other + 1]), self, between=here + (began + at) / 2,
+                             look=_Later(self._rivals, heard, k))
         return self
 
     def fits(self, heard) -> bool:
@@ -2037,12 +2758,67 @@ class _Kept(NamedTuple):
             tuple(_plain_words(heard)[:len(self.behind)]) == self.behind
             and not getattr(heard, "hole", False))
 
+    def cuts(self) -> list:
+        """The beginning, and every cut since."""
+        return [self] if self.before is None else [*self.before.cuts(), self]
+
+    def heard_better(self, words: list, low: "_Kept", high: "_Kept", look=None) -> "_Kept":
+        """The same cuts, but what is kept between two of them put right by what a later pass
+        heard there: `words`, as (word, second of the recording). The clock tells where a cut is
+        among them: the same word begins at the same moment in every pass (0.08 s more or less),
+        and the two around a cut are 0.6 s apart. `look`: Transcript.look of that pass."""
+        cuts = self.cuts()
+        first, last = cuts.index(low), cuts.index(high)
+        inside = list(zip(cuts[first:last], cuts[first + 1:last + 1]))
+        here = [[n for n, (_w, at) in enumerate(words) if a.between <= at < b.between]
+                for a, b in inside]
+        right = _put_right([b.text[len(a.text):].split() for a, b in inside],
+                           [[words[n][0] for n in part] for part in here])
+        made = low
+        for n, (a, b) in enumerate(zip(cuts[first:], cuts[first + 1:])):
+            was, pauses = b.text[len(a.text):].split(), b.pauses[len(a.pauses):]
+            said, there = was, []
+            if n < len(inside):
+                said, there = right[n], here[n]
+                if here[n]:
+                    pauses = _sentence_pauses(words[here[n][0]:here[n][-1] + 3])
+            made = b._replace(text=" ".join([made.text, *said]).strip(), before=made,
+                              pauses=made.pauses + pauses, sure=b.sure or n < len(inside),
+                              look=_Later(made._rivals_again, a, b, was, said, there and look,
+                                          [words[i][0] for i in there], there[0] if there else 0))
+        return made
+
+    def _rivals_again(self, a: "_Kept", b: "_Kept", was: list, said: list, look, again: list,
+                      first: int) -> tuple:
+        """The rivals here, and those of the words `said`, which are kept behind them now. They
+        `was` something else between the cuts `a` and `b`, until a later pass heard the words
+        `again` there, from its word number `first` on. That one had more sound around it: where
+        a word is the same in both, its doubts count, or that it has none. Another word is not
+        always the better one ("the veseline system" for "the design system"): between what was
+        heard first and what is heard since the sentence decides."""
+        size, begin = len(self.text.split()), len(a.text.split())
+        old = [(k - begin, *rest) for k, *rest in (b.look() if b.look else ()) if k >= begin]
+        new = [(k - first, *rest) for k, *rest in (look() if look else ()) if k >= first]
+        new, heard = _rivals_moved(new, again, said)
+        old = [r for r in _rivals_moved(old, was, said)[0]
+               if r[-1] == _HEARD_FIRST or heard.isdisjoint(range(r[0], r[0] + len(r[1].split())))]
+        return (self.look() if self.look else ()) + tuple(
+            (k + size, *rest) for k, *rest in new + old + _heard_first(was, said))
+
+    def _rivals(self, heard, upto=math.inf) -> tuple:
+        """The rivals here, and those in the first `upto` words of what was heard behind it."""
+        size = len(self.text.split())
+        here, behind = (look() if look else () for look in (self.look, getattr(heard, "look", None)))
+        return here + tuple((k + size, old, *rest) for k, old, *rest in behind
+                            if k + len(old.split()) <= upto)
+
     def join(self, heard):
         """What was kept and what a pass heard behind it, as one transcript."""
         if self.before is None:
             return heard
         out = Transcript(f"{self.text} {heard}".strip())
         out.pauses = self.pauses + tuple(getattr(heard, "pauses", ()))
+        out.look = _Later(self._rivals, heard)
         out.kept = self.at / SAMPLE_RATE
         out.last_at = out.kept + getattr(heard, "last_at", math.inf)
         return out
@@ -2110,6 +2886,35 @@ def _use_neural_accelerators(model) -> bool:
     return kind is Layer
 
 
+def _read_no_sound_behind_the_end() -> None:
+    """parakeet-mlx (0.5.2) cuts the sound into slices of 512 samples but counts them as if
+    they were 400 long, so the last one reads up to 112 numbers behind the end of its memory.
+    Those are multiplied by 0, which is fine unless what lies there happens to be "not a
+    number": then every value of the clip is, and "A table for two, not ten." came out as 2,100
+    letters of "<unk><unk>". (Not from our microphone: it delivers whole steps of 160 samples,
+    and with those the slices end where the sound does. But from a file, or a part of a clip.)
+    The same slices, with zeros behind the end."""
+    import mlx.core as mx
+    from parakeet_mlx import audio
+    if getattr(audio.stft, "in_bounds", False):
+        return
+    original = audio.stft
+
+    def stft(x, n_fft, hop_length=None, win_length=None, window=None, axis=-1, pad_mode="reflect"):
+        if (window is None or not win_length or not hop_length or win_length > n_fft
+                or pad_mode != "reflect" or x.ndim != 1 or x.size <= n_fft // 2):
+            return original(x, n_fft, hop_length, win_length, window, axis, pad_mode)
+        side = n_fft // 2
+        x = mx.concatenate([x[1:side + 1][::-1], x, x[-(side + 1):-1][::-1],
+                            mx.zeros(n_fft - win_length, dtype=x.dtype)])
+        count = (x.size - n_fft + hop_length) // hop_length
+        window = mx.pad(window, [(0, n_fft - win_length)])
+        return mx.fft.rfft(mx.as_strided(x, shape=[count, n_fft], strides=[hop_length, 1]) * window)
+
+    stft.in_bounds = True
+    audio.stft = stft
+
+
 class ParakeetTranscriber:
     """On-device speech-to-text via NVIDIA Parakeet (parakeet-mlx), running on the
     Apple-Silicon GPU through MLX. Nothing leaves the Mac.
@@ -2138,8 +2943,13 @@ class ParakeetTranscriber:
     _LOSS_CHECK_SECONDS = 3.0
     _LOSS_GAP_SECONDS = 1.5      # no word for this long...
     _LOSS_GAP_SOUND = 0.35       # ...while this share of it is sound
+    _LOSS_GAP_SOFTER = 6.0       # that is no more than this many dB softer than your words
+    _LOSS_STUMBLE_SECONDS = 5.0  # a shorter gap in a sentence that goes on is mostly a stumble
+    _LOSS_STUMBLE_WORDS = 5      # unless there are so many words in it
+    _LOSS_TAIL_SECONDS = 1.0     # at the very end less is enough: nothing comes after it
     _LEAD_IN_SECONDS = 0.15      # opening silence left for the second try
     _LOSS_MIN_WORDS = 3          # which must find this many more to be believed
+    _LOSS_PLACES = 4             # so many places at most: each costs a short pass
 
     #: What the model answers to a key press without speech. On real room sound it
     #: typed one of these 40 times out of 42. Dropped only when the clip never gets
@@ -2172,6 +2982,7 @@ class ParakeetTranscriber:
         from parakeet_mlx import from_pretrained
         import mlx.core as mx
         from parakeet_mlx.audio import get_logmel
+        _read_no_sound_behind_the_end()
         # Long-audio chunking reuses the library's OWN token-merge + sentence
         # helpers so we inherit its tested overlap-merge behaviour (the file-path
         # chunk route needs ffmpeg, which isn't installed — see _transcribe_chunked).
@@ -2350,23 +3161,31 @@ class ParakeetTranscriber:
                 print(f"[flow] long-audio chunking failed ({e}); using whole-clip.",
                       flush=True)
         result = self._decode(audio)
-        text = (result.text or "").strip()
-        hole = self._lost_speech(recorded, result)
+        hole = self._lost_speech(recorded, result, stumbles=True)
         if hole:
-            text = self._retry_without_lead_in(recorded, text)
+            first, result = result, self._hear_again(recorded, result)
+            hole = self._lost_speech(recorded, result)
+            if hole and result is not first:         # it went blank once more, further on
+                result = self._hear_again(recorded, result)
+                hole = self._lost_speech(recorded, result)
+            if hole:
+                result = self._retry_without_lead_in(recorded, result)
+                hole = self._lost_speech(recorded, result)
+        text = (result.text or "").strip()
         if text.strip(" .,!?…").lower() in self._SILENCE_WORDS:
             loudest = _loudest_moment_dbfs(recorded)
             if loudest < self._SILENCE_DBFS:
                 print(f"[flow] nothing was said (loudest moment {loudest:.0f} dBFS): "
                       "ignoring the engine's one-word guess.", flush=True)
                 return ""
-        return self._with_pauses(text, result, hole)
+        return self._with_pauses(text, result, bool(hole))
 
     def _with_pauses(self, text: str, result, hole: bool = False) -> str:
         """`text`, remembering when its words began and where you paused."""
         try:
             out, words = Transcript(text), []        # [text, start] per spoken word
-            for t in (t for s in result.sentences for t in s.tokens):
+            tokens = [t for s in result.sentences for t in s.tokens]
+            for t in tokens:
                 if t.text.startswith(" ") or not words:
                     words.append([t.text, t.start])
                 else:
@@ -2374,8 +3193,9 @@ class ParakeetTranscriber:
             words = [(w.strip(), at) for w, at in words if w.strip()]
             out.pauses = _sentence_pauses(words)
             if [w for w, _at in words] == text.split():      # else it was decoded again
-                out.words = tuple(words)
+                out.words, out.look = tuple(words), _Later(_rivals_by_word, tokens)
             out.hole = hole
+            out.mended = getattr(result, "mended", math.inf)
             out.last_at = words[-1][1] if words else 0.0
             return out
         except Exception:  # noqa: BLE001  a hint for the layout, nothing more
@@ -2399,13 +3219,111 @@ class ParakeetTranscriber:
             if not mx.isfinite(features).all():
                 # A lone click in two minutes of digital silence is too much for 16
                 # bits, and what is no number is typed as "<unk>", 75,000 letters of it.
+                if not mx.isfinite(mel).all():
+                    print("[flow] the sound came out of the graphics chip broken: once more.",
+                          flush=True)
+                    mel = self._get_logmel(mx.array(audio), self.model.preprocessor_config)
                 features, lengths = self.model.encoder(mel)
             features = features.astype(mx.float32)
             tokens, _ = self.model.decode(features, lengths)
-            tokens = self._finish_words(features, tokens[0])
+            tokens = self._with_marks(features, tokens[0])
+            tokens = self._finish_words(features, tokens)
             return self._sents_to_result(self._toks_to_sents(tokens))
         finally:
             mx.set_memory_limit(shared._usual_memory_limit)
+
+    _PLAIN_WORDS = 30            # so many words without a mark: it has stopped writing them
+    _PLAIN_PAUSE_SECONDS = 0.15  # so long between two words, and a sentence may have ended there
+    _PLAIN_PIECE_SECONDS = 3.0   # written again in pieces of up to this long
+    _PLAIN_RUN_UP_SECONDS = 4.0  # each with so much in front of it to get into its stride
+    #: What came of it in the last pass: the words of such places with their marks, and up to
+    #: which second. The next pass of the dictation, and the one after the key, go on from there.
+    _marked = ((), -math.inf)
+
+    def _with_marks(self, features, tokens: list) -> list:
+        """Now and then the model stops writing periods, commas and capitals in the middle of a
+        dictation, and never starts again, because it goes by what it has written so far: 293
+        words came out as one sentence. Or it begins in small letters behind a cut and stays
+        like that. It does hear where the sentences end. The period came second there, by a hair
+        the first time and by more each time it had been left out. So where it has written that
+        many words without a mark, have it write them once more from what it heard, a few
+        seconds at a time and each as if a period stood in front, taking a pause for an end the
+        sooner the longer that goes on. Only the marks and capitals of that count."""
+        try:
+            words, least = _token_words(tokens), self._PLAIN_WORDS
+            bare = [n >= least for n in _plain_words_in_a_row(words)]
+            if not any(bare):
+                return tokens
+            known, upto = self._marks_known(words)
+            if known:
+                words = _token_words(_marks_from(tokens, known, least))
+            size, step = features.shape[1], self.model.time_ratio
+            places, k, row = [], 0, _plain_words_in_a_row(words)
+            while k < len(words):
+                here, k = words[k:k + row[k]], k + row[k]
+                new = [w[0].start for w in here if w[0].start >= upto]
+                if len(new) >= least:        # what follows a place known already is short mostly
+                    places.append((new, words[k][0].start if k < len(words) else size * step))
+            if places:
+                quiet = np.zeros(size, np.float32)
+                runs = [(a[-1].end, b[0].start) for a, b in zip(words, words[1:])]
+                for a, b in zip(words, [*words[1:], None]):
+                    end = size * step if b is None else b[0].start
+                    if end - a[-1].end >= self._PLAIN_PAUSE_SECONDS:     # (a mark comes right behind the word)
+                        quiet[round(a[-1].start / step) + 1:round(end / step) + 1] = 1.0
+                pieces = [(max(new[0], a - self._PLAIN_RUN_UP_SECONDS * (a > new[0])), a, b)
+                          for new, end in places
+                          for a, b in _cut_up(new[0], end, runs, new, self._PLAIN_PIECE_SECONDS)]
+                steps = [(round(a / step), min(size, max(round(a / step) + 1, round(b / step))))
+                         for a, _at, b in pieces]
+                again: list = []
+                for (begin, at, _end), part in zip(pieces, _write_pieces(
+                        self.model, features, steps, self._mx.array(quiet))):
+                    lead = [t for t in part if t.start < at - step / 2]
+                    part = part[len(lead):]
+                    while again and again[-1].start >= at - step / 2:
+                        again.pop()
+                    ended = again and again[-1].text in (".", "?", "!")
+                    if lead and lead[-1].text in (".", "?", "!") and again and not ended:
+                        again.append(lead[-1])       # the end of a sentence only this one noticed
+                    elif part and not lead and begin < at and not ended and not re.match(
+                            r" (?:I(?!\w)|[A-Z]{2})", "".join(t.text for t in part[:2])):
+                        part[0].text = part[0].text.lower()      # no beginning, only its first word
+                    again += part
+                words = _token_words(_marks_from([t for w in words for t in w], again, least))
+                upto = size * step - 1.5     # the end of a recording is easily misheard
+            known = [copy.copy(t) for w, so in zip(words, bare) if so and w[-1].end <= size * step - 1.5
+                     for t in w]
+            for t in known:
+                t.look = None                # else all the GPU worked out for them stays as well
+            self._marked = known, upto
+            return [t for w in words for t in w]
+        except Exception as e:  # noqa: BLE001  a repair only: keep what was heard
+            print(f"[flow] couldn't bring the periods back ({_what(e)}).", flush=True)
+            return tokens
+
+    def _marks_known(self, words: list) -> "tuple[list, float]":
+        """What the last pass found out, in the time of this clip, if these are the same words.
+        (Behind a new cut the clip begins later.)"""
+        before, upto = self._marked
+        then, later = _token_words(before), 0.0
+        if len(then) < 8:
+            return [], -math.inf
+        same = sum(op == "equal" for op, *_rest in _same_words(then, words))
+        if same < 0.7 * len(then):
+            from difflib import SequenceMatcher
+            at = sorted(words[j + d][0].start - then[i + d][0].start for i, j, n in SequenceMatcher(
+                None, [_token_letters(w) for w in then], [_token_letters(w) for w in words],
+                autojunk=False).get_matching_blocks() for d in range(n))
+            later = at[len(at) // 2] if at else 0.0
+            before = [copy.copy(t) for t in before]
+            for t in before:
+                t.start, t.end = t.start + later, t.end + later
+            then = [w for w in _token_words(before) if w[0].start >= words[0][0].start - 0.25]
+            same = sum(op == "equal" for op, *_rest in _same_words(then, words))
+        if same < max(8, 0.7 * len(then)):
+            return [], -math.inf
+        return before, upto + later
 
     #: How sure the model must be of an end it skipped. Where one was lost it was (1.00);
     #: behind other words that a further piece would make a word of, it never got past 0.37.
@@ -2449,53 +3367,152 @@ class ParakeetTranscriber:
                 print("[flow] the speech model skipped the end of a word: put back.", flush=True)
             return [done[i] for i in sorted(done)]
         except Exception as e:  # noqa: BLE001  a repair only: keep what was heard
-            print(f"[flow] couldn't look for skipped word ends ({e}).", flush=True)
+            print(f"[flow] couldn't look for skipped word ends ({_what(e)}).", flush=True)
             return tokens
 
-    def _lost_speech(self, recorded: np.ndarray, result) -> bool:
-        """Does the timeline of what was heard have a gap that is full of sound?"""
+    def _lost_speech(self, recorded: np.ndarray, result, stumbles: bool = False) -> list:
+        """The gaps in the timeline of what was heard that are full of sound, as
+        [(number of tokens in front of it, start, end)], in seconds. Those in the middle of a
+        sentence that simply goes on only with `stumbles`: there the model has mostly passed
+        over one ("advice from people who, ac, actually, who have not done it"). Of 14 such gaps
+        in the big test none hid words that were missed; behind a finished sentence, at the
+        start and at the end nearly all did."""
         if len(recorded) < self._LOSS_CHECK_SECONDS * SAMPLE_RATE:
-            return False
+            return []
+        lost = []
         try:
             levels = _frame_levels_dbfs(recorded)
             sound = levels > _speech_threshold_dbfs(levels)
+            # A radio or a colleague behind you is sound as well, and the model would write down
+            # what they say. Of 317 words that were lost none was over 5 dB softer than the rest.
+            # (Sound against sound: with the pauses in it a whole whispered sentence was 8.4.)
+            least_loud = np.percentile(levels[sound], 80) - self._LOSS_GAP_SOFTER if sound.any() else 0.0
             tokens = [t for s in result.sentences for t in s.tokens]
             ends = [0.0, *(t.end for t in tokens)]
             starts = [*(t.start for t in tokens), len(recorded) / SAMPLE_RATE]
-            for end, start in zip(ends, starts):
-                gap = sound[int(end * 100):int(start * 100)]
-                if (start - end >= self._LOSS_GAP_SECONDS and gap.size
-                        and gap.mean() >= self._LOSS_GAP_SOUND):
-                    return True
+            for i, (end, start) in enumerate(zip(ends, starts)):
+                here = slice(int(end * 100), int(start * 100))
+                least = self._LOSS_TAIL_SECONDS if i == len(tokens) else self._LOSS_GAP_SECONDS
+                if (start - end >= least and sound[here].size
+                        and sound[here].mean() >= self._LOSS_GAP_SOUND
+                        and np.percentile(levels[here][sound[here]], 80) >= least_loud):
+                    while 0 < i < len(tokens) and not _token_letters([tokens[i]]):
+                        i += 1               # "know [gap] .": the mark belongs in front of it
+                    if stumbles or not self._goes_on(tokens, i, start - end):
+                        lost.append((i, end, start))
         except Exception as e:  # noqa: BLE001  a check only: keep the transcript
-            print(f"[flow] couldn't check the transcript for gaps ({e}).", flush=True)
-        return False
+            print(f"[flow] couldn't check the transcript for gaps ({_what(e)}).", flush=True)
+        return lost
 
-    def _retry_without_lead_in(self, recorded: np.ndarray, text: str) -> str:
+    def _goes_on(self, tokens: list, i: int, seconds: float) -> bool:
+        """Is the gap in front of token `i` in the middle of a sentence, and short?"""
+        return (0 < i < len(tokens) and seconds < self._LOSS_STUMBLE_SECONDS
+                and tokens[i - 1].text.strip()[-1:] not in (".", "?", "!")
+                and bool(re.match(r"[^\W\d_A-Z]|[\d$€£]|I(?!\w)",
+                                  "".join(t.text for t in tokens[i:i + 3]).strip())))
+
+    def _hear_again(self, recorded: np.ndarray, result):
+        """Now and then the model goes blank in the middle of a sentence and stays so, up to
+        the end of the clip: "...against the ledger API", and the 31 words behind it were
+        gone. Heard on its own, such a stretch comes out fine (in 3.7 hours of other people's
+        speech 314 words came back that way, and 38 that were only mumbled). So listen to
+        those places once more, from a second before to a second behind them, and put in the
+        words that were missing (_mend)."""
+        try:
+            tokens = [t for s in result.sentences for t in s.tokens]
+            places = sorted(self._lost_speech(recorded, result, stumbles=True),
+                            key=lambda g: g[1] - g[2])[:self._LOSS_PLACES]
+            found, seconds = 0, len(recorded) / SAMPLE_RATE
+            mended = getattr(result, "mended", math.inf)
+            for i, end, start in sorted(places, reverse=True):       # from behind: `i` stays right
+                left, right = tokens[:i], tokens[i:]
+                a = (_quiet_spot(recorded, *self._around(recorded, end, -1.30, -0.80))
+                     if left and end > 1.0 else 0 if left else self._lead_in(recorded))
+                b = (_quiet_spot(recorded, *self._around(recorded, start, 0.80, 1.30))
+                     if right and start < seconds - 1.0 else len(recorded))
+                if b - a < 0.5 * SAMPLE_RATE:
+                    continue
+                lead, tail = int(0.10 * SAMPLE_RATE), int(0.20 * SAMPLE_RATE)
+                size = max(b - a + lead + tail, int(self._MIN_AUDIO_SECONDS * SAMPLE_RATE))
+                piece = np.zeros(size, dtype=np.float32)
+                piece[lead:lead + b - a] = recorded[a:b]
+                _clear_mlx_cache()          # the last pass's buffers don't fit this length
+                again = [t for s in self._decode(self._level(piece)).sentences for t in s.tokens]
+                for t in again:
+                    t.start += (a - lead) / SAMPLE_RATE
+                    t.end = t.start + t.duration
+                left, new, right = _mend(left, again, right, end, start, self._english_only())
+                said, then = (re.findall(r"[^\W\d_]+|\d{1,4}", "".join(t.text for t in part).lower())
+                              for part in (new, right[:12]))
+                least = self._LOSS_MIN_WORDS
+                if self._goes_on(tokens, i, start - end):
+                    least = self._LOSS_STUMBLE_WORDS
+                    # "have not done ac, actually, who" in front of "have not actually done it"
+                    if said[:2] == then[:2] or any(said[-k:] == then[:k] for k in (1, 2, 3)):
+                        continue
+                if len(set(said)) < least:
+                    continue                # music, a cough, "ha ha ha", someone else in the room
+                if right and right[0].text[:1].isalnum():
+                    right[0].text = " " + right[0].text
+                tokens = left + new + right
+                found += len(said)
+                mended = min(mended, end)
+            if not found:
+                return result
+            print(f"[flow] the speech model went blank for "
+                  f"{sum(g[2] - g[1] for g in places):.1f} s of this clip: heard again, "
+                  f"{found:+d} words.", flush=True)
+            result = self._sents_to_result(self._toks_to_sents(tokens))
+            result.mended = mended
+            return result
+        except Exception as e:  # noqa: BLE001  never lose what the first pass heard
+            print(f"[flow] couldn't listen again ({_what(e)}); keeping what was heard.", flush=True)
+            return result
+
+    def _english_only(self) -> bool:
+        return "v2" in str(getattr(self, "model_name", "v2"))
+
+    def _lead_in(self, recorded: np.ndarray) -> int:
+        """How many samples of the opening silence can go."""
+        levels = _frame_levels_dbfs(recorded)
+        sound = (levels > _speech_threshold_dbfs(levels)).astype(int)
+        onset = np.flatnonzero(np.convolve(sound, np.ones(5, int), "valid") >= 4)
+        return (max(0, int(onset[0]) * _FRAME - int(self._LEAD_IN_SECONDS * SAMPLE_RATE))
+                if onset.size else 0)
+
+    @staticmethod
+    def _around(recorded: np.ndarray, at: float, before: float, after: float) -> tuple:
+        """The samples from `before` to `after` seconds around `at`, inside the clip and at
+        least 50 ms of them."""
+        lo = min(max(0, int((at + before) * SAMPLE_RATE)), len(recorded) - 5 * _FRAME)
+        return lo, max(lo + 5 * _FRAME, min(len(recorded), int((at + after) * SAMPLE_RATE)))
+
+    def _retry_without_lead_in(self, recorded: np.ndarray, result):
         """Decode once more with the opening silence cut short, which brings a lost
         stretch back. The first transcript stands unless the second has clearly more
         words: gaps can also be music, a cough or someone else talking. (Always
         cutting the silence is no alternative. It costs quiet first words, and
         changes clips that were fine.)"""
         try:
-            levels = _frame_levels_dbfs(recorded)
-            sound = (levels > _speech_threshold_dbfs(levels)).astype(int)
-            onset = np.flatnonzero(np.convolve(sound, np.ones(5, int), "valid") >= 4)
-            cut = (int(onset[0]) * _FRAME - int(self._LEAD_IN_SECONDS * SAMPLE_RATE)
-                   if onset.size else 0)
+            cut = self._lead_in(recorded)
             if cut < 0.1 * SAMPLE_RATE:
-                return text         # speech was only ever lost behind 0.25 s and more
+                return result       # speech was only ever lost behind 0.25 s and more
             _clear_mlx_cache()      # the first pass's buffers don't fit this length
-            again = (self._decode(self._level(recorded[cut:])).text or "").strip()
-            gained = len(again.split()) - len(text.split())
+            again = self._decode(self._level(recorded[cut:]))
+            gained = len((again.text or "").split()) - len((result.text or "").split())
             kept = gained >= self._LOSS_MIN_WORDS
             print(f"[flow] speech without words in this clip: decoded again without the "
                   f"{cut / SAMPLE_RATE:.1f} s before it, {gained:+d} words "
                   f"({'kept' if kept else 'not used'}).", flush=True)
-            return again if kept else text
+            if not kept:
+                return result
+            for t in (t for s in again.sentences for t in s.tokens):
+                t.start += cut / SAMPLE_RATE
+                t.end = t.start + t.duration
+            return again
         except Exception as e:  # noqa: BLE001  never lose what the first pass heard
             print(f"[flow] second decode failed ({e}); keeping the first.", flush=True)
-            return text
+            return result
 
     def _transcribe_chunked(self, audio: np.ndarray) -> str:
         """Transcribe a long (>~120s) in-memory clip by chunking, because Conformer
@@ -2517,11 +3534,14 @@ class ParakeetTranscriber:
                 break                                  # prevent a zero-length log-mel (same guard as the library)
             chunk = np.ascontiguousarray(audio[start:end], dtype=np.float32)
             res = self._decode(chunk)
+            if self._lost_speech(chunk, res, stumbles=True):
+                res = self._hear_again(chunk, res)
             offset = start / SAMPLE_RATE
             for sent in res.sentences:                 # offset tokens back to absolute time (in place, as the library does)
                 for tok in sent.tokens:
                     tok.start += offset
                     tok.end = tok.start + tok.duration
+                    tok.look = None                    # nobody asks here, and all chunks stay until the end
             if all_tokens:
                 try:
                     all_tokens = self._merge_contig(all_tokens, res.tokens,
@@ -2714,6 +3734,24 @@ def _read_json(path: Path, default):
         return json.loads(path.read_text())
     except (json.JSONDecodeError, OSError, ValueError):
         return default
+
+
+_READ_BEFORE: "dict[str, tuple]" = {}        # {file: (what it looked like, what was in it)}
+
+
+def _read_unless_known(path: Path, clean):
+    """clean(what is in this file), worked out again only when the file has changed. Behind a long
+    dictation your words are asked for some twenty times, each time a millisecond, and by then
+    the key is up."""
+    try:
+        s = path.stat()
+    except OSError:
+        return clean(_read_json(path, {}))
+    looks = s.st_mtime_ns, s.st_size, s.st_ino
+    known = _READ_BEFORE.get(str(path))
+    if known is None or known[0] != looks:
+        known = _READ_BEFORE[str(path)] = looks, clean(_read_json(path, {}))
+    return known[1]
 
 
 class PersonalizationFileError(OSError):
@@ -2959,19 +3997,20 @@ def learn_vocab(text: str) -> None:
             _write_private_json(VOCAB_PATH, vocab)
         except OSError:
             pass
+    _your_names()       # ready for the next dictation, while nobody waits
 
 
 def load_corrections() -> dict:
     """{'misheard': 'correct'} — whole-word, case-insensitive swaps."""
     with _PERSONALIZATION_LOCK:
-        return _sanitize_corrections(_read_json(CORRECTIONS_PATH, {}))
+        return dict(_read_unless_known(CORRECTIONS_PATH, _sanitize_corrections))
 
 
 def load_correction_examples() -> dict:
     """Optional correction metadata used as relevant local-repair examples."""
     with _PERSONALIZATION_LOCK:
-        return _sanitize_correction_examples(
-            _read_json(CORRECTION_EXAMPLES_PATH, {}))
+        return {heard: dict(entry) for heard, entry in _read_unless_known(
+            CORRECTION_EXAMPLES_PATH, _sanitize_correction_examples).items()}
 
 
 def _load_corrections_for_update() -> dict:
@@ -3228,6 +4267,33 @@ def apply_corrections(text: str) -> str:
         # (paths, LaTeX) are inserted literally.
         return rules[m.lastgroup]
     return rx.sub(swap, text)
+
+
+def _taught_spans(text: str) -> list:
+    """Where apply_corrections will write what you taught. It comes last and wins, so until then no
+    other rule may change a word there: "cloud code" may be your Cloud Code."""
+    rx, _rules = _correction_pattern(load_corrections())
+    return [m.span() for m in rx.finditer(text)] if rx else []
+
+
+def _but_what_you_taught(text: str, new: str) -> str:
+    """`new` is `text` with names, signs and numbers written right. A place you taught a spelling
+    for stays as it was heard, and only that one: "Use cloud code. The web hook is broken" has
+    two. (With "eleven labs" taught, "11 labs" was typed: the number came first.)"""
+    taught = _taught_spans(text) if new != text else []
+    # (A number alone is none of them: "four fifteen" is a time, whatever "four" was taught for.)
+    spans = [(i, j) for i, j in taught if not _EN_VAL.keys() >= set(re.findall(r"\w+", text[i:j].lower()))]
+    if not spans or len(_taught_spans(new)) >= len(taught):
+        return new
+    from difflib import SequenceMatcher
+    a, b = ([m.span() for m in re.finditer(r"\S+", t)] for t in (text, new))
+    places = SequenceMatcher(None, [text[i:j] for i, j in a], [new[i:j] for i, j in b], autojunk=False)
+    for op, i, j, k, m in reversed(places.get_opcodes()):
+        if op != "equal" and i < j and _overlaps(a[i][0], a[j - 1][1], spans):
+            if k == m:                       # (nothing stands there now)
+                return text
+            new = new[:b[k][0]] + text[a[i][0]:a[j - 1][1]] + new[b[m - 1][1]:]
+    return new
 
 
 # ---------------------------------------------------------------------------
@@ -3633,7 +4699,7 @@ def build_learned_prompt(cfg: dict) -> str:
     if base:
         parts.append(base)
     parts.extend(sorted({v for v in load_corrections().values() if v}))
-    vocab = _sanitize_vocab(_read_json(VOCAB_PATH, {}))
+    vocab = _read_unless_known(VOCAB_PATH, _sanitize_vocab)
     ranked = sorted(vocab.values(),
                     key=lambda e: e.get("count", 0), reverse=True)
     learned = [e["form"] for e in ranked
@@ -3780,7 +4846,7 @@ def distinctive_terms(max_terms: int = 60) -> list[str]:
     # A spelling you corrected AWAY is never a target, however often it was typed
     # before you did: "Superbase" would win over the "Supabase" you taught.
     seen.update(k.lower() for k in corrections)
-    vocab = _sanitize_vocab(_read_json(VOCAB_PATH, {}))
+    vocab = _read_unless_known(VOCAB_PATH, _sanitize_vocab)
     ranked = sorted(vocab.values(),
                     key=lambda e: e.get("count", 0), reverse=True)
     for e in ranked:
@@ -3833,8 +4899,9 @@ except Exception:  # noqa: BLE001
     _jellyfish = None
 try:
     from rapidfuzz.distance import Levenshtein as _RFLev
+    from rapidfuzz.process import extract as _rf_extract
 except Exception:  # noqa: BLE001
-    _RFLev = None
+    _RFLev = _rf_extract = None
 
 FUZZY_AVAILABLE = bool(_jellyfish and _RFLev)
 
@@ -3983,6 +5050,10 @@ def fuzzy_correct_text(text: str, terms: list[str], threshold: float = 0.74, *,
                 tok, best, exactly=english and low in _english_proper_nouns()):
             # A real word has to SOUND like the name: "Mail" is not "Gmail". A name the
             # dictionary knows has to sound the same: "Mark" may be your Marc, "March" is not.
+            best = None
+        if in_dictionary and best and english and best.istitle() and _is_ordinary_english(best.lower()):
+            # "Pauses" and "Wells" once came off the screen with a capital and count as names. "Read
+            # both Pages" is no reason to write one: both are everyday words.
             best = None
         if best and best_score >= threshold:
             if not english and (not tok[:1].isupper() or _at_sentence_start(parts, i)):
@@ -4391,6 +5462,84 @@ def context_terms(field: str = "", title: str = "",
     return [forms[k] for k in ranked[:max(0, int(max_terms))]]
 
 
+# Names that sound exactly the same. The speech model writes the one more people have, "John" or
+# "Sarah"; whose name it is, the title of the chat tells, or the email you are answering. Only
+# what nobody can tell apart by ear: not "Jane" and "John", not "Kristin" and "Kirsten".
+_SAME_NAMES_TEXT = """
+john jon|johnny jonny johnnie|jonathan johnathan jonathon|sarah sara|mark marc|marcus markus|
+eric erik erick|erica erika|brian bryan|steven stephen|stevens stephens|stevenson stephenson|
+catherine katherine kathryn cathryn katharine|cathy kathy|kathleen cathleen|jeff geoff|
+jeffrey geoffrey jeffery|sean shawn shaun|allison alison alyson allyson|philip phillip|
+phillips philips philipps|anne ann|anna ana|rachel rachael|teresa theresa|nicholas nicolas|
+nick nic nik|kristen kristin|chris kris|christine kristine|christina kristina cristina|
+christian kristian|christopher kristopher|christy kristy christie kristi|crystal krystal|carl karl|
+curt kurt|craig kraig|megan meghan meagan|michelle michele|lori laurie|lindsay lindsey|
+ashley ashleigh|haley hailey hayley|caitlin kaitlyn katelyn kaitlin caitlyn|zach zack zac zak|
+matt mat|matthew mathew|matthews mathews|terry terri|terrence terence terrance|jerry gerry|
+tracy tracey traci|stacy stacey staci|cindy cyndi|vicky vicki vickie|nicky nikki nicki|
+nicole nichole|bobby bobbie|billy billie|willie willy|eddie eddy|freddy freddie|tommy tommie|
+jimmy jimmie|sammy sammie|ronnie ronny|donnie donny|andy andi|mandy mandi|randy randi|sandy sandi|
+wendy wendi|katie katy|kelly kelley kellie|shelly shelley|sherry sherri sheri|debbie debby debi|
+deborah debra|abby abbie abbey|maddie maddy|carly carley karly|holly hollie|molly mollie|
+emily emilie|lucy lucie|jenny jennie jenni|ellie elly|ollie olly|isabel isabelle isobel|
+dylan dillon|aidan aiden|cory corey kory|cody kody|casey kasey|thomas tomas|thompson thomson|
+victor viktor|oscar oskar|lucas lukas|jacob jakob|thorsten torsten|carsten karsten|hannah hanna|
+sophia sofia|natalie nathalie|elizabeth elisabeth|louis lewis|ian iain|neil neal|
+alan allen allan|stuart stewart|brendan brendon|graham graeme|lynn lynne lin|joe jo|aaron aron|
+tony toni|robin robyn|jackie jacqui jacky|jillian gillian|dominic dominick|frederick fredrick|
+greg gregg|derek derrick|darren daren darrin|darryl daryl|duane dwayne|brett bret|connor conner conor|
+brittany brittney britney|jasmine jasmin|jamie jaime|jodie jody jodi|mikayla michaela makayla|
+mackenzie mckenzie|riley reilly|bailey bayley|peyton payton|skylar skyler|jordan jordyn|
+claire clare|jane jayne|gail gayle gale|lee leigh|ray rae|kay kaye|faye fay|carol carole|
+cheryl sheryl|sylvia silvia|monica monika|veronica veronika|tanya tania|julia giulia|
+rebecca rebekah|leslie lesley|vivian vivien|lillian lilian|lawrence laurence|denise denice|
+dennis denis|rafael raphael|emmanuel emanuel|mohammed mohammad mohamed muhammad|
+hussein hussain|aisha ayesha aysha|sergey sergei|dmitry dmitri|andrey andrei|alexey alexei|
+tatiana tatyana|natalia natalya|reid reed|clark clarke|brooke brook|cook cooke|brown browne|
+green greene|smith smyth|anderson andersen|peterson petersen|hanson hansen|larson larsen|
+olson olsen|jensen jenson|erickson ericson erikson ericsson|meyer meier myer maier|myers meyers|
+snyder snider|hoffman hoffmann hofmann|kaufman kaufmann|herman hermann|schultz schulz|
+schwartz schwarz|fisher fischer|krueger kruger|mcdonald macdonald|mcleod macleod|rogers rodgers|
+pierce pearce
+"""
+_SAME_NAMES = {name: frozenset(group.split()) for group in _SAME_NAMES_TEXT.replace("\n", "").split("|")
+               for name in group.split()}
+_NAMES_AND_WORDS = frozenset("""
+    mark curt mat brook reed ray gale robin sandy randy crystal brown green cook fisher pierce holly
+    lee nick bailey
+""".split())
+_A_NAME_RE = re.compile(r"(?<![\w@./-])(?<!\bSt )(?<!\bSt\. )(?<!\bSaint )"      # "St. Louis"
+                        r"[^\W\d_a-z][^\W\d_A-Z]+(?![\w@]|[.-]\w)")
+
+
+def names_in_sight(field: str = "", title: str = "") -> list[str]:
+    """The names on the screen that others sound like: "Jon" from "Jon Smith (DM) - Slack"."""
+    seen: dict[str, str] = {}
+    for text in (title or "", field or ""):
+        for m in _A_NAME_RE.finditer(text):
+            low = m.group().lower()
+            if low in _SAME_NAMES and (low not in _NAMES_AND_WORDS or text is title
+                                       or _mid_sentence(text, m.start())):
+                seen.setdefault(low, m.group())
+    return [name for low, name in seen.items() if not (_SAME_NAMES[low] - {low}) & set(seen)]
+
+
+def _as_they_spell_it(text: str, names: "list[str] | None", yours=()) -> str:
+    """"Hi John" in the chat with Jon Smith. `yours`: spellings you taught, which stay."""
+    if not names:
+        return text
+    spelled = {other: name for name in names for other in _SAME_NAMES[name.lower()] - {name.lower()}}
+
+    def one(m: re.Match) -> str:
+        low = m.group().lower()
+        if (low not in spelled or low in yours
+                or low in _NAMES_AND_WORDS and not _mid_sentence(text, m.start())
+                or re.match(r" [A-Z][a-z]", text[m.end():])):
+            return m.group()                 # "Mark the date"; "John Lennon" is another John
+        return spelled[low]
+    return _A_NAME_RE.sub(one, text)
+
+
 # ---------------------------------------------------------------------------
 # Post-processing / cleanup
 # ---------------------------------------------------------------------------
@@ -4404,9 +5553,11 @@ def context_terms(field: str = "", title: str = "",
 # "To err is human" is real English.
 # Neither side may touch a hyphen joining another word: "uh" alone must not be
 # cut out of "Uh-huh" (leaving "-huh"), and "uh-uh" ("no") keeps its meaning.
+# "Mm" and "er" only where they can't be millimeters or a word: "Mm, where", "yes, er, I".
 _FILLER_RE_EN = re.compile(
-    r"(?<!\w)(?<!\w-)(?:uh-huh|mm+-?hmm+|u+h+|u+m+|a+h+|e+h+|e+rm+|hm+)"
-    r"(?!\w|-\w)[,.]?",
+    r"(?<!\w)(?<!\w-)(?:uh-?huh|mm+-?hmm+|u+h+|u+m+|a+h+|e+h+|e+rm+|hm+|"
+    r"(?<![^\s.?!])(?<![^.?!]\s)(?-i:Mm+)(?=[,.]?(?: |$))|(?-i:Er)(?=, )|(?<=, )(?-i:er)(?=, ))"
+    r"(?!\w|-\w)[,.?!]?",
     re.IGNORECASE,
 )
 # Spanish keeps only never-a-word hesitation noises (same fail-closed stance as
@@ -4494,7 +5645,7 @@ _ASR_TAG_RE = re.compile(
     r"ruidos?|noise|silencio|silence|sonido|inaudible|blank[_ ]?audio|"
     r"audio en blanco|coughs?|tos|suspiros?|sighs?|typing|clicking|breathing|"
     r"respiraci[oó]n|static|viento|wind)\s*[\])]"
-    r"|♪+[^♪\n]*♪+|♪+",
+    r"|♪+[^♪\n]*♪+|♪+|(?:<unk>)+",
     re.IGNORECASE,
 )
 
@@ -4565,6 +5716,26 @@ _STUTTER_RE = re.compile(
     r"\b([^\W\d_][\w'’\-]*)(?:[ \t]+\1\b){3,}", re.IGNORECASE)
 
 
+# Parakeet's alphabet has no "+" and no "&". It hears them all the same and writes "<unk>":
+# "The engine is written in C<unk>." was typed as C, and "Q<unk>A" as "Q A".
+_NO_SIGN_RE = re.compile(
+    r"(?P<and>(?<=[^\W_])<unk>(?=[^\W_])|(?<=[^\W\d_]{2} )<unk>(?= [A-Z]))|"
+    r"(?<=[^\W_])(?:<unk>){1,2}(?![\w<])")
+# "A C+ on the test" is a grade, "a C++ library" the language.
+_C_GRADE_RE = re.compile(r"\b((?:an?|got|her|his|my) C\+)\+(?=[.,!?]|$| (?:on|in|for|from|but|average|"
+                         r"student)\b| (?:and|or) (?![A-Z]))")
+
+
+def _missing_signs(text: str) -> str:
+    def sign(m: re.Match) -> str:
+        if m["and"]:
+            left = m.string[:m.start()].split()[-1]
+            return "&" if m.string[m.start() - 1] != " " or left[0].isupper() else ""
+        language = re.search(r"(?<![\w<>])[Cc]$", m.string[:m.start()])
+        return "++" if language or m.group() == "<unk><unk>" else "+"        # "18+", "Disney+"
+    return _C_GRADE_RE.sub(r"\1", _NO_SIGN_RE.sub(sign, text))
+
+
 def strip_asr_hallucinations(text: str, backend: "str | None" = None) -> str:
     """Drop non-speech tags anywhere, and the whole utterance when it is nothing
     but a known silence-hallucination phrase. Also collapses the classic Whisper
@@ -4575,6 +5746,8 @@ def strip_asr_hallucinations(text: str, backend: "str | None" = None) -> str:
     engine yet) keeps the collapse."""
     if not text:
         return text
+    if "<unk>" in text:
+        text = _missing_signs(text)
     out = _ASR_TAG_RE.sub(" ", text)
     if (backend or _ACTIVE_ASR_BACKEND) != "parakeet":
         out = _STUTTER_RE.sub(r"\1", out)
@@ -5071,9 +6244,656 @@ _STRAY_LETTER_NEXT = frozenset("""
     equals minus times squared cubed divided over greater less is was are
     clock coordinate coordinates chromosome vitamin
 """.split())
+_STRAY_LETTER_SIGNS = frozenset("underscore dash hyphen dot".split())      # "k_values"
 # x, y and z are left alone everywhere: "set x to 5 and y to 10".
 _STRAY_LETTER_RE = re.compile(r"(?<=[ \t])[b-hj-np-w](?=[ \t])")
 _WORD_TOKEN_RE = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
+
+
+# --- spoken addresses and paths -------------------------------------------------------
+# "Laura dot Jensen at gmail dot com", "summit dot northwind dot io slash register". The
+# speech model writes the ending of a site itself ("gmail.com") and leaves "at", "slash" and
+# the dots in front as words. An address typed like that is no use to anybody.
+#
+# "At" is the hard part: "ops at northwind.io" is an address; "I work at northwind.io" and
+# "I wrote to Mike at Cars.com" are not. So it needs a dot inside the name, or words that
+# announce an address ("my email is", "reach me at"), or a mail service behind it. And the
+# name is everything behind those words, or nothing is changed.
+_SITE_ENDINGS = _TLD_ALT_EN.split("|py|")[0] + r"|energy|info|biz|tv|xyz|ca|de|eu|au|fr|ch|nl"
+_SITE = r"(?:[A-Za-z0-9](?:[\w-]*\w)?\.)+(?:" + _SITE_ENDINGS + r")(?![\w-]|\.\w)"
+_SPOKEN_JOIN = r"(?:dot|underscore|dash|hyphen)"
+_SPOKEN_SIGNS = {"dot": ".", "underscore": "_", "dash": "-", "hyphen": "-"}
+_NAME_PIECE = r"[A-Za-z0-9](?:[\w.+'-]*\w)?"
+_SPOKEN_SITE_RE = re.compile(                # "docs dot acme dot io", "north dash star dot com"
+    rf"(?<![\w.@$-])((?:{_NAME_PIECE}\s+{_SPOKEN_JOIN}\s+){{0,6}}{_NAME_PIECE})\s+dot\s+({_SITE_ENDINGS})(?![\w-])",
+    re.IGNORECASE)
+_SPOKEN_FRONT_RE = re.compile(               # "docs dot acme.io": the model wrote the end
+    rf"(?<![\w.@$-])((?:{_NAME_PIECE}\s+{_SPOKEN_JOIN}\s+){{1,6}})({_SITE})", re.IGNORECASE)
+# "My website dash northwind dot com": that dash is a pause. Only behind these it is a hyphen.
+_BEFORE_SITE = frozenset("at to on is it's that's was visit open out from www under called named domain url".split())
+_DASH_WORD_RE = re.compile(r"\s+(?:dash|hyphen)\s+", re.IGNORECASE)
+
+_AT_SITE_RE = re.compile(rf"\s+at\s+({_SITE})", re.IGNORECASE)
+_MAIL_SERVICE_RE = re.compile(
+    r"(?:gmail|googlemail|hotmail|icloud|protonmail|fastmail|(?P<portal>outlook|yahoo|aol|proton|gmx|live|msn))"
+    r"\.\w+$|^(?P<other>me\.com|mail\.com|web\.de)$", re.IGNORECASE)
+_MAIL_VERB_RE = re.compile(
+    r"\b(?:e-?mail(?:ed|ing|s)?|mail(?:ed|ing)?|cc|bcc|cop(?:y|ied)|send|sent|sending|forward(?:ed|ing)?|"
+    r"writ(?:e|ing)|wrote|repl(?:y|ied)|respond(?:ed)?|invite[sd]?|address(?:es)?|message[sd]?|login|"
+    r"user ?name)\b", re.IGNORECASE)
+_MAIL_NAME = r"[,:]?\s+(?P<name>\S+(?:\s+\S+){0,6})$"
+# What announces the name, the clearest first.
+_MAIL_CUES = tuple((kind, re.compile(r"(?:|.*[\s,:(])" + cue + _MAIL_NAME, re.IGNORECASE)) for kind, cue in (
+    ("is", r"(?P<what>e-?mails?|(?:e-?mail )?address|user ?name|log-?in)"
+           r"(?P<verb>['’]s|\s+(?:is|was|should be|will be|would be)|:)?"
+           r"(?:,?\s+(?:still|now|currently|probably|maybe|simply|just|actually|also|supposedly|lowercase|"
+           r"all lowercase|spelled))*"),
+    ("at", r"(?:reach|contact|e-?mail|mail|write|message|ping|get|find)(?:\s+[\w'’]+){1,4}\s+at"),
+    ("to", r"(?:to|cc|bcc)"),
+    ("near", r"(?:is|was|it['’]s|that['’]s|from|under|or|and|at|with|for|add|invite|include|remove|copy|"
+             r"dash|-)")))
+_SIGNED_NAME_RE = re.compile(                # "k underscore patel", "laura.jensen", "d. Ramirez"
+    rf"(?:(?:^|(?<=\bto )|(?<=\bis )|(?<=\bat )|(?<=\bfrom )|(?<=\bcc )|(?<=\badd )|(?<=\bit's )|(?<=[,:] ))"
+    rf"(?:{_NAME_PIECE}\s+(?:dot|underscore)\s+){{1,4}}{_NAME_PIECE}|"
+    r"(?:^|(?<=[\s,:(]))(?:[a-z]\.\s+[A-Za-z][\w'-]+|[A-Za-z][\w+-]*[._](?=[A-Za-z])[\w.+-]*[A-Za-z0-9]))"
+    r"(?:\s+\d{1,4})?$", re.IGNORECASE)
+_NOT_A_MAILBOX_RE = re.compile(rf"\.(?:{_TLD_ALT_EN}|jsx?|tsx?|json|md|txt|pdf|docx?|xlsx?|csv)$", re.IGNORECASE)
+_MAIL_ROLES = frozenset("""
+    info support sales billing contact hello hi admin hr jobs careers press help team office ops
+    operations accounts accounting finance legal marketing security orders service services
+    feedback newsletter events bookings reservations webmaster postmaster noreply no-reply
+    invoices invoicing payments payroll partners returns privacy abuse dev engineering media
+    inquiries enquiries reception
+""".split())
+_NO_MAIL_NAME = frozenset("""
+    me us him her it them you i we they he she who that this is are was were be been am here there
+    now live online available found posted listed up in out down over back on off more look looks
+    looking looked work works working worked shop find see read site website page link form details
+    everything something anything one ones time times people person someone everyone
+    friends friend everybody nobody users customers staff address addresses email emails mail
+    account accounts inbox inboxes settings home lunch dinner
+""".split())
+
+_SLASH = r"\s+(?:forward\s+)?slash\s+"
+_DOMAIN_PATH_RE = re.compile(rf"(?<![\w@.-])({_SITE})((?:{_SLASH}{_NAME_PIECE})+)", re.IGNORECASE)
+_FILE_PATH_RE = re.compile(                  # "source slash components slash header.tsx"
+    rf"(?<![\w./-])((?:{_NAME_PIECE}{_SLASH}){{1,9}})"
+    rf"({_NAME_PIECE}(?:\s+dot\s+|\.)(?:{_TLD_ALT_EN.split('|uy|')[1]}))(?![\w-])", re.IGNORECASE)
+_LONG_PATH_RE = re.compile(rf"(?<![\w./-]){_NAME_PIECE}(?:{_SLASH}{_NAME_PIECE}){{2,9}}", re.IGNORECASE)
+_TWO_FOLDERS_RE = re.compile(                          # "the src slash components folder", "feature slash dark dash mode"
+    rf"(?<![\w./-])(?:(src|lib|utils|node_modules|components|hooks|packages|origin){_SLASH}({_NAME_PIECE})|"
+    rf"(feature|hotfix|bugfix){_SLASH}({_NAME_PIECE}(?:\s+dash\s+{_NAME_PIECE})*))(?![\w-])", re.IGNORECASE)
+_SLASH_PAIR_RE = re.compile(
+    rf"\b(?:and{_SLASH}or|he{_SLASH}she|she{_SLASH}he|his{_SLASH}hers?|him{_SLASH}her|yes{_SLASH}no|"
+    rf"on{_SLASH}off|read{_SLASH}write|either{_SLASH}or|C\.?I\.?{_SLASH}C\.?D|A{_SLASH}B)\b"
+    rf"|(?<![\w./$-])\d{{1,4}}(?:{_SLASH}\d{{1,4}})+(?![\w/-])", re.IGNORECASE)
+_HTTP_RE = re.compile(rf"\b(https?)\s*(?:colon|:){_SLASH}(?:forward\s+)?slash\s+", re.IGNORECASE)
+_SLASH_VERB = frozenset("""
+    will would should must can could might may gonna let's lets please really help helps helped to
+    and never always even companies stores they'll we'll
+""".split())
+_SLASH_YEAR_RE = re.compile(                 # "it's under budget slash 2026."
+    rf"(?<![\w./'’-])([a-z][\w-]*){_SLASH}((?:19|20)\d\d)(?=[.,;:!?]|$)", re.IGNORECASE)
+_NEXT_PATH_RE = re.compile(
+    rf"\b(to|and|or|from|with|into|as|at|not){_SLASH}({_NAME_PIECE})"
+    r"(?=[.,;:!?]|$|\s+(?:and|or|to|in|on|is|are|as|with|from|for|when|if|instead|returns?|works?)\b)", re.IGNORECASE)
+# Does a path begin with its slash? In "source slash components slash header" it doesn't, in "open
+# slash admin slash users" it does. And "add slash edit slash delete" is no path at all.
+_FOLDERS = frozenset("""
+    source src app apps lib libs tests docs packages components pages routes public assets static
+    scripts server client frontend backend api core utils hooks styles images node_modules origin
+""".split())
+_FIRST_FOLDERS = frozenset("""
+    api admin users user etc var tmp usr opt mnt home login logout signup settings dashboard auth v1 v2
+    v3 health orders products items account accounts profile checkout cart about pricing blog contact
+    webhook webhooks graphql
+""".split())
+_BEFORE_SLASH = _DET_EN | frozenset("""
+    on at by in for to from until till around about before after under into inside of is are was be as via with against but not so when while because than then
+    our its his her their i we you they he it it's that's there's here's what's where's that says
+    folder directory file path route endpoint url page link only just both and or does do did
+""".split())
+_PRONOUNS_EN = frozenset("he she they it him her them his hers their theirs its xe ze".split())
+_BEFORE_FILE = _BEFORE_SLASH | frozenset("""
+    open opens opened edit delete create update check read load see run view move copy rename import fix use
+""".split())
+
+
+def _spoken_paths(text: str) -> str:
+    """"Source slash components slash header" -> "source/components/header"."""
+    def tight(said: str) -> str:
+        return re.sub(_SLASH, "/", said, flags=re.IGNORECASE)
+
+    def begins(m, lead) -> str:
+        first, rest = re.split(_SLASH, m.group(), maxsplit=1, flags=re.IGNORECASE)
+        return first + (" /" if lead else "/") + tight(rest)
+
+    def chain(m):
+        first, *more = (p.lower() for p in re.split(_SLASH, m.group(), flags=re.IGNORECASE))
+        words = first in _PRONOUNS_EN and _PRONOUNS_EN.issuperset(more) or {first, more[0]} in (
+            {"on", "off"}, {"in", "out"}, {"for", "against"}, {"and", "or"}, {"a", "b"})
+        whole = words or first in _FOLDERS or first.isdigit() or "." in first or re.fullmatch(_SITE_ENDINGS, first)
+        return begins(m, not whole and (
+            first in _BEFORE_SLASH or bool(_FIRST_FOLDERS.intersection(more))))
+
+    text = _SLASH_SPOKEN_YEAR_RE.sub(                     # "taxes slash twenty twenty six"
+        lambda m: m[1] + "".join(map(str, _en_values(re.split("[ -]", m[2].lower())))), text)
+    text = _HTTP_RE.sub(lambda m: m[1].lower() + "://", text)
+    text = _FILE_PATH_RE.sub(
+        lambda m: begins(m, m.group().split()[0].lower() in _BEFORE_FILE), text)
+    was = text
+    text = _TWO_FOLDERS_RE.sub(lambda m: f"{m[1] or m[3]}/{re.sub(r' +dash +', '-', m[2] or m[4])}",
+                               _LONG_PATH_RE.sub(chain, text))
+    if text != was and re.search(r" /\w", text):             # "from /items/all to slash items"
+        text = _NEXT_PATH_RE.sub(r"\1 /\2", text)
+    text = _SLASH_PAIR_RE.sub(lambda m: tight(m.group()), text)
+    return _SLASH_YEAR_RE.sub(
+        lambda m: m.group() if m[1].lower() in _BEFORE_FILE | _SLASH_VERB else f"{m[1]}/{m[2]}", text)
+
+
+def _mail_name(said: str) -> str:
+    """"laura dot jensen 82" -> "laura.jensen82"; "" when that is no name."""
+    name = re.sub(rf"\s+({_SPOKEN_JOIN})\s+", lambda m: _SPOKEN_SIGNS[m[1].lower()], said, flags=re.IGNORECASE)
+    words = re.sub(r"\b([a-z])\.\s+(?=[A-Za-z])", r"\1.", name).split()
+    if not 0 < len(words) < 5 or not all(re.fullmatch(_NAME_PIECE, w) for w in words) \
+            or not re.search(r"[A-Za-z]", words[0]) or _NOT_A_MAILBOX_RE.search(words[-1]) \
+            or any(w.lower() in _NO_MAIL_NAME or w.lower() in _SPOKEN_SIGNS for w in words) \
+            or len(words) > 1 and any(
+                w.lower() in _STYLE_STOPWORDS or w.lower() in _PREPOSITIONS for w in words):
+        return ""
+    whole = "".join(words).lower()
+    if whole not in _MAIL_ROLES and all(             # "registered", "wrong", "reset password"
+            w.isalpha() and _is_ordinary_english(w) and w not in _english_proper_nouns()
+            for w in (w.lower() for w in words)):
+        return ""
+    return whole
+
+
+def _mail_front(front: str, domain: str, again: bool) -> "tuple[int, str] | None":
+    """Where the name in front of "at gmail.com" begins, and how it is written. `again`: the
+    sentence already had an address ("send it to sales@acme.com and info at acme.com")."""
+    start = [max(0, len(front) - 200)]
+    start += [m.end() for m in re.compile(r"(?<=[.?!])(?<!\s[a-z]\.)\s+|\n").finditer(front, start[0])]
+    sentence = front[start[-1]:]
+    service = _MAIL_SERVICE_RE.search(domain)
+    portal = service and (service["portal"] or service["other"])         # people read news there
+    about = again or _MAIL_VERB_RE.search(sentence)
+    if again:
+        m = re.search(r"\S+$", sentence)
+        name = _mail_name(m.group()) if m else ""
+        return (start[-1] + m.start(), name) if name and (service or name in _MAIL_ROLES) else None
+    for kind, cue in _MAIL_CUES:
+        m = cue.match(sentence)
+        name = _mail_name(m["name"]) if m else ""
+        if not name:
+            continue
+        one = " " not in m["name"].strip()
+        if (service and not (portal and not about and kind != "is")
+                or kind == "is" and m["verb"] and (m["what"][0] not in "uUlL" or name in _MAIL_ROLES)
+                or kind == "at" and one
+                or kind == "to" and about and name in _MAIL_ROLES):
+            return start[-1] + m.start("name"), name
+    alone = _mail_name(sentence.strip()) if len(sentence.split()) < 4 else ""
+    if alone and (service or alone == "info"):               # all of it: "Laura at gmail.com."
+        return start[-1] + len(sentence) - len(sentence.lstrip()), alone
+    m = _SIGNED_NAME_RE.search(sentence)
+    name = _mail_name(m.group()) if m else ""
+    return (start[-1] + m.start(), name) if name else None
+
+
+_MISHEARD_IO_RE = re.compile(r"((?<=\w)\.|\bdot )eo\b(?!\.\w)")         # "acme dot eo": there is no .eo
+_MISHEARD_FILE_RE = re.compile(                         # "auth. ts", "billing.t's"
+    r"(?<=[a-z\d])\.(?: (tsx?|jsx?|py|json|md|css|html|ya?ml|sql)\b(?!\.\w)|t['’]s\b)")
+_GLUED_DOT_RE = re.compile(                             # "john dotsmith at outlook dot com"
+    r"\b([A-Za-z][\w-]*) dot(?!ted\b|com\b)([a-z]{3,})(?= at \w[\w-]*(?:\.| dot ))")
+_SPLIT_NAME_RE = re.compile(                            # "contact Priya at priya. Raman at northwind.io"
+    r"\b((?:address|e-?mail|user ?name|log-?in)(['’]s|\s+is|\s+was)?\s+|"
+    r"(?:reach|contact|e-?mail|write|message|ping)(?:\s+[\w'’]+){1,4}\s+at\s+)"
+    rf"([a-z][\w-]+)\.\s+([a-z][\w-]+)(?=\s+at\s+{_SITE})", re.IGNORECASE)
+
+
+def _split_name(m: re.Match) -> str:
+    """Not "email Tom. Laura at acme.com has it", not "contact me at work. Laura at ..."."""
+    name = m[3].lower()
+    word = _is_ordinary_english(name) and name not in _english_proper_nouns()
+    return m.group() if word or not m[2] and m[3] != name else f"{m[1]}{name}.{m[4]}"
+
+
+def _spoken_addresses(text: str) -> str:
+    """"ops at northwind dot io" -> "ops@northwind.io". English only; see above."""
+    text = _MISHEARD_IO_RE.sub(r"\1io", text)
+    text = _GLUED_DOT_RE.sub(r"\1 dot \2", text)
+    text = _MISHEARD_FILE_RE.sub(lambda m: "." + (m[1] or "ts"), text)
+    low = text.lower()
+    if " slash " in low:
+        text = _spoken_paths(text)
+    if not re.search(r"\bdot\b|\.\w", low):
+        return text
+
+    def site(m, end):
+        front, name = "", m[1]
+        dash = [*_DASH_WORD_RE.finditer(name)]
+        before = (re.split(r"[\s,]+", m.string[max(0, m.start() - 40):m.start()].rstrip()) or [""])[-1].lower()
+        if m[2] == "TV":                                     # "a quantum dot TV"
+            return m.group()
+        if dash and (before.rstrip(":") not in _BEFORE_SITE and not before.endswith(":")
+                     or name[:dash[-1].start()].split()[-1].lower() in _BEFORE_SITE | {"go", "look", "check"}):
+            front, name = name[:dash[-1].end()], name[dash[-1].end():]
+        first = (name.split() or [""])[0].lower()
+        if not first or first in _DET_EN or first in ("dot", "or"):      # "the dot com bubble"
+            return m.group()
+        name = re.sub(rf"\s+({_SPOKEN_JOIN})(?:\s+|$)", lambda j: _SPOKEN_SIGNS[j[1].lower()], name,
+                      flags=re.IGNORECASE)
+        if not end or "." in name or "-" in name or first == "www":
+            name = name.lower()
+        return front + name + end + m[2].lower()
+
+    text = re.sub(r"\bw[ .]{0,2}w[ .]{0,2}w\b(?=\s+dot\b)", "www", text, flags=re.IGNORECASE)
+    text = _SPOKEN_SITE_RE.sub(lambda m: site(m, "."), text)
+    text = _SPOKEN_FRONT_RE.sub(lambda m: site(m, ""), text)
+    text = _SPLIT_NAME_RE.sub(_split_name, text)
+    out, done = "", 0
+    for m in _AT_SITE_RE.finditer(text):
+        front = text[done:m.start()]
+        found = _mail_front(front, m[1], bool(re.fullmatch(r"(?:,| and| or|, and|, or) \S+", front)) and "@" in out)
+        if found:
+            out += front[:found[0]] + found[1] + "@" + m[1].lower()
+            done = m.end()
+    text = out + text[done:]
+
+    def page(m):
+        pieces = re.split(_SLASH, m[2], flags=re.IGNORECASE)[1:]
+        if any(p != p.lower() and not p.isupper() for p in pieces):      # "Booking.com slash Expedia"
+            return m.group()
+        return "/".join([m[1], *pieces]).lower()
+    return _DOMAIN_PATH_RE.sub(page, text)
+
+
+# --- names the speech model doesn't know ------------------------------------------------
+# It writes them the same wrong way every time. Only what is no word at all, or what stands
+# where only the name can: "type script into the search bar" and "a hugging face emoji" stay.
+# (Your own spellings come later and win: apply_corrections.)
+_HEARD_NAMES = {
+    "(?-i:Versal)(?! (?:chips?|letters?|ai|fpgas?)\\b)|vercell": "Vercel",
+    "superbase|(?-i:Super Base)": "Supabase", "postgus|postgress|post gres": "Postgres",
+    "(?<!\\blet's )chat ?g ?[bp] ?t|chat ?gtp|chad ?gpt": "ChatGPT",
+    "qu?enn?(?= (?:models?|coder|max|turbo|instruct|\\d)|\\d)": "Qwen", "vyte": "Vite",
+    "mil[vf]as": "Milvus", "q?drant|qrant": "Qdrant", "webhog": "webhook", "webhogs": "webhooks",
+    "id[ei]?[pm]otency": "idempotency", "kubernet[ie]e?s|cubernetes": "Kubernetes",
+    "[ck]ube ?(?:control|cuddle|ctl)(?= (?:get|apply|describe|logs?|delete|exec|rollout|config|create|"
+    "edit|scale|port|top)\\b)": "kubectl", "pietorch|py ?torch|pi torch": "PyTorch",
+    "numpie|num p[iy]": "NumPy", "cloudflair": "Cloudflare", "git ?hub|gethub": "GitHub",
+    "(?<!\\ba )(?<!\\bthe )hugging face(?! emoji)|hugging face(?= (?:models?|variants?|hub|repos?|spaces?|"
+    "datasets?|transformers|account|token|page|link|library|api)\\b)": "Hugging Face",
+    "anthropic(?=['’]s\\b| (?:api|sdk|models?|key|account|docs|team|console)\\b)": "Anthropic",
+    "(?-i:Fast API)": "FastAPI", "ollama": "Ollama", "pi?y?dantic": "Pydantic", "figma": "Figma",
+    "c\\.? ?i\\.?(?: ?/ ?| slash |[ -])?c\\.? ?d": "CI/CD",          # "CICD", "CI C D", "ci slash cd"
+    "shopify": "Shopify", "typescript|(?-i:Type Script)|(?<=\\bin )type script|(?<=\\bto )type script|"
+    "(?<=\\bwith )type script": "TypeScript", "java ?script": "JavaScript", "dev ?ops": "DevOps",
+    "(?<!\\ban )(?<!party )(?<!alternative )(?<!own )app store": "App Store", "docker(?! ?files?\\b| workers?\\b)": "Docker",
+}
+_HEARD_NAMES_RE = re.compile(
+    r"(?<![\w@./-])(?:" + "|".join(f"(?P<n{i}>{k})" for i, k in enumerate(_HEARD_NAMES))
+    + r")(?P<s>['’]s)?(?![\w@/-]|\.\w)", re.IGNORECASE)
+_HEARD_NAMES_LIST = list(_HEARD_NAMES.values())
+# "Open cloud code and run the tests." Not "our cloud code", which is code in the cloud.
+_CLAUDE_CODE_RE = re.compile(
+    r"(?<![\w-])(?:(?:clawed|clod|claud)[ -]code|(?:(?<=open )|(?<=start )|(?<=launch )|(?<=use )|"
+    r"(?<=using )|(?<=ask )|(?<=tell )|(?<=install )|(?<=with )|(?<=in ))cloud[ -]code|"
+    r"cloud[ -]code(?= (?:sessions?|terminal|cli|skills?|hooks?|plugins?|subagents?)\b))\b", re.IGNORECASE)
+
+
+# More of them: what 300 technical words come out as, in 700 sentences by eight voices. What may be
+# meant as it stands ("demon", "readies") is up to the sentence instead: _CODE_ALIKES. And none of
+# it inside an address or a file name that is spelled out ("laura dot jensen at", "web hook
+# underscore test"): there every letter counts.
+_CODE_NAMES = {
+    "postg(?!raph|res s)\\w{1,4} ?s?ql": "PostgreSQL", "postg(?:as|ers|uzz)(?! ?s?ql)": "Postgres",
+    "sql[ -]li(?:te|ght)": "SQLite", "qu?enn?(?=s\\b)|(?-i:quinn)(?= (?:models?|coder|\\d))": "Qwen",
+    "web[ -]hook(?! into\\b)": "webhook", "(?:item|idem|edm)[ -]?potent": "idempotent",
+    "veet(?= (?:and (?-i:React|Vue|Type)|config|project|app|build|plugin|server))": "Vite",
+    "(?<=\\bgithub )co-?pilot": "Copilot", "data[ -]dog(?! (?:food|park|walker)\\b)": "Datadog",
+    "(?:(?<=\\bto )|(?<=\\bon )|(?<=\\bfrom ))hugging phase": "Hugging Face",
+    "(?-i:FASTAPI)|(?:(?<=\\bwith )|(?<=\\busing )|(?<=\\bin ))fast api(?=[.,;:!?]|$| (?:and|or|so|but|on|"
+    "for|with)\\b)|fast api(?= (?:app|backend|server|project|routes?|router)\\b)": "FastAPI",
+    "olama|oh?[ -]lama": "Ollama", "p(?:ie|ar|[iy]n|ine)[ -]?dant?ic": "Pydantic",
+    "(?-i:Swift ?UI)|(?<!\\ba )swift ui": "SwiftUI", "mac ?os(?! (?:x|9|8)\\b)": "macOS",
+    "(?-i:Test Flight)(?! (?-i:[A-Z]))": "TestFlight", "tensor ?flow": "TensorFlow",
+    "lang ?chain(?! of)": "LangChain", "notebook ?lm": "NotebookLM",
+    "(?-i:VTest|Vtest|V-test)(?! kits?\\b)": "Vitest",
+    "jupiter(?= (?:notebooks?|lab|hub|kernels?)\\b)": "Jupyter", "e\\.?s\\.?[ -]?lint": "ESLint",
+    "docker ?file(?!s (?:an?|for|charges)\\b)": "Dockerfile", "py[ -]test": "pytest",
+    "(?-i:Ngin X)": "nginx", "(?-i:Svel[dt])": "Svelte", "net ?lif[iy]": "Netlify",
+    "(?-i:Hub ?Spot|Hub spot|hubspot)|(?:(?<=\\bin )|(?<=\\bto )|(?<=\\bwith )|(?<=\\bfrom )|"
+    "(?<=\\binto ))hub spot(?!s)": "HubSpot", "(?-i:N8N|N eight N)": "n8n",
+    "(?-i:Deep[ -]?[Ss]eek|deepseek)": "DeepSeek",
+    "(?-i:Open AI)(?! (?:studio|settings|mode|chat|overview|tab|tools?|features?)\\b)": "OpenAI",
+    "(?-i:O Auth|Oh Auth|O-Auth)": "OAuth", "web[ -]socket": "WebSocket", "i-?sync": "async",
+    "(?!(?-i:ffmpeg))ffm[ -]?p(?:e|a|ea)[dg]": "FFmpeg", "(?<!open )air[ -]?b ?(?:and|n|&) ?b": "Airbnb",
+    "doc[ -]string(?!s (?:his|her|my|our|their|a)\\b)|dock[ -]string(?!s? of)": "docstring",
+    "kw[ -]?arg|(?-i:KW) (?:art|odd)(?=s)": "kwarg",
+    "(?<!\\bmy )(?<!\\byour )(?<!\\bhis )(?<!\\bher )fav[ -]icon": "favicon", "mono[ -]?r[ie]po": "monorepo",
+    "(?<!area )(?<!zip )(?<!\\bwe )(?<!\\bthey )(?<!\\bi )(?<!\\byou )(?<!\\bto )code[ -]base": "codebase",
+    "sub[ -]agent": "subagent", "(?-i:SOC) two": "SOC 2", "(?-i:E[NM]V ?VAR)|(?-i:N ?VAR)(?=S)": "env var",
+    "(?-i:ENV)(?= (?:file|variable)s?\\b)": "env", "(?-i:VENV|V ENV|V env)": "venv", "de-bounce": "debounce",
+    "de-bounced": "debounced",
+    "(?-i:E)[ -]val|evalve|(?:(?<=\\bdo )|(?<=\\brun )|(?<=\\bour )|(?<=\\b(?:need|want|have|make) (?:more|some) )|"
+    "(?<=\\b(?:run|add) (?:more|some) ))evolve(?=s\\b)": "eval",       # not "as more evolves"
+    "(?-i:[Rr]ead-me|READ-me)|(?:(?<=\\bthe )|(?<=\\ba ))read me(?=[.,;:!?]|$| (?:file|and|with|in|on|"
+    "of the|for the|says|is|section)\\b)": "README",
+    "(?<=\\bexponential )back[ -]?(?:off|up)(?! of)|(?<=\\bwith )back[ -]off(?! for\\b)": "backoff",
+    "(?:(?<=\\ba )|(?<=\\bthe )|(?<=\\bthis )|(?<=\\bour ))(?-i:l(?:o|au)ra)(?! at\\b)": "LoRA",
+    "(?-i:C ?I[ -]?C ?D)": "CI/CD", "(?-i:A[ -]B)[ -]test": "A/B test",
+    "(?-i:A[ -]B)[ -]testing": "A/B testing",
+    "(?:(?<=\\bthe )|(?<=\\ba )|(?<=\\bour )|(?<=\\byour )|(?<=\\bmy )|(?<=\\bthis )|(?<=\\bapi )|"
+    "(?<=\\bin )|(?<=\\bnew ))change[ -]log(?!s? (?:levels?|files?|settings|rotation)\\b)": "changelog",
+    "(?<!\\bwe )(?<!\\bthey )(?<!\\bi )(?<!\\byou )(?<!\\bto )work[ -]tree(?! (?:service|care|company|"
+    "removal))": "worktree",
+    "(?:(?<=\\bthe )|(?<=\\bour )|(?<=\\bmy )|(?<=\\ba ))git ?ignore(?! (?:the|that|it|this)\\b)":
+    ".gitignore", "cla(?:ude|ud|w|wed)(?:\\.| dot )md|clo(?:ck|d)\\.md": "CLAUDE.md",
+    "(?-i:Package\\.json)": "package.json", "(?-i:Launch\\.json)": "launch.json",
+    "(?-i:Settings\\.json)": "settings.json",
+    "(?:(?<=\\bin )|(?<=\\binto )|(?<=\\bwith )|(?<=\\buse )|(?<=\\busing )|(?<=\\bthan ))cursor(?=[.,;:!?]|$| (?:and|or|"
+    "so|but|for|now|instead|because|when|then|again|today|too|yet|first)\\b)": "Cursor",
+}
+_CODE_NAMES_RE = re.compile(
+    r"(?<![\w@./-])(?<!\bdot )(?<!\bslash )(?<!\bunderscore )(?<!\bhyphen )(?<!\bdash )(?:"
+    + "|".join(f"(?P<n{i}>{k})" for i, k in enumerate(_CODE_NAMES))
+    + r")(?P<s>['’]?s)?(?![\w@/-]|\.\w| (?:dot|slash|backslash|underscore|hyphen|dash)\b)", re.IGNORECASE)
+_CODE_NAMES_LIST = list(_CODE_NAMES.values())
+# "Most LLMS are bad at it", "check the URLS".
+_ACRONYMS_RE = re.compile(r"\b(LLM|URL|API|OKR|KPI|PDF|GPU|CPU|SDK|FAQ|PR|CEO|NDA|SUV|ATM|DVD)S\b(?! guitar)")
+# "Watching T V", "the A C display": letters that make one of these. Not "plan A I think".
+_SPELLED_OUT_RE = re.compile(
+    r"(?:(?<![\w'’])(?P<front>[\w'’]+) )?(?<![\w.'’-])(?P<all>[A-Z](?: [A-Z]){1,4})(?![\w'’+#]|[.-]\w| (?:\d|(?:zero|oh|one|"
+    r"two|three|four|five|six|seven|eight|nine)\b))")       # "P R four four one seven" is a code
+_SPELLED_OUT = frozenset("""
+    TV AC PC UK US EU HR PR QA VP CEO CFO CTO COO API URL PDF CSV SQL CSS HTML HTTP HTTPS SSH DNS VPN GPS USB
+    LED LCD HDMI SUV ATM DIY FAQ FBI CIA NBA NFL UPS USPS DMV LLC EV HOA PTO PTA GDP KPI ROI SEO CRM SDK CLI
+    GPU CPU SSD LLM MCP UX QR NDA ETA EOD BBQ DVD CD
+""".split())                                # none with an "I" that may be you: "an A I got", "can I D"
+# "In the.env file", "an old.NET app": the space the engine forgets in front of such a name.
+_STUCK_DOT_RE = re.compile(
+    r"(?<![\w./-])((?:the|an?|our|your|this|that|in|from|to|of)(?=\.(?:env|gitignore)\b)|"
+    r"(?:the|an?|our|old|new|any|no|in|with|for|and|or|of|use|using|legacy|latest)(?=\.NET\b))\.")
+# "A created add column": in a table that is one word. Not "it was created at field level".
+_STAMP_RE = re.compile(
+    r"(?<!\bwas )(?<!\bis )(?<!\bwere )(?<!\bare )(?<!\bbeen )\b(created|updated|deleted|published|archived|"
+    r"started|completed|expires) (?:at|add?)(?= (?:column|field|timestamp)s?\b(?! (?:level|of)\b))", re.IGNORECASE)
+# "R and D", not "between R and D", "plan B and B plus" or "exits P and L".
+_AND_NAMES_RE = re.compile(
+    r"(?:(?<![\w'’])(?P<front>[\w'’]+) )?\b(?P<a>R|Q|P|M|H|B|[Aa] ?T|S(?= and P (?:500|five|index|futures))) and (?P<b>"
+    r"(?<=R and )D|(?<=Q and )A|(?<=P and )L|(?<=M and )A|(?<=H and )M|(?<=B and )B|(?<=T and )T|(?<=S and )P)"
+    r"\b(?! (?:are|were|plus)\b)")
+_BEFORE_LETTERS = frozenset("""
+    between letter letters plan plans exit exits question questions option options section sections
+    part parts point points type types group groups row rows column columns gate gates level levels
+    grade grades vitamin vitamins room rooms building buildings line lines variant variants both
+    air press pressing hit hold key keys button buttons type tap set let if initials variable variables
+""".split())
+
+
+def _joined(m: re.Match) -> str:
+    front, name = (m["front"] or "").lower(), m["all"].replace(" ", "")
+    if (name not in _SPELLED_OUT or front in _BEFORE_LETTERS or front in _NUM_UNITS or front.isdigit()
+            or name == "AC" and front not in _DET_EN):       # "A C programmer"
+        return m.group()
+    return m.group()[:m.start("all") - m.start()] + name
+
+
+def _and_sign(m: re.Match) -> str:
+    if (m["front"] or "").lower() in _BEFORE_LETTERS:
+        return m.group()
+    return (m["front"] + " " if m["front"] else "") + m["a"].replace(" ", "").upper() + "&" + m["b"]
+
+
+def _code_names(text: str, names: bool = True) -> str:
+    text = _SPELLED_OUT_RE.sub(_joined, _ACRONYMS_RE.sub(r"\1s", _STUCK_DOT_RE.sub(r"\1 .", text)))
+    if " and " in text:
+        text = _AND_NAMES_RE.sub(_and_sign, text)
+
+    def name(m: re.Match) -> str:
+        new = _CODE_NAMES_LIST[next(i for i in range(len(_CODE_NAMES_LIST)) if m[f"n{i}"])] + (m["s"] or "").lower()
+        # "That works. Sub agents are fine.": a sentence still begins with a capital.
+        if m.group()[0].isupper() and new.islower() and re.search(r"[.?!][\"”’)]*\s+$", m.string[:m.start()]):
+            return new[0].upper() + new[1:]
+        return new
+    text = _STAMP_RE.sub(r"\1_at", text)
+    return _CODE_NAMES_RE.sub(name, text) if names else text
+
+
+def _known_names(text: str, names: bool = True) -> str:
+    text = _code_names(text, names)
+    if not names:
+        return text
+    text = _CLAUDE_CODE_RE.sub("Claude Code", text)
+    return _HEARD_NAMES_RE.sub(
+        lambda m: _HEARD_NAMES_LIST[next(i for i in range(len(_HEARD_NAMES_LIST)) if m[f"n{i}"])]
+        + (m["s"] or ""), text)
+
+
+# --- tools and products people talk about with their AI ----------------------------------
+# As the speech model writes the ones it has never heard of: "I made it with eleven labs", "my
+# clawed account", "the GB ten", "a three D printer". Most of these can be meant as they stand,
+# so they need company that leaves no doubt: "samples went to eleven labs", "the cat clawed the
+# couch", "three D batteries" and "a magnum opus" stay. (Your own names: teach them.)
+_ELEVEN_LABS_RE = re.compile(
+    r"(?<![\w@./$-])(?:(?P<front>[\w'’]+) )?(?P<name>(?:eleven|11)[ -]?labs)(?P<s>['’]s)?(?![\w@/-]|\.\w)"
+    r"(?=(?P<next>(?: [\w'’]+)?))", re.IGNORECASE)
+_VOICE_TALK_RE = re.compile(
+    r"\b(?:voices?|voice-?overs?|audio|narrat\w+|speech|generat\w+|credits?|clon(?:e|ed|ing)|scripts?|sounds?|"
+    r"record(?:ings?)?|api|podcast|pauses?|webinars?|text to speech|tts)\b", re.IGNORECASE)
+_OF_THE_VOICE = frozenset("""
+    voice voices voiceover voiceovers api account website site app connector plugin integration credits
+    subscription audio tts mcp upscaler
+""".split())
+_COUNTS_LABS = frozenset("""
+    are were have had these those all about around nearly over only of visited toured closed across worldwide
+    nationwide has near do
+""".split())
+
+
+def _eleven_labs(m: re.Match) -> str:
+    front, nxt = (m["front"] or "").lower(), m["next"].strip().lower()
+    if nxt in _COUNTS_LABS or front in _COUNTS_LABS or re.match(r" account for\b", m.string[m.end():]) or not (
+            "Labs" in m["name"] or nxt in _OF_THE_VOICE
+            or nxt not in ("in", "at", "that", "which") and _VOICE_TALK_RE.search(m.string)):
+        return m.group()                     # "samples were sent to eleven labs"
+    return m.group()[:m.start("name") - m.start()] + "ElevenLabs" + (m["s"] or "")
+
+
+_BEHIND_A_NAME = (r"(?=['’]s\b|[.,;:!?]|$| (?:and|or|but|so|to|for|because|if|when|then|that|is|was|can|could|will|would|"
+            r"does|did|do|has|should|in|on|as|like|now|right|too|instead|again|doesn['’]t|isn['’]t|can['’]t|it|"
+            r"directly|itself)\b)")
+_CLAUDE_RE = re.compile(
+    r"(?<![\w@./\\#=-])(?:(?-i:claude?)(?!\w|[./\\@]\w|-(?:\d|code|opus|sonnet|haiku|fable)\b)|clauded|"
+    r"(?-i:(?<=[a-z,;] )Clawed)|(?<=\bfree )clawed\b|"
+    r"clawed(?= (?:or|and) (?:ChatGPT|Codex|Gemini|GPT|Grok|OpenAI)\b)|"
+    r"(?-i:Clawed)(?=,| (?:is|was|can|could|will|would|just|did|does|has|said|says|told|keeps|wants|needs|thinks|made|"
+    r"wrote|\w+n['’]t)\b)|(?:clawed|clod|cloud)(?= (?:opus|sonnet|haiku|fable)\b)|(?:clawed|clod|(?<=\buse )cloud|"
+    r"(?<=\busing )cloud|(?<=\bwith )cloud|(?<=\bthrough )cloud)(?= in chrome\b)|"
+    r"(?:clawed|clod|claud)(?= (?:accounts?|apps?|ui|cli|desktop|sessions?|chats?|artifacts?|projects?|skills?|subscription|"
+    r"plan|max|pro|api|agents?|models?|cowork|extension|connectors?|plugins?|settings|prompts?|usage|limits?)\b)|"
+    r"(?:(?<=\bin )|(?<=\bwith )|(?<=\bthrough )|(?<=\bvia )|(?<=\bto )|(?<=\bfrom )|(?<=\busing )|(?<=\buse )|"
+    r"(?<=\bused )|(?<=\bask )|(?<=\basked )|(?<=\btell )|(?<=\btold )|(?<=\bgive )|(?<=\bgave )|(?<=\blet )|"
+    r"(?<=\bwant )|(?<=\bopen )|(?<=\bmy )|(?<=\bthan )|(?<=\blike ))clawed" + _BEHIND_A_NAME + r")", re.IGNORECASE)
+# "I use Claude code every day". Not "let Claude code it", "can Claude code this for me?"
+_CLAUDES_CODE_RE = re.compile(
+    r"\bClaude code\b(?! (?:it|this|that|these|those|them|the(?! (?:most|best|same|app|cli)\b)|"
+    r"an?(?! (?:lot|bit|while|few|little)\b)|my|our|your|his|her|their|up|something|everything|all)\b)")
+_MODEL_NAMES_RE = re.compile(
+    r"(?<![\w@./\\#=-])(?:(?:opus|sonnet|haiku|fable)(?= (?:\d\.\d|(?:three|four|five|six) point \w+|(?:sub)?agents?|models?)\b)|"
+    r"(?P<alone>(?<!\ba )(?<!\bthe )(?<!\bhis )(?<!\bher )(?<!\bmy )(?<!\bmagnum )(?<!\bthis )(?<!\bevery )\b(?-i:opus|sonnet|"
+    r"haiku|fable)\b(?![/\\@=-]|\.\w))|(?:saunet|sonit)\b)", re.IGNORECASE)
+_MODEL_TALK_RE = re.compile(r"\b(?:claude|anthropic|(?:sub)?agents?|models?|tokens?|api|cli|codex|gpt|saunet)\b", re.IGNORECASE)
+
+_NUMBER_NEXT = r"(?= (?:one|two|three|four|five|\d))"
+_TOOL_VERB = (r"(?:(?<=\buse )|(?<=\busing )|(?<=\bin )|(?<=\bwith )|(?<=\bthrough )|(?<=\bvia )|(?<=\binstall )|(?<=\bup )|"
+              r"(?<=\bfrom )|(?<=\bopen ))")
+_TOOLS = {
+    "(?<!\\ba )whisper ?flow(?!s? (?:through|from|into|of|in|out|down|across|over|between)\\b)": "Wispr Flow",
+    "(?-i:Fr(?:ui|u|ee|oo)t ?Flow|frui?tflow|Fruit flow(?= (?:is|was|has|can|does|will|works?|types?|needs?|keeps?|app)\\b))|"
+    "(?:(?<=\\bthe )|(?<=\\bmy )|(?<=\\buse )|(?<=\\busing )|(?<=\\bopen )|(?<=\\bwith )|(?<=\\bthat )|(?<=\\bto )|"
+    "(?<=\\bfor )|(?<=\\bcompare )|(?<=\\bhelp ))fruit flow"
+    "(?! (?:through|from|into|of|in|out|down|across|over|between|chart|rate|rates)\\b)": "früt Flow",
+    "(?<!\\d )G ?B[ -]?(?:ten|10)(?! (?:times|minutes|hours|days|years|more|percent|of|per|or)\\b)": "GB10",
+    "mini[ -]?max(?= (?:H ?\\d|H (?:two|three|four)|M ?\\d|M (?:one|two|three)|video|models?|hailuo)\\b)": "MiniMax",
+    "qu?en+" + _NUMBER_NEXT + "|quinn(?= \\d\\.\\d)": "Qwen", "allama(?! (?-i:[A-Z]))": "Ollama", "kodex": "Codex",
+    "vox[ -]?c ?p ?m": "VoxCPM", "ass?et+(?:o|a|to) corsa|a ?(?:ceto|cetto|setto|seto|chetto|settle) corsa": "Assetto Corsa",
+    "(?:(?-i:Aura)|(?<=\\bmy )aura|(?<=\\ban )aura|(?<=\\bthe )aura|(?-i:Ora)|oura)(?= rings?\\b(?! (?:around|of|lights?)\\b))": "Oura",
+    "cloud ?flare(?! up\\b)|(?-i:[Cc]loudf(?:air|are|ire)|Cloud F(?:air|are|lair))": "Cloudflare",
+    "gpt[ -]?(?:zero|0)(?! shot)": "GPTZero",
+    "(?:(?<=\\bon )|(?<=\\bto )|(?<=\\binto )|(?<=\\bfrom )|(?<=\\bin ))webinar geek": "WebinarGeek",
+    "(?-i:P ?D ?f|P D F|Pdf|PDf)(?=s\\b)": "PDF",
+    "3js|three ?\\. ?js|(?:3|three) js(?! [a-z]+s\\b| file\\b)": "Three.js", "(?<!\\bmy )(?<!\\byour )(?<!\\bour )(?<!\\bhis )(?<!\\bher )"
+    "next js(?= (?:apps?|sites?|website|projects?|frontend)\\b)": "Next.js",
+    _TOOL_VERB + "(?-i:Hey) gen": "HeyGen", _TOOL_VERB + "cap ?c[uo]t|(?-i:Capc[uo]t)": "CapCut",
+    _TOOL_VERB + "open router": "OpenRouter", _TOOL_VERB + "comfy ?ui|(?-i:ComfyUI|Comfy UI)": "ComfyUI",
+    _TOOL_VERB + "tail ?scale|(?-i:Tailscale|Tail Scale)": "Tailscale",
+}
+_TOOLS_RE = re.compile(
+    r"(?<![\w@./-])(?:" + "|".join(f"(?P<n{i}>{k})" for i, k in enumerate(_TOOLS))
+    + r")(?P<s>['’]s|(?<=[Ff])s)?(?![\w@/-]|\.\w)", re.IGNORECASE)
+_TOOLS_LIST = list(_TOOLS.values())
+_DIMENSIONS_RE = re.compile(                 # "a three-d print", "in three D". Not "three D batteries"
+    r"(?<![\w/.-])(?P<n>two|three|2|3)[ -]d(?=[ -](?:print|model|render|animat|object|scene|scan|file|view|design|"
+    r"glasses|movie|image|video|graphic|effect|world|map|logo|software|space|version|plan|mock|drawing|chart|shape|"
+    r"geometry|texture|character|game|engine|art\b|cad\b|look|asset|picture|environment)|(?<=\bin \w\w\w\w\w d)(?=[.,?!]|$))",
+    re.IGNORECASE)
+_CHIP_RE = re.compile(r"(?<![\w-])M ?(?P<n>one|two|three|four|five|six|[1-9])(?= (?:Pro|Max|Ultra|chips?|Macs?|MacBooks?|"
+                      r"iMacs?|iPads?|[Mm]ini|Air)\b)|(?:(?<=\bthe )|(?<=\ban )|(?<=\bmy )|(?<=\byour ))M (?P<m>one|two|"
+                      r"three|four|five|six)\b(?! (?:hundred|thousand|or|to)\b)")
+
+
+_COUNT_WORD_RX = "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
+# "I fly with K L M", "the N A S A site": said letter by letter, so it is one word. Not "options
+# B C D", "B C D and E", not what you spell for somebody, no chords ("G C D"), and not a part of "my
+# plate is K J R 5 5 2 1".
+_LETTER_BY_LETTER_RE = re.compile(
+    r"(?:(?<![\w'’])(?P<front>[\w'’]+),? )?(?<![\w.'’-])(?P<all>[B-HJ-Z](?: [A-Z]){2,4})(?![\w'’+#-]|\.\w|"
+    r",? (?:and|or) [A-Z]\b(?! [A-Z] [A-Z]\b)|"                  # "with T T S and S T T"
+    rf", [A-Z]\b| (?:\d|oh|zero|{_COUNT_WORD_RX}) (?:\d|[A-Z]|oh|zero|{_COUNT_WORD_RX})\b)")
+
+
+def _letters_joined(m: re.Match) -> str:
+    front = (m["front"] or "").lower()
+    if front.isdigit() or front.startswith(("spell", "letter", "vitamin")) or front.endswith("s") and front not in (
+            "is", "was", "as", "this", "its", "it's", "it’s", "us", "his", "that's", "that’s", "plus", "does", "has") \
+            or not set(m["all"]) - set(" ABCDEFG"):
+        return m.group()
+    said, rest = m["all"], ""
+    nxt = re.match(r" ([a-z][\w'’]*)", m.string[m.end():])
+    if nxt and said[-1] == "I":              # "the P D F I sent": that is you
+        said, rest = said[:-2], " I"
+    name = said.replace(" ", "")
+    if len(name) < 3 and name not in _SPELLED_OUT:
+        return m.group()
+    return m.group()[:m.start("all") - m.start()] + name + rest
+
+
+# "She got a B plus". Not "plan A plus plan B", "A plus B is C", "a C plus plus program", and not
+# "Spanish is a plus": only a capital is a grade.
+_GRADE_RE = re.compile(
+    r"(?<![\w-])(?P<front>(?P<a>an?)|the|got|get|gets|at|is|was|to|from|than|with|or|and|solid|straight|grade|graded) "
+    r"(?P<grade>(?-i:[A-D])) (?P<sign>plus|minus)(?![\w-])(?=(?P<mark>[^\w\s]?)\s*(?P<next>[\w'’]*))", re.IGNORECASE)
+_BEHIND_A_GRADE = frozenset("""
+    or and on in for from because but if slip grade average student rating work range at to instead
+""".split())
+
+
+def _grade(m: re.Match) -> str:
+    nxt = m["next"].lower()
+    if not (m["mark"] or not nxt or nxt in _BEHIND_A_GRADE or m["a"] and len(nxt) > 1 and not nxt[0].isdigit()
+            and nxt not in _COUNT_WORDS and nxt not in ("plus", "minus")):
+        return m.group()
+    return f"{m['front']} {m['grade'].upper()}{'+' if m['sign'][0] in 'pP' else '-'}"
+
+
+# "The kitchen slash dining room", "any questions slash comments": one thing and its other name. Not "the bank
+# will slash jobs", "the new boss slash budgets": there somebody slashes.
+_SLASH_RE = re.compile(
+    r"\b(?P<a>(?:an?|the|my|our|your|his|her|their|some|any|this|that|each|every|no|of|for|as) (?:[a-z][\w'’-]* ){0,2}?"
+    r"(?P<last>[A-Za-z][\w'’-]*)) (?:(?-i:slash)|/) (?P<b>[A-Za-z][\w'’-]*)(?![\w/]|\.\w)", re.IGNORECASE)
+_SLASHED = frozenset("""
+    price prices cost costs job jobs budget budgets spending funding rate rates tax taxes fee fees staff workforce
+    emissions time times bill bills tire tires wages salaries pay programs aid benefits inventory it them us through at and
+    down up into back across over under along behind between off
+""".split())
+# "A new slash command", "the trailing slash matters", "a price slash hurts": the slash itself. And
+# "a command called slash deploy", "my skill slash caption", "every day slash clear the chat".
+_KIND_OF_SLASH = frozenset("""
+    trailing leading extra double triple single missing additional closing opening ending final first second
+    third last forward back backward too also price budget rate tire
+    called named titled command commands word words skill skills plugin plugins alias aliases shortcut shortcuts
+""".split())
+_SLASH_THING_RE = re.compile(r"(?:command|menu|key|character|symbol|sign|mark|line|path|wound|cut)s?|"
+                             r"clear|compact|init|resume|rewind|loop")
+
+
+def _slash(m: re.Match) -> str:
+    last, b = m["last"].lower(), m["b"].lower()
+    if _SLASH_THING_RE.fullmatch(b) or last in _KIND_OF_SLASH and b not in _KIND_OF_SLASH:
+        return m.group()
+    if last in _SLASH_VERB or last.endswith("ly") or last in ("too", "also") or last in _STYLE_STOPWORDS or b in _SLASHED or b in _STYLE_STOPWORDS \
+            or b in _DETERMINERS or b in _PREPOSITIONS or re.search(
+                r"\b(?:to|will|would|could|should|can|may|might|must|did|does|do|let|make|makes|made|saw|see|watch|help|"
+                r"back|forward|command|dot|https?)\W*$", m.string[:m.start()], re.IGNORECASE):
+        return m.group()
+    return f"{m['a']}/{m['b']}"
+
+
+# A look before the long patterns: hardly any dictation has one of these.
+_TOOL_HINT_RE = re.compile(
+    r"whisper ?flow|flow|g ?b[ -]?(?:ten|10)|mini[ -]?max|qu(?:e|i)n|qwen|vox|corsa|[ao]u?ra ring|cloud|gpt|webinar geek|p ?d ?f|"
+    r"allama|kodex|js\b|hey gen|cap ?c|open router|comfy|tail ?scale")
+
+
+def _tool_name(m: re.Match) -> str:
+    name = _TOOLS_LIST[next(i for i in range(len(_TOOLS_LIST)) if m[f"n{i}"])]
+    if name == "GB10" and re.search(rf"\b(?:{_SAID_NUMBER}|\d+) $", m.string[:m.start()], re.IGNORECASE):
+        return m.group()                     # "sixteen GB ten core"
+    return name + (m["s"] or "")
+
+
+def _tool_names(text: str, names: bool = True) -> str:
+    low = text.lower()
+    if " plus" in low or " minus" in low:
+        text = _GRADE_RE.sub(_grade, text)
+    if " slash " in low:
+        text = _SLASH_RE.sub(_slash, text)
+    if re.search(r"\b[B-HJ-Z] [A-Z] [A-Z]\b", text):
+        text = _LETTER_BY_LETTER_RE.sub(_letters_joined, text)
+    if names and "labs" in low:
+        text = _ELEVEN_LABS_RE.sub(_eleven_labs, text)
+    if names and ("cla" in low or "clo" in low):
+        text = re.sub(r"\bdot claude\b(?! (?:dot|md|ai)\b)", ".claude", text)       # "the dot claude folder"
+        text = re.sub(r"\bclogged code\b", "Claude Code", _CLAUDE_RE.sub("Claude", text), flags=re.IGNORECASE)
+        text = _CLAUDES_CODE_RE.sub("Claude Code", text)
+        text = text.replace("Claude in chrome", "Claude in Chrome")
+    if "-point-" in low:                     # "version three-point-five"
+        text = re.sub(rf"\b({_COUNT_WORD_RX})-point-(?=(?:zero|oh|{_COUNT_WORD_RX})\b)", r"\1 point ", text,
+                      flags=re.IGNORECASE)
+    if names and re.search(r"opus|sonnet|saunet|sonit|haiku|fable", low):
+        talk = bool(_MODEL_TALK_RE.search(text))
+        text = _MODEL_NAMES_RE.sub(lambda m: "Sonnet" if m.group().lower() in ("saunet", "sonit") else m.group() if m["alone"] and not talk
+                                   else m.group().capitalize(), text)
+    if names and _TOOL_HINT_RE.search(low):
+        text = _TOOLS_RE.sub(_tool_name, text)
+        if "MiniMax" in text or "VoxCPM" in text:                # "MiniMax H three", "Vox CPM two"
+            text = re.sub(r"(?<=MiniMax )([HM]) ?(one|two|three|four|\d)\b|(?<=VoxCPM)( )?(two|2)\b", lambda m: (m[1] or "")
+                          + str(_COUNT_WORDS.get((m[2] or m[4]).lower(), m[2] or m[4])), text, flags=re.IGNORECASE)
+    if re.search(r"(?:two|three|2|3)[ -]d", low):
+        text = _DIMENSIONS_RE.sub(lambda m: f"{_COUNT_WORDS.get(m['n'].lower(), m['n'])}D", text)
+    if re.search(r"\bM ?(?:one|two|three|four|five|six|[1-9])\b", text):
+        text = _CHIP_RE.sub(lambda m: f"M{_COUNT_WORDS.get(m['n'] or m['m'], m['n'])}", text)
+        text = re.sub(r"(?<=\bM[1-9] )(?:pro|max|ultra)\b(?= (?!speed)|[.,?!]|$)", lambda m: m.group().capitalize(), text)
+    return text
+
+
+# "Plan b because", "the hepatitis b booster"; "a t test", "an s shape", "n number of times".
+_MORE_LETTER_LABELS = frozenset("hepatitis step appendix figure series unit level schedule room gate team".split())
+_LETTER_LABELS = _STRAY_LETTER_PREV - frozenset("of over than every each any an".split()) | _MORE_LETTER_LABELS
+_LETTER_AND_WORD = frozenset("test tests testing shape shaped shapes number chord chords note notes".split())
 
 
 def _drop_stray_letters(text: str) -> str:
@@ -5088,10 +6908,18 @@ def _drop_stray_letters(text: str) -> str:
             return m.group()                     # a number, symbol or "\n"
         p, n = prev.rstrip(",.;:!?").lower(), nxt.rstrip(",.;:!?").lower()
         letter = m.group()
-        if p in _STRAY_LETTER_PREV or n in _STRAY_LETTER_NEXT:
+        if p in _MORE_LETTER_LABELS or letter == "n" and n == "number":
             return letter
-        if p in _STRAY_LETTER_NUMBERS and letter in _STRAY_LETTER_UNITS:
+        if n[0] == letter and len(n) > 2 and (len(p) > 1 or p == "a") and p not in _LETTER_LABELS \
+                and not (p in _STRAY_LETTER_PREV and n.endswith("s")) and n not in _STRAY_LETTER_NEXT \
+                and n not in _STYLE_STOPWORDS and n not in _LETTER_AND_WORD:
+            return ""                            # "a cup of c coffee", "a g garden": cut off
+        if p in _STRAY_LETTER_PREV or n in _STRAY_LETTER_NEXT or p in _STRAY_LETTER_SIGNS \
+                or n in _STRAY_LETTER_SIGNS and p not in ("a", "an", "the"):
             return letter
+        if p in _STRAY_LETTER_NUMBERS and letter in _STRAY_LETTER_UNITS \
+                or n in _EN_VAL and (letter == "v" or p in _EN_SEATS):
+            return letter                        # "five k", "v two", "gate b twelve"
         near = before[-2:] + after[:2]           # "p d f", "a to z", "x and y"
         if prev == "a" and letter in _STRAY_LETTER_AN:
             near = before[-2:-1] + after[:2]     # that "a" is the article
@@ -5099,10 +6927,14 @@ def _drop_stray_letters(text: str) -> str:
                for t in near):
             return letter
         return ""
+    text = re.sub(r"(?<=[a-z,] )(?<!point )(?<!big )o (?=o[a-z])", "", text)     # "it went o over"
     return _STRAY_LETTER_RE.sub(_one, text)
 
 
-def basic_cleanup(text: str, language: str = "en") -> str:
+def basic_cleanup(text: str, language: str = "en", forms: bool = True, names: bool = True) -> str:
+    """The rules every clean-up begins with. `forms`: addresses, "R&D", "3D" and the like, which
+    are smart formatting ("smart_format"). `names`: with them the names of tools that the engine
+    doesn't know ("fuzzy_correct")."""
     lang = str(language or "en").lower()
     if lang.startswith("en"):
         lang = "en"
@@ -5110,14 +6942,48 @@ def basic_cleanup(text: str, language: str = "en") -> str:
         lang = "es"
     filler = _FILLER_RES.get(lang)
     if filler is not None:
-        # "after 3. Um, bring the keys": the sentence now starts at "bring".
-        text = filler.sub(lambda m: _CAP_MARK if m.group()[0].isupper() else "", text)
+        # "after 3. Um, bring the keys": the sentence now starts at "bring". And "Uh-huh? Well"
+        # was a question of its own, so its mark goes too; "what do you think, hm?" is one.
+        text = filler.sub(lambda m: (_CAP_MARK if m.group()[0].isupper() else "") + (
+            m.group()[-1] if m.group()[-1] in "?!" and m.string[:m.start()].rstrip()[-1:] not in (
+                "", ".", "?", "!") else ""), text)
         text = re.sub(_CAP_MARK + r"[ \t]+", _CAP_MARK, text)
         text = re.sub(r"[ \t]{2,}", " ", text)      # "um, um, um": a long gap is slow below
     if lang == "en":
+        if forms:
+            text = _spoken_addresses(text)
+            text = _but_what_you_taught(text, _tool_names(_known_names(text, names), names))
         text = _drop_stray_letters(text)
+        text = _GLUED_SENTENCE_RE.sub(lambda m: ". " + m[1].capitalize(), text)
+        text = _SMALL_I_RE.sub("I", text)
+        if re.search(r"mom|dad|mum|grand", text):        # the pattern alone takes much longer
+            text = _FAMILY_RE.sub(
+                lambda m: m["front"] + m["who"].title().replace(" And ", " and "), text)
     text = _convert_spoken_punctuation(text, lang)
     return _tidy_text(text, lang)
+
+
+# "I'm on the feature branch.how do I undo it": now and then the engine forgets the space.
+# (No ending of a site or a file among these, and nothing you'd call in code: "promise.then".)
+_GLUED_SENTENCE_RE = re.compile(
+    r"(?<=[a-z]{3})\.(how|what|why|we|would|could|the|that|there|they|but|because|you|please)\b"
+    r"(?!\.\w)")
+# "They are comfortable saying i don't know": in a long stretch without marks the engine writes
+# everything small. Only in front of what I do: "check that i is less than n" is another one.
+_SMALL_I_RE = re.compile(
+    r"(?<![\w'’.(/@$_-])i(?=['’](?:m|ll|ve|d)\b| (?:am|was|have|had|will|would|can|could|should|do|did|"
+    r"(?:have|had|was|would|could|should|do|did|wo|ca)n['’]t|just|really|still|also|never|always|started|"
+    r"think|thought|want|wanted|need|needed|know|knew|got|get|feel|felt|guess|hope|like|love|see|saw|said|"
+    r"mean|made|went|go|use|used|work|worked|live|found|believe|understand)\b)")
+
+# "Tell mom I'm late", "for mom and dad's anniversary": there it is a name. Not "my mom", "a mom".
+_FAMILY_RE = re.compile(
+    r"(?P<front>^|[.?!] |\b(?i:to|for|from|with|about|call|called|calling|tell|told|telling|ask|asked|asking|"
+    r"text|texted|visit|visiting|see|seeing|help|helping|miss|love|thank|remind|invite|hi|hey|hi,|hey,|dear|"
+    r"if|when|because|does|did|can|will|has|love,|thanks) )(?P<who>(?:mom|dad|mum|grandma|grandpa|mommy|daddy)"
+    r"(?: and (?:mom|dad|mum|grandma|grandpa|mommy|daddy))?)(?=(?:['’]s)?(?:[ .,?!]|$))"
+    r"(?! (?:jeans|jokes?|groups?|friends?|blogs?|bods?|life|guilt|brain|influencers?|who|of|to be|"
+    r"and (?:a|the|my|your|his|her|pop|mom|dad|mum|grandma|grandpa|mommy|daddy)\b))", re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
@@ -5208,6 +7074,12 @@ _NOT_AN_ITEM = frozenset("""
 # item may end like that too: "1 Turn it on 2 Wait a minute".
 _WHICH_COUNT = frozenset("other last first next only past".split())
 _BEFORE_A_COUNT = (_NOT_AN_ITEM - _LIST_JOINERS) | frozenset("have need needs want wants".split())
+# "Take bus three, it's faster", "about three, I think": that number belongs to the word in front.
+_TAKES_A_NUMBER = _NOT_AN_ITEM | _WHICH_COUNT | _BEFORE_A_COUNT | frozenset("""
+    maybe about around almost nearly roughly just like all makes made bus train track gate platform terminal
+    seat size extension zone area box pier lap round game set act scene player team group class stage type
+    model slide tab button number day night
+""".split())
 _DETERMINERS = frozenset("""
     a an the this that these those my your our his her its their no every each any
     some another one's whose
@@ -5288,7 +7160,8 @@ class _Marker(NamedTuple):
     start: int     # where the marker begins in the text ...
     end: int       # ... and the item behind it
     force: int     # 3 unmistakable, 2 punctuated, 1 told by the next word, 0 a guess,
-                   # -1 reads like a count ("4 questions")
+                   # -1 reads like a count ("4 questions"), -2 and -3 only if the count needs
+                   # it: "Two, plan it well three, start early. Four, ..."
 
 
 def _list_words(text: str) -> "list[_ListWord]":
@@ -5321,7 +7194,8 @@ def _numbered_markers(words: list, family: str) -> "list[_Marker]":
     n = len(words)
     for i, w in enumerate(words):
         clause = _opens_clause(words, i)
-        prev = words[i - 1].low if i else ""
+        # "... a product this year. One your first users teach you more. Two, ..." is no "year one".
+        prev = words[i - 1].low if i and words[i - 1].trail[-1:] not in tuple(".!?:") else ""
         last, value, labelled = i, None, False
         if family == "count":
             if w.low in _LIST_LABELS and not w.trail and i + 1 < n:
@@ -5359,6 +7233,13 @@ def _numbered_markers(words: list, family: str) -> "list[_Marker]":
                     force = 1
                 elif value == 1 and family == "count" and prev not in _NOT_AN_ITEM:
                     force = 0
+                elif value == 1 and family == "ordinal" and re.fullmatch(
+                        r"items|steps|things|reasons|points|lessons|priorities|changes|questions", prev):
+                    force = 1                # "Action items first, add a check. Second, ..."
+                elif value > 1 and value != _LIST_END and family != "letter" and not _small_number(prev) \
+                        and not _small_number(nxt.low) and prev not in _TAKES_A_NUMBER \
+                        and nxt.low not in _NOT_AN_ITEM | {"maybe", "not", "please", "thanks"}:
+                    force = -3 if prev in _ITEM_VERBS | _ITEM_OPENERS else -2
                 else:
                     continue
             elif trail[0] in ".):" and nxt.text[:1].isupper() and (
@@ -5370,7 +7251,7 @@ def _numbered_markers(words: list, family: str) -> "list[_Marker]":
             if prev in _DETERMINERS or prev in _BEFORE_A_NUMBER \
                     or value > 1 and (prev in _WHICH_COUNT or prev in _BEFORE_A_COUNT and not (
                         nxt.low in _ITEM_VERBS | _DETERMINERS or nxt.text[:1].isupper() and nxt.low != "i")) \
-                    or prev in _NUMBERED_NOUNS and nxt.low not in _ITEM_VERBS \
+                    or family != "ordinal" and prev in _NUMBERED_NOUNS and nxt.low not in _ITEM_VERBS \
                     or nxt.low in _NOT_AN_ITEM or nxt.low in _UNITS \
                     or family == "letter" or value == _LIST_END:
                 continue
@@ -5450,6 +7331,36 @@ def _count_up(markers: "list[_Marker]") -> "list[_Marker]":
     return best
 
 
+def _whole_count(run: "list[_Marker]", markers: "list[_Marker]", text: str) -> "list[_Marker]":
+    """`run` with its weak numbers trusted if the count proves them: no number missing, most of them
+    sure, and four or more, or as many as you announced. Else it ends before the first number that
+    only the count would explain. And where the count goes on behind a gap ("1 ... 2 ... Four, ...
+    Five, ...") there is no list: half of one is worse than none."""
+    said = run and _COUNTED_RE.search(_last_sentence(text[:run[0].start]))
+    announced = _small_number(said["n"].lower()) if said else None
+    while run and (run[-1].force == -3 or run[-1].force == -2 and len(run) != announced):
+        run = run[:-1]                       # "Two, take the big one three, it's faster."
+    n, sure = len(run), sum(m.force > 1 for m in run)
+    once = all(sum(o.value == m.value and o.force < -1 and a.start < o.start < b.start for o in markers) == 1
+               for a, m, b in zip(run, run[1:], run[2:]) if m.force < -1)
+    if once and (sure >= n - n // 3 and n > 3 or sure * 2 > n == announced):
+        run = [m._replace(force=2) if k < n - 1 and m.force < 2 and m.force != -1 and not (
+                   m.force == 0 and _COUNTS_RE.match(text, m.end)) or m.force == -2 else m
+               for k, m in enumerate(run)]
+    run = run[:next((k for k, m in enumerate(run) if m.force < -1), n)]
+    if not run or len(run) == announced or run[-1].value == _LIST_END:
+        return run
+    later = []
+    for m in markers:
+        if m.start > run[-1].start:
+            if m.value == 1 and m.force > 0 or m.start > (later or run)[-1].end + _ITEM_MAX_CHARS:
+                break                        # another list
+            if m.force > 1 and (later or run)[-1].value < m.value < _LIST_END and not _small_number(
+                    text[m.end:].split()[0].lower().strip(".,")):         # "Four, five people will come"
+                later.append(m)
+    return [] if len(later) > 1 or later and later[0].value == run[-1].value + 2 else run
+
+
 def _is_list(run: "list[_Marker]", text: str, family: str) -> bool:
     """Enough evidence that `run` is a list you dictated? What counts besides the
     markers is the sentence in front of it."""
@@ -5462,6 +7373,10 @@ def _is_list(run: "list[_Marker]", text: str, family: str) -> bool:
             r"[^\W\d_]+", fronts[0][0]) and fronts[0][0].lower() not in _LIST_JOINERS:
         return False
     weakest = min(m.force for m in run)
+    # "Keep one remove two keep three keep four": what to do stands in front of the number.
+    if family == "count" and weakest < 2 and all(
+            f and f[0].lower().rstrip(",") in _ITEM_VERBS | {"skip", "yes", "no", "reject"} for f in fronts):
+        return False
     said = _COUNTED_RE.search(lead)
     counted = bool(said)
     # "We have one big truck, two small vans and three old trailers" counts things ...
@@ -5524,7 +7439,7 @@ def _find_list(text: str) -> "tuple[str, list[str], list[str], str] | None":
         markers = _numbered_markers(words, family)
         if family == "count":
             markers = _misheard_markers(words, markers)
-        run = _count_up(markers)
+        run = _whole_count(_count_up(markers), markers, text)
         if run and _is_list(run, text, family):
             runs.append((run[0].start, -len(run), family, run))
     bullets = _bullet_markers(text)
@@ -5544,6 +7459,10 @@ def _find_list(text: str) -> "tuple[str, list[str], list[str], str] | None":
                     break
         if not all(re.search(r"\w", it) for it in items):
             continue                         # "1, 2, 3, testing"
+        long = [len(it.split()) for it in items]
+        if not after and long[-1] > 40 and long[-1] > 1.5 * max(long[:-1], default=0) \
+                and len(_split_sentences(items[-1])) == 1:
+            continue                         # no mark tells where it ends: when the model has set them
         marks = ["- " if family == "bullet" else
                  f"{chr(64 + n)}. " if family == "letter" else f"{n}. "
                  for n in range(1, len(items) + 1)]
@@ -5663,6 +7582,300 @@ def _find_comma_list(text: str) -> "tuple[str, list[str], list[str], str] | None
     return None
 
 
+# "Goals for this week: ...", "Packing for the cabin: ...": a title names the list, so its items
+# may be longer than behind "Shopping list". A title has no verb, or it would be a sentence.
+_WHOSE_DAY = (r"(?:today|tomorrow|tonight|(?:mon|tues|wednes|thurs|fri|satur|sun)day|(?:this|next) week)['’]s")
+_LIST_TITLE_RE = re.compile(
+    rf"(?:(?:okay|ok|so|alright|all right)[, ]+)?(?:(?:my|our|the|a|quick|rough|new|{_WHOSE_DAY}) )*"
+    r"(?:\w+ )?(?:goals|agenda|plan|packing|packing list|checklist|ingredients|supplies|steps|"
+    r"priorities|topics|tasks|chores|errands|reminders|options|requirements|features|pros|cons|"
+    r"ideas|itinerary|schedule|stock check|inventory|groceries|menu|highlights|action items|"
+    r"next steps|deliverables|to-?dos?|things)"
+    r"(?: (?:for|from|to|of|before|after|on|in|at|with)\b(?:[^.:,?!\n]|(?<=\d):(?=\d)){1,70})?",
+    re.IGNORECASE)
+_TITLE_VERB_RE = re.compile(
+    r"\b(?:is|are|was|were|am|be|has|have|had|will|would|can|could|should|must|may|might|do|does|did|"
+    r"i|we|you|he|she|they|it|there|that|which|who|if|when|because|went|goes|go|looks?|works?|"
+    r"sounds?|seems?|needs?|wants?|got|get|gets)\b|\w['’](?:s|re|ll|ve|d|m|t)\b(?<!day's)(?<!week's)(?<!row's)(?<!night's)"
+    r"(?<!month's)(?<!year's)", re.IGNORECASE)
+
+
+# The engine hears the pause behind a title as a period or a comma, and there it takes more to tell
+# one from a sentence: "Study plan for the exam." and "Action items.", not "Great ideas." or
+# "Send reminders to Sarah, Mike, and Lisa."
+_SURE_TITLE_RE = re.compile(
+    rf"(?:(?:okay|ok|so|alright|all right)[, ]+)?(?:(?:my|our|the|{_WHOSE_DAY}) )?"
+    # (Praise is no title: "Great stuff in this PR. Clean, readable, and well tested.")
+    r"(?:(?P<front>(?:(?!(?:the|an?|my|our|your|his|her|their|this|that|these|those|all|some|any|every|no|good|great|"
+    r"nice|fun|lovely|amazing|awesome|cool|interesting|weird|sad|bad|crazy|busy|perfect|fantastic|terrible|funny|solid)\b)"
+    r"[\w'’-]+ ){0,3})(?:(?:plan|agenda|list|checklist|itinerary|schedule|menu|stock check)(?! to\b)|goals|packing|"
+    r"ingredients|supplies|steps|priorities|topics|tasks|chores|errands|reminders|requirements|features|"
+    r"ideas|highlights|things|stuff|questions|(?:talking|key|main) points|gear|gifts|materials|equipment|tools|books|"
+    r"rules|appointments|deadlines|bugs|fixes|improvements|risks|blockers|decisions|notes|shopping|workout)"
+    r"(?: (?:for|from|to|of|before|after|on|in|at|with)\b(?:(?! [-–—] )[^.:,?!\n]|(?<=\d):(?=\d)){1,70})|"
+    r"agenda|(?:packing|shopping|grocery|to-?do|wish|guest) list|(?:\w+ )?(?:checklist|groceries|chores|errands)|"
+    rf"supplies|goals|tasks|reminders|topics|(?<=['’]s )(?:plan|menu|schedule|priorities|meetings|appointments)|"
+    r"ingredients|(?:party|camping|school|office|cleaning|art) (?:supplies|gear)|(?:grocery|store|costco|target) run|"
+    r"(?:action items|next steps|follow-?ups|open questions|(?:key )?takeaways|to-?dos|decisions)"
+    r"(?: (?:for|from|before|after)\b[^.:,?!\n]{1,50})?|"
+    r"(?P<mine>(?:things|stuff|what|everything) (?:i|we) (?:still )?(?:need|have|want)(?: to \w+)?"
+    r"(?: (?:for|from|before|after|at|in|on|today|tomorrow|tonight|this|next)\b[^.:,?!\n]{0,40})?))"
+    r"(?=[.,:]\s|\s+[-–—]\s)", re.IGNORECASE)
+_HEADING_RE = re.compile(                # behind these a list may be made of whole sentences
+    r"(?:(?:okay|ok|so|alright|all right|my|our|the|key)[, ]+)*(?:action items|next steps|follow-?ups|"
+    r"open questions|takeaways|to-?dos|decisions)\b", re.IGNORECASE)
+_TO_DO_VERBS = _ITEM_VERBS | frozenset("""
+    practice rehearse grab vacuum mow iron fold dust mop sweep scrub boil chop mix stir bake preheat pour
+    serve drain rinse soak plug unplug unscrew tighten sand drill mark label archive sync commit revert
+    refactor debug investigate analyze estimate evaluate summarize outline brainstorm sketch present
+    stretch double-check figure settle thank recycle donate shop stock restock reorder rearrange refill
+    empty feed mail toggle tap swipe scroll hover paste navigate refresh reload zoom uncheck expand
+    collapse
+""".split())
+_TO_DO_RE = re.compile(
+    r"(?:(?:and|then|next|also|after that|finally|lastly)[, ]+){0,2}(?:(?:don['’]t|do not|never|always) )?"
+    r"(?P<verb>[\w'’-]+)(?! (?:is|was|are|were|has|had|will|would|can|could|gets?|got|goes|went|seems|looks|"
+    r"of)\b)(?=[ ,.]|$)", re.IGNORECASE)
+_WE_NEED_RE = re.compile(
+    r"(?:we|i)(?:(?:['’](?:re|m)| are| am) (?:down to|out of|low on)| (?:still )?(?:have|need|got)(?! to\b)) ",
+    re.IGNORECASE)
+
+
+def _to_do(said: str) -> bool:
+    """"Call Tom", "then fill out the form". Not "Call was great"."""
+    m = _TO_DO_RE.match(said)
+    return bool(m) and m["verb"].lower() in _TO_DO_VERBS
+
+
+def _task(said: str) -> bool:
+    """The same, but behind a title any word may be the verb: "Steps for the release. Freeze the branch."
+    Not a sentence with somebody in it."""
+    first = re.match(r"[\w'’-]*", said).group()
+    return _to_do(said) or " " in said and _in_small(first)[:1].islower() and _light_core(first) not in (
+        _STYLE_STOPWORDS | _NEW_SENTENCE | _DETERMINERS) and not _CLAUSE_START_RE.match(said) \
+        and not _SENTENCE_VERB_RE.search(said) and not _AFTER_LIST_RE.match(said)
+
+
+def _find_titled_list(text: str) -> "tuple[str, list[str], list[str], str] | None":
+    """"Goals for this week: finish the draft, clean the garage, and call Grandma." as bullets,
+    also with sentences behind the title: "Steps to reproduce. Open the app. Click on Save. ..." """
+    at = 0
+    for sentence in _split_sentences(text)[:150]:        # (a longer dictation has no title that late)
+        at = text.index(sentence, at)
+        found = _titled_items(text[at:])
+        if found:
+            title, items, after = found
+            front = text[:at].rstrip()
+            number = re.search(r"(?<!next )\bsteps (?:to|for)\b", title, re.IGNORECASE)
+            return ((front + "\n\n" if front else "") + _capitalized(title) + ":",
+                    [f"{n}. " if number else "- " for n in range(1, len(items) + 1)], items, after)
+        at += len(sentence)
+    return None
+
+
+def _titled_items(text: str) -> "tuple[str, list[str], str] | None":
+    """(title, items, text after) if `text` begins with the title of a list."""
+    m = _LIST_TITLE_RE.match(text)
+    colon = bool(m and re.match(r":\s+\S", text[m.end():]))
+    if not colon:
+        m = _SURE_TITLE_RE.match(text)
+    if not m or (colon or not m["mine"]) and _TITLE_VERB_RE.search(
+            re.sub(r"\bto-?do|\b(?:for|from|of|before|after) (?:\w+ )?\w+['’]s\b", "", m.group(), flags=re.IGNORECASE)):
+        return None                          # ("for Dad's birthday" is no verb)
+    mark, heading = text[m.end()], not colon and _HEADING_RE.match(m.group())
+    if not colon and re.match(r"\s*(?:none|nothing)\b", text[m.end() + 1:], re.IGNORECASE):
+        return None                          # "Open questions. None so far. The budget is fine. ..."
+    first = m.group().split()[0].lower()
+    if not colon and (first in _TO_DO_VERBS and m["front"] != "" and not heading and " " in m.group()
+                      or mark == "," and first in ("plan", "schedule")):
+        return None                          # "Send reminders to Sarah, Mike, and Lisa.", "Plan for delays, ..."
+    # "Reminders for the game. Get there early - Parking fills up fast - oh, and bring cash. Thanks."
+    parts = re.split(r"\s+[-–—]\s+", text[m.end() + 1:].strip(" -–—"))
+    if len(parts) > 2 and all(parts) and "\n" not in text and mark != "," and not any(re.match(
+            r"(?:which|who|that|or|and|but|as|is|are|was)\b", p, re.IGNORECASE) for p in parts[1:]) and all(
+            len(_split_sentences(p)) == 1 for p in parts[:-1]):
+        last = _split_sentences(parts[-1])
+        return m.group(), [*parts[:-1], last[0]], " ".join(last[1:])
+    body = _split_sentences(text[m.end() + 1:].strip())
+    if not body or mark == " ":
+        return None
+    need = mark != "," and _WE_NEED_RE.match(body[0])
+    items = need and _comma_items(body[0][need.end():])
+    # "Stock check. We're down to 8 bags, 3 tins, and ...", not "Tonight. We have dinner, watch the game, ..."
+    if items and not re.search(r", (?:so|but|because)\b", items[-1]) and not any(_to_do(i) and re.match(
+            r"\S+ (?:the|an?|my|our|your|his|her|their|it|them|home|up|out|off|down|back|to)\b", i) for i in items):
+        items, rest = _loose_end(items)
+        return f"{m.group()}{mark} {need.group().rstrip()}", items, " ".join(rest + body[1:])
+    items = _comma_items(body[0], heading)
+    # "Supplies for the party. Get cups, plates, and ice.", "Gifts. Buy something small, wrap it, and
+    # hide it.": one sentence, not three things.
+    if items and not colon and (re.match(r"(?:get|bring|buy|grab|pick|take|find|send|invite|ask|tell|make|give|put)\b",
+                                         items[0], re.IGNORECASE) and not any(map(_to_do, items[1:]))
+                                or any(re.match(r"\S+ (?:it|them|him|her)\b", i) for i in items[1:])
+                                and not re.search(r"\b(?:steps|plan)\b", m.group(), re.IGNORECASE)):
+        return None
+    # Behind a comma only things to do: "Ideas for birthdays, weddings, and holidays."
+    if items and (mark != "," or heading or all(map(_to_do, items))) and not (
+            mark == "." and items[0].split()[0] in _DAYS_AND_MONTHS):
+        items, rest = _loose_end(items)
+        return m.group(), items, " ".join(rest + body[1:])
+    items, k = [], 0
+    asks = re.search(r"\bquestions\b", m.group(), re.IGNORECASE)
+    while mark != "," and k < len(body):     # a sentence each
+        said = body[k]
+        if asks and said[-1] == "?":         # "Questions for the landlord. Is the heating included? ..."
+            items.append(said)
+        elif (heading or _task(said)) and not (_AFTER_LIST_RE.match(said) and not _to_do(said)) \
+                and not said.lower().startswith("let me") and said[-1] == "." and len(said.split()) < 30:
+            items += [said] if heading else _steps(said)
+        # "Find the old passports first. I think they're in the fire safe. Then ..."
+        elif items and k + 1 < len(body) and _to_do(body[k + 1]) and len(said.split()) < 13 \
+                and len(_split_sentences(items[-1])) == 1:
+            items[-1] += " " + said
+        else:
+            break
+        k += 1
+        if heading and len(items) > 2 and re.match(r"and\b", said, re.IGNORECASE):
+            break                            # the last one
+    if not 3 <= len(items) <= (8 if heading else 15):
+        return None
+    items = [re.sub(r"and(?: then)?,? ", "", i, count=1, flags=re.IGNORECASE)
+             if re.match(r"and\b", i, re.IGNORECASE) else i for i in items]
+    return m.group(), items, " ".join(body[k:])
+
+
+def _loose_end(items: "list[str]") -> "tuple[list[str], list[str]]":
+    """(items, what isn't one): "8 bags, 3 tins, and 2 cases of oat milk, reorder from Ridgeline"."""
+    last, _comma, rest = items[-1].partition(", ")
+    if any(map(_to_do, items)) or len(rest.split()) < 3 or not _to_do(rest):
+        return items, []
+    return [*items[:-1], last], [_capitalized(rest) + "."]
+
+
+def _steps(said: str) -> "list[str]":
+    """"Fill out the forms, and mail everything" is two things to do, "Call Tom, and ask him" one."""
+    first = re.match(r"(?:(?:and|then|next|also)[, ]+)*", said, re.IGNORECASE).group()
+    parts = _comma_items(said[len(first):]) or re.split(
+        r",\s+and\s+(?!\S+ (?:it|him|her|them|that|this|those)\b)", said[len(first):].rstrip("."), maxsplit=1)
+    return [first + parts[0], *parts[1:]] if len(parts) > 1 and all(map(_to_do, parts)) else [said]
+
+
+def _comma_items(said: str, clauses=False) -> "list[str] | None":
+    """"Finish the draft, clean the garage, and call Grandma": the items, or None if that is a
+    sentence with commas in it. Everything behind the last "and" is one item: "and bug spray,
+    even though it's cold"."""
+    if said[-1:] in "?!" or ";" in said or ":" in said:
+        return None
+    last = re.search(r",\s+(?:and|or)\s+(?!(?:then|so)\b)", said)
+    if not last:
+        return None
+    items = [p.strip() for p in re.split(r",\s+", said[:last.start()])] + [
+        said[last.end():].rstrip(".").strip()]
+    lengths = [len(i.split()) for i in items]
+    verbs = [bool(_SENTENCE_VERB_RE.search(re.split(r",| (?:that|which|who|how|what|where|if|because)\b",
+                                                    i)[0])) for i in items]
+    if (len(items) < 3 or not all(items) or max(lengths[:-1]) > 12 or lengths[-1] > 18
+            or any(_ASIDE_RE.fullmatch(i) for i in items) or items[0].lower() == items[1].lower()):
+        return None                          # (and not "busy, busy, and more busy")
+    if clauses and min(lengths) > 2:         # "Action items, Raj pulls the report, I write it up, and ..."
+        return items
+    return None if any(verbs) or any(_CLAUSE_START_RE.match(i) and not re.match(r"who\b(?! knows)", items[-1], re.IGNORECASE)
+                                     or re.match(r"(?:no|some|every|any)(?:body|one)\b", i, re.IGNORECASE)
+                                     for i in items) else items
+
+
+# --- question marks -----------------------------------------------------------
+# The engine sets them by ear and is nearly always right. Now and then somebody asks for
+# something with a falling voice: "Can you add an index to the table." Only the plainest
+# openings count, because the same words open many a note: "Did the dishes", "Is a bug".
+_Q_OPENER = (r"(?:(?:so|and|but|okay|ok|hey|hi|also|well|now|anyway|um|oh|or|then|actually|please|sorry|"
+             r"alright|all right|quick question|by the way|hey \w+|hi \w+)[, ]+){0,2}")
+_QUESTION_RE = re.compile(
+    rf"{_Q_OPENER}(?:(?:(?:can|could|would|will|did|do|are|have)\s+you|(?:can|could|do|did|are|should)\s+(?:i|we)|"
+    r"may\s+i(?!\s+never\b)|(?:is|are)\s+there\s+(?:an?|any|anything|anyone|anybody|some|something|someone|"
+    r"still|enough|more|other)|why\s+don['’]t\s+(?:you|we)|"
+    r"(?:what(?:\s+(?:time|day))?|where|when|why|who|how(?:\s+(?:much|long|far|often|soon|late|many\s+\w+))?)"
+    r"(?:['’]s|['’]re|\s+(?:is|are|was|were|do|does|did|can|could|should|would|will))\s+"
+    r"(?:i|you|we|they|he|she|it|this|that|the|my|your|our))"
+    r"\s+(?!(?:guys|all|too|both|ever)[.,]?$)(?=\w)|"
+    # "How are you.", "Where was it.", "What's going on here."
+    r"(?:what|where|who|how(?:\s+(?:much|long|far|late))?)(?:['’]s|['’]re|\s+(?:is|are|was|were))\s+"
+    r"(?:i|you|we|they|he|she|it|this|that|these|those|everyone|everything)(?=\.?$)|"
+    r"what['’]s\s+(?:going\s+on|happening|wrong|up)(?=\s+\w|\.$))", re.IGNORECASE)
+# "So do I and so does everyone else", "So can you if you try": that agrees with somebody.
+_SO_DO_I_RE = re.compile(
+    r"(?:\w+[, ]+)?so\s+\w+\s+(?:i|we|you)\s+(?:and|but|if|when|at|in|for|last|now|one|on|too|then|as|with|"
+    r"because|after|before|every|most|all|since|again|here|there|today|tomorrow|yesterday)\b", re.IGNORECASE)
+# Behind a comma the question may go on; anything else is a sentence of its own ("..., I need it").
+_ASKS_ON_RE = re.compile(
+    r"(?:and|or|but|then|so|if(?!\s+not\b)|when|because|since|which|who|without|like|including|"
+    r"not(?!\s+at\s+all)|maybe|instead|too|either|as|using|say)\b|please\.?$|"
+    r"(?:in|on|at|for|from|by|to|before|after|once|with)\b(?!.*\b(?:i|it|we|he|she|they)\b)", re.IGNORECASE)
+# "Where is the best place to park is a question for Tom."
+_SECOND_VERB_RE = re.compile(
+    r"(?<!\bthat )(?<!\bwhich )(?<!\bwho )(?<!\bwhat )(?<!\bif )(?<!\bthere )(?<!\bit )(?<!\bhe )(?<!\bshe )"
+    r"(?<!\bthey )(?<!\bwe )(?<!\byou )(?<!\bthis )(?<!\bthink )(?<!\bhow )(?<!\bwhere )(?<!\bwhy )"
+    r"\b(?:is|was|are|were|doesn['’]t|depends|will be|became|becomes|matters)\b", re.IGNORECASE)
+_TITLE_END_RE = re.compile(r"\b(?:Sgt|Capt|Lt|Gen|Col|Rev|Sen|Rep|Gov|Pres|Hon|Mt|Ft|Jan|Feb|Mar|Apr|Aug|Sept?|Oct|"
+                           r"Nov|Dec|[Ff]ig|Apt|Blvd|lbs|vol|min|Sat|Sun)\.$")
+
+
+def _asks(said: str) -> bool:
+    m = _QUESTION_RE.match(said)
+    if not m or len(said.split()) > 45 or re.search(r"[\"“”;?!]|:(?!\d)", said) or _SO_DO_I_RE.match(said):
+        return False
+    rest = said[m.end():]
+    parts = re.split(r",\s+", rest)
+    for n, part in enumerate(parts[1:], 2):
+        # "Can you pick up milk, eggs, and bread.", "Can you help me, Tom."
+        item = len(part.split()) < 5 and not _CLAUSE_START_RE.match(part) and any(
+            re.match(r"(?:and|or)\b", p) for p in parts[n:])
+        name = n == len(parts) and (re.fullmatch(r"[A-Z][\w'’-]+(?: [A-Z][\w'’-]+)?\.?", part)
+                                    or _GREETED_RE.fullmatch(part.rstrip(".").lower()))
+        if not item and not name and not _ASKS_ON_RE.match(part):
+            return False
+    return not (re.match(rf"{_Q_OPENER}(?:wh\w+|how)\b", said, re.IGNORECASE) and _SECOND_VERB_RE.search(rest))
+
+
+def _ask_marks(text: str) -> str:
+    """A question mark for the plain questions that end with a period, or with nothing."""
+    def line(one: str) -> str:
+        spans, at = [], re.match(r"(?:\d{1,2}\. |- )?", one).end()
+        first = at
+        for said in _split_sentences(one[at:]):
+            i = one.index(said, at)
+            at = i + len(said)
+            if spans and _TITLE_END_RE.search(one[spans[-1][0]:spans[-1][1]]):     # "on Jan. 5"
+                spans[-1] = (spans[-1][0], at)
+            else:
+                spans.append((i, at))
+        for i, at in reversed(spans):
+            said = one[i:at]
+            if not (said.endswith(".") and not said.endswith("..") or at == len(one) and re.search(r"\w$", said)) \
+                    or i > first and not said[:1].isupper() or not _asks(said):
+                continue
+            short = re.search(r"\b(?:[ap]\.m|etc|Inc|Jr|Sr|Co|Ltd|[A-Z]\.[A-Z])\.$", said)
+            one = one[:i] + (said if short else said.rstrip(".")) + "?" + one[at:]
+        return one
+    return "\n".join(map(line, text.split("\n")))
+
+
+# In a stretch without marks the engine leaves out the last period, too. Only behind other sentences,
+# and not where you stopped half way: "... it turned out okay, so".
+_BREAKS_OFF_RE = re.compile(
+    r"\b(?:and|or|but|so|because|the|an?|to|of|in|on|at|for|with|from|by|as|if|than|that|which|who|when|while|"
+    r"is|are|was|were|my|your|our|his|their|its|i|we|like|just|very|really|not|say|said|says|mm|um|uh|"
+    r"\w+['’](?:re|ve|ll|d|m))$", re.IGNORECASE)
+
+
+def _last_period(text: str) -> str:
+    last = text[text.rfind("\n") + 1:]
+    parts = _split_sentences(last)
+    whole = len(parts) > 1 and len(parts[-1].split()) > 3 and re.search(
+        r"(?:^|\s)[^\s./@\\:_]*[^\W\d_]{2}$", last)          # (a period could spoil "example.com")
+    return text + "." if whole and not _LAYOUT_MARK_RE.match(last) and not _BREAKS_OFF_RE.search(last) else text
+
+
 # --- paragraphs ---------------------------------------------------------------
 _PARAGRAPH_MIN_WORDS = 60
 _TOPIC_CUES = (
@@ -5709,6 +7922,9 @@ def _paragraphs(text: str, pauses=()) -> "list[str]":
             price[k] -= 1.3
         if parts[k - 1][-1] in "?:":
             price[k] += 0.6              # a question and what follows it belong together
+        if sizes[k - 1] < 4 and parts[k - 1][-1] in ".:" and not _TITLE_VERB_RE.search(parts[k - 1]) and (
+                re.search(r"\d", parts[k - 1]) or _LIST_TITLE_RE.fullmatch(parts[k - 1][:-1])):
+            price[k] += 2.5              # "Day 3. Pair with your buddy.", "Next steps. ..."
     best = [0.0] + [math.inf] * n
     cut = [0] * (n + 1)
     for end in range(1, n + 1):
@@ -5767,23 +7983,69 @@ _SIGN_OFF_RE = re.compile(
     r"Thank you(?: so much| very much| again)?|(?:All the |All my )?[Bb]est(?: regards| wishes)?|"
     r"(?:Kind|Warm|Best) regards|Regards|Cheers|Sincerely|Yours (?:truly|sincerely)|"
     r"Talk soon|Take care|Respectfully|Looking forward to it|(?:Lots of |With )?[Ll]ove))"
-    r"(?:[,.!]? (?P<name>" + _NAME + r"))?[.!]?\s*$")
+    r"(?:[,.!]? (?P<name>" + _NAME + r"))?[.!,]?\s*$")
+_SIGNATURE_RE = re.compile(              # "Best regards, Dr. Ananya Patel, Department of Public Health."
+    r"(?<=[.!?] )(?P<bye>(?:Kind |Warm |Best )?[Rr]egards|Best wishes|Sincerely|Yours (?:truly|sincerely)|Respectfully)"
+    r",? (?P<name>" + _NAME + r"(?:, (?:(?:[A-Z](?:[\w'’&-]|\.(?=[\w ,]))*|of|and|the|for)(?: (?=\w))?){1,8}){1,3})\.?\s*$")
+# "Thanks, and sorry for the shuffle.": no name behind it, but it closes the mail.
+_CLOSING_RE = re.compile(r"(?<=[.!?] )(?:Many thanks|Thanks|Thank you)\b(?! to\b)(?:[^.?!]|(?<=\d)\.(?=\d)){0,80}[.!]\s*$")
 _NOT_A_NAME = frozenset(
     "i i'm i'll i've i'd thanks thank yes no okay ok sorry just please can could what when where "
     "why how did do is are the this that here there it we you so and but let good great sounds "
     "sure quick happy hope hey hi hello monday tuesday wednesday thursday friday saturday "
-    "sunday".split())
+    "sunday nice perfect congrats congratulations actually".split())
+
+
+_NO_PEN_PALS = frozenset("claude chatgpt gpt gemini siri alexa google copilot cursor grok codex".split())
+_LETTER_RE = re.compile(r"(?:Hi|Hello|Hey|Dear),? (?:(?:Mr|Mrs|Ms|Dr|Prof)\.? )?(?P<who>[A-Z][a-z'’-]+)[,.] +(?=\S)")
+_BARE_GREETING_RE = re.compile(
+    r"(?P<hi>[Hh](?:i|ey|ello)|[Gg]ood (?:morning|afternoon|evening))"
+    r"(?:, (?P<who>(?!(?:Mrs?|Ms|Mx|Dr|Prof|Rev|St)\.)[A-Z][a-z'’-]+)(?=[.!,])|, (?P<you>[a-z][a-z'’]*(?: [\w'’]+){0,3})(?=,))?"
+    r"(?P<end>[.,!]) +(?=\w)")
+# "Hey, man, thanks for helping": that is who it is for.
+_GREETED = (
+    r"(?:my )?(?:man|buddy|mom|mum|mommy|dad|daddy|honey|sweetheart|sweetie|babe|baby|love|darling|"
+    r"dear|boss|bro|dude|pal|sis|kiddo|stranger|beautiful|handsome|sir|ma'am|madam|professor|doctor|doc|coach|"
+    r"teacher|neighbors?|friends?|family|parents|ladies|gentlemen|guys|girls|boys|kids|folks|gang|"
+    r"y'all|class|team|colleagues|everyone|everybody|all|grandma|grandpa|customer (?:support|service))")
+_GREETED_RE = re.compile(
+    rf"dear (?!me\b)[a-z ]+|(?:professor|doctor|coach|aunt|uncle|cousin|pastor|father) [A-Za-z][\w'’-]+|"
+    rf"{_GREETED}(?: and {_GREETED})?")
 
 
 def _email_parts(text: str, mail: bool) -> "tuple[str, str, str] | None":
     """(greeting, body, sign-off) when `text` is an email you dictated: a greeting
     at the start and a sign-off with your name at the end. In a mail app one of the
-    two is enough."""
+    two is enough, and so it is for a letter: a long text that begins with "Hey Marcus,"."""
+    letter = not mail and _LETTER_RE.match(text)
+    if letter and letter["who"].lower() not in _NOT_A_NAME | _NO_PEN_PALS and (
+            len(text.split()) >= _PARAGRAPH_MIN_WORDS):
+        mail = True
     hi = _GREETING_RE.match(text)
+    if mail and not hi:                      # "Hi. I'm following up on...", "Hey, Marcus. ..."
+        bare = _BARE_GREETING_RE.match(text)
+        you = bare["you"] if bare else None
+        if you and not _GREETED_RE.fullmatch(you):       # "Hey, quick question, are you in?"
+            bare = None if len(you.split()) < 4 and you.split()[0] not in _NOT_A_NAME - {
+                "hey", "hi", "hello"} else \
+                re.match(r"(?P<hi>[^,]+)(?P<who>(?!))?(?P<you>(?!))?(?P<end>,) +", text)
+            you = None
+        rest = text[bare.end():] if bare else ""
+        if bare and len(rest.split()) > 5 and (bare["who"] or "").lower() not in _NOT_A_NAME:
+            top = " ".join(filter(None, (bare["hi"], bare["who"] or you))) + (
+                "!" if bare["end"] == "!" else ",")
+            bye = _SIGNATURE_RE.search(rest) or _SIGN_OFF_RE.search(rest)
+            if bye and bye["name"] and bye["name"].split()[0].lower() in _NOT_A_NAME:
+                bye = None
+            end = "" if not bye else bye["bye"] + (
+                ",\n" + bye["name"] if bye["name"] else rest[bye.end("bye"):].strip())
+            body = (rest[:bye.start()] if bye else rest).strip()
+            if body:
+                return top, *_with_closing(_capitalized(body), end)
     if hi and any(w.lower() in _NOT_A_NAME for w in hi["who"].split()[:1]) \
             and hi["who"] not in ("there",):
         hi = None
-    bye = _SIGN_OFF_RE.search(text)
+    bye = _SIGNATURE_RE.search(text) or _SIGN_OFF_RE.search(text)
     if bye and bye["name"] and (bye["name"].split()[0].lower() in _NOT_A_NAME
                                 or hi and bye["name"] == hi["who"]):
         bye = None                           # "Thanks, John." said TO John
@@ -5796,7 +8058,15 @@ def _email_parts(text: str, mail: bool) -> "tuple[str, str, str] | None":
     end = ""
     if bye:
         end = bye["bye"] + (",\n" + bye["name"] if bye["name"] else text[bye.end("bye"):].strip())
+    if mail:
+        return top, *_with_closing(_capitalized(body), end)
     return top, _capitalized(body), end
+
+
+def _with_closing(body: str, end: str) -> "tuple[str, str]":
+    """(body, sign-off), where a last sentence that only says thanks is one, too."""
+    m = None if end else _CLOSING_RE.search(body)
+    return (body[:m.start()].rstrip(), m.group().strip()) if m and m.start() > 40 else (body, end)
 
 
 # --- spoken corrections ("Tuesday, no wait, Wednesday") -------------------------
@@ -5811,9 +8081,11 @@ _MONTH = (r"(?:January|February|March|April|May|June|July|August|September|Octob
 _SAID_NUMBER = (r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
                 r"(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty"
                 r"(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?)"
-                r"(?: (?:hundred|thousand|million|thirty|fifteen|forty-five))?")
+                r"(?:[ -](?:hundred|thousand|million|thirty|fifteen|forty[- ]five))?")
 _AMOUNT = (r"(?:[$€£]?\d+(?:,\d{3})*(?:[.:]\d+)?(?:[KMB]\b|%|st\b|nd\b|rd\b|th\b)?|" + _SAID_NUMBER + r")"
            r"(?: ?[ap]\.?m\b\.?)?")
+_NTH = (r"(?:(?:twenty|thirty)[- ])?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|"
+        r"eleventh|twelfth|(?:thir|four|fif|six|seven|eigh|nine)teenth|twentieth|thirtieth)")
 _CORRECTION_RES = tuple(
     (kind, re.compile(
         r"(?P<prep>\b[^\W\d_]+ )?(?P<old>(?<![\w$€£.:,])" + what + r")(?P<unit> [^\W\d_]+)?"
@@ -5821,7 +8093,7 @@ _CORRECTION_RES = tuple(
         r"(?P<again>(?:on|at|by|in|for|to|from|until|till|around|about|before|after|the|next|this) |"
         r"(?P=prep))?(?P<new>" + what + r")(?![\w:%])(?P<same>(?P=unit)\b)?(?P<shut>,?)",
         re.IGNORECASE))
-    for kind, what in (("day", _DAY), ("month", _MONTH), ("amount", _AMOUNT)))
+    for kind, what in (("day", _DAY), ("month", _MONTH), ("amount", _AMOUNT), ("nth", _NTH)))
 _NAME_FIX_RE = re.compile(
     r"(?<=[a-z,] )(?P<old>[A-Z][a-z'’\-]+), (?P<cue>(?i:" + _CUE.replace("actually", "actually,") +
     r"))(?P<new>[A-Z][a-z'’\-]+)(?P<shut>,|(?=[.?!]|$))")
@@ -5857,19 +8129,115 @@ _SAID_AGAIN_RE = re.compile(
     r"from|by|is|are|was|were|be|to)\b", re.IGNORECASE)
 
 
+# More of them, each only where nobody means it twice: "a few that I that I like", "it's it's", "goes
+# into goes into", "I haven't I haven't had". Left alone is what can be right: "if it works it works",
+# "when I click it it crashes", "the guy she works with works with Tom".
+_WORDS_BEFORE = r"(?:[^\W\d_][\w'’]* )"
+_NO_END = r"(?:i|you|he|she|it|we|they|that|there|what|here|let)['’](?:s|re|ll|ve|d|m)"
+# (But "I know that you know that you are right", "I see what you see": there it is another who does it.)
+_NOT_THINKS = (r"(?!(?:know|knew|think|thought|believe|believed|say|said|hope|hoped|wish|feel|felt|mean|meant|want|"
+               r"wanted|need|needed|like|liked|love|loved|hate|see|saw|hear|heard|find|found|tell|told|remember)\b)")
+_SAID_TWICE_RES = tuple(re.compile(rx + r"\b(?=\s\w)", re.IGNORECASE) for rx in (
+    # No clause ends in "that I", "if you" or "we're", so wherever it stands.
+    r"\b(?P<one>" + _NOT_THINKS + _WORDS_BEFORE + r"{1,5}(?:i|he|she|we|they|their|" + _NO_END + r")|" + _NOT_THINKS
+    + _WORDS_BEFORE + r"{0,4}(?:that|if|when|because|what|how|where) (?:you|it)|"
+    r"(?<!\ban )(?<!\bthe )(?<!\bword )(?<!\bbig )(?<!\bhuge )(?:and(?! and (?:or|not)\b)"        # "a big if, if you ask me"
+    r"|but|if|because|their|" + _NO_END + r"))(?:,|\.\.\.|…|—| -)? (?P=one)",
+    # (Not "a friend of a friend of mine".)
+    r"\b(?P<one>" + _WORDS_BEFORE + r"{1,5}into|(?!(?:i|you|he|she|it|we|they) )"
+    r"(?!an? (?!(?:lot|bit|couple|kind|sort|bunch|number|set|pair|group|type|series|piece) )[\w'’]+ of )" + _WORDS_BEFORE
+    + r"{2,5}(?:of|for|with|from|at|about)|(?:kind|sort|lot|out|one) of)(?:\.\.\.|…|—| -)? (?P=one)",
+    # Where a clause starts: "It it might", "Did you - did you", "I'm so, I'm so proud".
+    r"(?P<open>(?:^|[.?!,;:\n] )(?:(?:so|and|but|okay|well|yeah|like),? )?|\b(?:and|but|because|that|if|when) (?=it it\b))"
+    r"(?:(?P<one>(?![\w'’]+ by )" + _WORDS_BEFORE                  # "step by step by step"
+    + r"{1,5}(?:[a-z]+n['’]t|do|does|did|am|be|may|might|must|into|from|at|by|about|as|not|really|probably)|" + _WORDS_BEFORE
+    + r"{0,4}(?:is|are|was|were|do|does|did|can|could|would|will|should|have|had) (?:you|it|there)|"
+    r"it|is|are|what|how|when|where|once|you)(?:\.\.\.|…|—| -)?|"
+    r"(?P<two>" + _WORDS_BEFORE + r"{1,5}(?:just|still)|" + _WORDS_BEFORE
+    + r"{0,2}(?:is|are|was|were|[a-z]+['’](?:m|re|s)) so|(?:and|so|but) then)"
+    r"(?:,|\.\.\.|…|—| -)?) (?:(?P=one)|(?P=two))",
+    r"(?-i:\b(?P<letter>[b-hj-np-v])(?: (?P=letter)){2,})"))          # "I need to r r r write"
+
+
 def _drop_false_starts(text: str) -> str:
+    words = re.findall(r"[\w'’]+", text.lower())
+    if not any(words[i:i + n] == words[i + n:i + 2 * n]
+               for n in range(1, 8) for i in range(len(words) - 2 * n + 1)):
+        return text                          # nothing comes twice in a row
+    for _ in range(4):                       # "with the with the with the lemon"
+        was, text = text, _drop_one_start(text)
+        for rx in _SAID_TWICE_RES:
+            text = rx.sub(lambda m: "".join(m.groupdict().get(k) or "" for k in ("open", "one", "two")), text)
+        if text == was:
+            break
+    return text
+
+
+def _drop_one_start(text: str) -> str:
     def once(m):
         any_, word = m["any"], m["word"]
         between = m.group()[len(any_ or word or ""):][:1]
         noun = any_ and between == " " and re.fullmatch(r"(?:(?:an?|the) )?([\w'’]+) to", any_, re.IGNORECASE)
-        if noun and not _SAID_AGAIN_RE.match(any_) and noun[1].lower() not in _ITEM_VERBS - {"back"}:
-            return m.group()
+        if noun and not _SAID_AGAIN_RE.match(any_) and noun[1].lower() not in _ITEM_VERBS - {"back"} \
+                or re.fullmatch(r"an? [\w'’]+ is|[\w'’]+ is an?", m["said"] or any_ or "", re.IGNORECASE):
+            return m.group()                 # "A deal is a deal is a deal"
         # "What it comes down to, to be honest", "I got an A, a B and a C"
         if word and between == "," and (word == "A" and m.start() or word.lower() == "to" and re.match(
-                r" (?:be|say|tell|put)\b", m.string[m.end():], re.IGNORECASE)):
-            return m.group()
+                r" (?:be|say|tell|put)\b", m.string[m.end():], re.IGNORECASE)) or m.group() == "A A":
+            return m.group()                 # and "A A batteries"
         return (m["open"] or "") + (m["said"] or any_ or word)
     return _FALSE_START_RE.sub(once, text)
+
+
+# "Yes for one, yes for two, no for three", "One, yes. Two, no. Three, I don't know.": the "no" is
+# an answer. Taken for a correction it was typed as "Yes for one, yes for three".
+_YES_OR_NO = r"(?:yes|yeah|yep|yup|yea|no|nope|nah|maybe|sure|okay|ok|skip|definitely|probably)"
+_YES_TO_RE = re.compile(                     # right in front of what is answered: "yes for ", "no to number ", "yes "
+    rf"\b(?:{_YES_OR_NO}(?P<comma>,)? (?:(?:to|for|on|with|at|in|do|the|number|question|option|step|item|point|part) )+|"
+    r"(?:yes|yeah|yep|no|nope) )$", re.IGNORECASE)
+_HALF_A_YES_RE = re.compile(r"(?:maybe|sure|okay|ok|skip|definitely|probably)\b", re.IGNORECASE)
+_YES_BEFORE_RE = re.compile(                 # "Yes for one and two, no for three", "yes to one through four, no to five"
+    rf"\b{_YES_OR_NO},? (?:to|for|on|with|at|in)\b[^.?!\n]*$", re.IGNORECASE)
+_ANSWER_RE = re.compile(rf"[,:] {_YES_OR_NO}(?=\s*(?:[.,;:!?]|$))", re.IGNORECASE)     # "One, yes."
+# "I'd say one, yes, two, no, three, I'm not sure": the answer to the one right before it.
+_ANSWERED_RE = re.compile(
+    rf"(?<!\bso)(?<!\bwell)(?<!\bhey)[,:] {_YES_OR_NO}[.,;:!?]*\s+(?:(?:okay|ok|so|and|but|then|for|on|to|at|in|with|"
+    r"the|number|question|option|step|item|point|part|page|slide|version),? )*$", re.IGNORECASE)
+# ("Set it to 20, no, 30, no, 40." takes back twice, "one, no, two, no, three, yes" answers.)
+_YES_BEHIND_RE = re.compile(r"[^.?!\n]*?[,:] (?:yes|no|nope|skip)\s*(?:[.;:!]|$)", re.IGNORECASE)
+_AT_THE_HEAD_RE = re.compile(                # "One, sorry. Two, ...", not "at one, sorry. Two, ..."
+    r"(?:^|[.?!;:\n]\s*)(?:(?:okay|ok|so|and|then|for|on|the|number|question|option|step|item|point|part),? )*$",
+    re.IGNORECASE)
+_COUNTED_LABEL_RE = re.compile(r"\b(?:number|question|option|step|item|point|part|page|phase|version) $", re.IGNORECASE)
+
+
+def _is_an_answer(m: re.Match, rest: str) -> bool:
+    """Is "no" (or "sorry", "scratch that") what you say TO the first number, day or name, and
+    the next one comes after it? Then nothing is taken back."""
+    cue, again = m["cue"], m.groupdict().get("again")
+    front = m.string[:m.start()] + (m.groupdict().get("prep") or "")
+    if cue[-2] == "." and m["gap" if "gap" in m.groupdict() else "cue"] != "." \
+            and re.search(r"\w", rest) and _AT_THE_HEAD_RE.search(front):
+        return True                          # "One, scratch that. Two, keep it."
+    if not re.fullmatch(r"no[,.]? ", cue, re.IGNORECASE):
+        return False                         # "no wait", "no, sorry": nobody answers like that
+    yes = _YES_TO_RE.search(front)
+    half = yes and _HALF_A_YES_RE.match(yes.group())       # "Maybe at five, no, six": no answer
+    if again and cue[-2] not in ",.":        # "no for three"
+        if not (half and again.lower() == "at ") and (
+                yes or m["gap"] in (None, ".") or _YES_BEFORE_RE.search(front)):
+            return True
+    elif yes and not yes["comma"] and not half:
+        return True                          # "yes to one, no, two I'd rather keep"
+    if cue[-2] == "." and re.search(r"\w", rest):
+        return True                          # "Two, no. Three, I don't know."
+    # In the middle of a sentence an "okay" further up or behind it says nothing about the number:
+    # "So, okay, let's meet at two, no, three.", "Let's meet at two, no, three, okay?"
+    head = _AT_THE_HEAD_RE.search(front)
+    if _ANSWERED_RE.search(front) or head and _ANSWER_RE.search(front):
+        return True
+    behind = _ANSWER_RE if head else _YES_BEHIND_RE
+    return bool(behind.match(rest) or behind.match((m.groupdict().get("shut") or "") + rest))
 
 
 def _resolve_corrections(text: str) -> str:
@@ -5884,13 +8252,19 @@ def _resolve_corrections(text: str) -> str:
             before = text_now[:m.start()]
             strong = bool(_STRONG_CUE_RE.search(m["cue"]))
             unit, same = m["unit"] or "", m["same"] or ""
+            if kind == "nth" and unit.strip().lower() in ("or", "and"):
+                return m.group()         # "Was it the second or, sorry, the third?"
             rest = m.string[m.end("same" if same else "new"):]
+            if _is_an_answer(m, rest):
+                return m.group()
             if m["gap"] is None and not strong or _NEGATED_RE.search(
                     _last_clause(before + (m["prep"] or ""))):
                 return m.group()
             if m["old"].lower() == m["new"].lower() or re.search(
                     r"\b(?:say|said|says) $", before + (m["prep"] or ""), re.IGNORECASE):
                 return m.group()         # "When I say 10, I mean 10."
+            if kind == "amount" and _CARRY_ON_NOUN_RE.match(rest) and _COUNTED_LABEL_RE.search(m["prep"] or ""):
+                return m.group()         # "Step one, actually two steps"
             if unit and not same and not (strong and re.match(r"\s*(?:$|[.,?!])", rest)):
                 return m.group()         # "We met at 2 yesterday, no, 3 people came."
             if not (_CARRY_ON_RE.match(rest) or kind == "amount" and m["gap"] != "."
@@ -5910,13 +8284,16 @@ def _resolve_corrections(text: str) -> str:
                         new = new.rstrip(".")
                 if old[0].islower() and new[1:].islower():
                     new = new[0].lower() + new[1:]        # "two people. Scratch that. Three"
+                elif old[0].isupper():
+                    new = new[0].upper() + new[1:]        # "Which one? Three, no, two."
             again, prep = m["again"] or "", m["prep"] or ""
             if again and prep.lower() == again.lower():
                 again = ""
             elif again and prep.lower().strip() in _PREPOSITIONS and \
                     again.lower().strip() not in ("the", "next", "this"):
                 prep = ""
-            shut = "" if m["gap"] and _JOINS_ON_RE.match(m.string[m.end():]) else m["shut"]
+            shut = "" if m["gap"] and (kind == "nth" or _JOINS_ON_RE.match(m.string[m.end():])) \
+                else m["shut"]
             return prep + again + new + unit + shut
         return one
 
@@ -5935,7 +8312,8 @@ def _resolve_corrections(text: str) -> str:
                       _ITEM_STARTERS | _PREPOSITIONS | _NOT_A_NAME | {"with", "and", "but", "so"}):
             return m.group()
         if {m["old"].lower(), m["new"].lower()} & _NOT_A_NAME \
-                or _NEGATED_RE.search(_last_clause(m.string[:m.start()])):
+                or _NEGATED_RE.search(_last_clause(m.string[:m.start()])) \
+                or _is_an_answer(m, m.string[m.end():]):
             return m.group()
         return m["new"] + ("" if _JOINS_ON_RE.match(m.string[m.end():]) else m["shut"])
     text = _NAME_FIX_RE.sub(name, text)
@@ -5979,11 +8357,42 @@ def _lay_out(text: str, *, mail: bool = False) -> str:
     if email:
         top, body, end = email
         return "\n\n".join(p for p in (top, _lay_out_lists(body), end) if p)
-    return _lay_out_lists(text)
+    hello, rest = _hello(text)
+    laid = _lay_out_lists(rest)
+    if not hello:
+        return laid
+    if "\n" in laid:
+        return hello + "\n\n" + _capitalized(laid)
+    if text[:len(text) - len(rest)].rstrip().endswith(","):
+        return f"{hello} {laid}"             # "Hey, guys, Slack is down.": that capital was meant
+    first = re.match(r"[\w'’]*", laid).group()
+    small = _in_small(first)
+    # "Hey, Marcus. Will called.", "Hey, Kim. Slack is down.": a name, or only the start of a sentence?
+    if small != first and (
+            small not in _STYLE_STOPWORDS | _NOT_A_NAME | _ITEM_VERBS | {"couple"} and _light_core(first) not in _NEW_SENTENCE
+            or re.match(r"(?:Will|May) (?!(?:you|I|it|we|they|he|she|there|the|this|that|your|my|our)\b)", laid)):
+        return text
+    return f"{hello} {small}{laid[len(first):]}"
+
+
+def _hello(text: str) -> "tuple[str, str]":
+    """"Hey, Marcus. I've started ..." as (greeting the way it is typed, the rest): "Hey Marcus,"."""
+    m = _BARE_GREETING_RE.match(text)
+    who = m and (m["who"] or m["you"])
+    if who and m["end"] != "!" and (_GREETED_RE.fullmatch(who) if m["you"] else who.lower() not in _NOT_A_NAME):
+        if re.match(r"(?:and|or|but)\b", text[m.end():]):
+            return "", text                  # "Good morning, everybody, and thanks for coming."
+        hi = m["hi"]
+    else:
+        m = _GREETING_RE.match(text)         # "Hi everyone. Couple reminders ..."
+        if not m or m["mark"] or m["end"] != "." or m["who"].split()[0].lower() in _NOT_A_NAME - {"there"}:
+            return "", text
+        hi, who = m["hi"], m["who"]
+    return f"{hi} {who},", text[m.end():]
 
 
 def _lay_out_lists(text: str) -> str:
-    found = _find_list(text) or _find_comma_list(text)
+    found = _find_list(text) or _find_comma_list(text) or _find_titled_list(text)
     if not found:
         return text
     before, marks, items, after = found
@@ -6013,7 +8422,7 @@ def _add_paragraphs(text: str, pauses=()) -> str:
 _EN_SCALE = {"hundred": 100, "thousand": 1_000, "million": 10**6, "billion": 10**9}
 _EN_VAL = {w: i for i, w in enumerate(
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
-    "fifteen sixteen seventeen eighteen nineteen".split())} | {"oh": 0} | _EN_SCALE
+    "fifteen sixteen seventeen eighteen nineteen".split())} | {"oh": 0, "o": 0} | _EN_SCALE
 _EN_VAL.update(zip("twenty thirty forty fifty sixty seventy eighty ninety".split(), range(20, 100, 10)))
 _EN_ORD = {w: i for i, w in enumerate(
     "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth "
@@ -6024,8 +8433,11 @@ _EN_MONTH = ("(?:January|February|March|April|May|June|July|August|September|Oct
 _EN_MONTHS = frozenset(re.findall(r"[a-z]+", _EN_MONTH.lower()))
 
 # Cheap way out: no digit and no word that starts like a number, nothing to do.
-_EN_ANY_RE = re.compile(r"\d|\b(?:one|two|thr|thi|ten|twe|fou|for|fi[frv]|si|se[vc]|eig|ele|nin|zer)")
-_EN_W = r"(?:" + "|".join(sorted(_EN_VAL, key=len, reverse=True)) + r")\b"
+_EN_ANY_RE = re.compile(r"\d|\b(?:one|two|thr|thi|ten|twe|fou|for|fi[frv]|si|se[vc]|eig|ele|nin|zer|hundred|thousand)")
+_EN_SOME_RE = re.compile(rf"\d|\b(?:{'|'.join([*_EN_VAL, *_EN_ORD])})(?:\b|[ap]m\b)")
+_EN_W = r"(?:" + "|".join(sorted(_EN_VAL, key=len, reverse=True)) + r")\b(?!['’]c)"     # "ten o'clock"
+_EN_SMALL = "one|two|three|four|five|six|seven|eight|nine"
+_EN_TEN_UP = "ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty"
 _EN_NEW_HUNDRED = rf"[ \t]+{_EN_W}(?:[ \t-]{_EN_W})?[ \t]+hundred"
 # One spoken run. "and" belongs to it only after a scale ("two hundred and five"),
 # and not when a new hundred follows ("between one hundred and two hundred").
@@ -6035,7 +8447,8 @@ _EN_RUN = (rf"(?:\d+[ \t-]){{0,4}}{_EN_W}(?:(?:-|(?:(?<=and|ion)[ \t]+and|(?<=re
 # ten people" and "nine to five" keep both words. "eight by ten" is such a pair,
 # "twelve by eight thirty" is not.
 _EN_CHAIN_RE = re.compile(
-    rf"(?<![\w$€£#@/\\.,:'’&+=-]){_EN_RUN}(?:[ \t]+(?:to|or|and|in|past|out[ \t]of|"
+    rf"(?<![\w$€£#@/\\.,:'’&+=-]){_EN_RUN}(?:[ \t]+(?:to|or|and|past|out[ \t]of|"
+    rf"in(?![ \t]+(?:nineteen|twenty)[ \t-]+(?:{_EN_TEN_UP}))|"          # "I turned thirty in twenty twenty four"
     rf"by(?=[ \t]+{_EN_W}(?![ \t-]+{_EN_W})))[ \t]+{_EN_RUN})*")
 _EN_JOIN_RE = re.compile(
     r"[ \t]+(to|or|in|past|out[ \t]of|by|(?<!red[ \t])(?<!and[ \t])(?<!ion[ \t])and|"
@@ -6044,10 +8457,17 @@ _EN_SENT_RE = re.compile(r"[.!?…][ \t]|\n")
 
 # What follows a run and decides how it is written.
 _EN_GLUED_RE = re.compile(r"[\w'’@/\\&+=-]|[.,:]\w")            # "ten-minute", "two.txt"
-_EN_PCT_RE = re.compile(r"([ \t]+and[ \t]+a[ \t]+half)?[ \t]+percent\b")
-_EN_USD_RE = re.compile(rf"([ \t]+dollars?\b)(?:,?(?:[ \t]+and)?[ \t]+({_EN_W}(?:[ \t-]{_EN_W})?)"
+_EN_PCT_RE = re.compile(r"([ \t]+and[ \t]+a[ \t]+half)?[ \t]+per ?cent\b")
+_EN_N_PCT_RE = re.compile(r"(?<![\w.,$€£])(\d+(?:,\d{3})*(?:\.\d)?)[ \t]+per ?cent\b(?![-'’])", re.IGNORECASE)
+_EN_USD_RE = re.compile(rf"([ \t]+(?:dollar|(euro))s?\b)(?:,?(?:[ \t]+and)?[ \t]+({_EN_W}(?:[ \t-]{_EN_W})?)"
                         r"[ \t]+cents?\b)?")
 _EN_K_RE = re.compile(r"[ \t]+k\b")
+_EN_HALF_MORE_RE = re.compile(r"[ \t]+and[ \t]+a[ \t]+half[ \t]+([mb]illion)\b([ \t]+dollars?\b)?")
+# "A hundred" is a manner of speaking ("I told you a hundred times"), a limit is a number.
+_EN_LIMIT_RE = re.compile(
+    r"\b(?:under|over|above|below|(?:less|more|fewer|greater|higher|lower|longer|shorter|bigger|smaller|"
+    r"larger|older) than|at (?:least|most)|up to|exactly|within)[ \t]+a[ \t]+$")
+_EN_HOW_MANY = frozenset("first last next every top".split())
 # Also when am/pm comes after the second time; never the verb ("which one am I").
 _EN_AMPM_RE = re.compile(
     rf"(?:[ \t]+(?:to|and|or|until)[ \t]+(?:\d\d?(?:\.\d\d)?|{_EN_W}(?:[ \t-]{_EN_W}){{0,2}}))?"
@@ -6069,13 +8489,15 @@ _EN_STREET_RE = re.compile(
 _EN_END_RE = re.compile(
     r"[ \t]*(?:$|[\n.,;:!?…)\"”]|(?:is|was|are|has|had|will|should|would|could|can|does|did|says?|"
     r"shows?|needs?|looks?|and|or|but|so|then|if|when|where|because|which|that|the|in|on|for|from|"
-    r"with|before|after|again|now|today|tomorrow|please|we|you|i|it|they|not|first|instead|too)\b)")
+    r"with|before|after|again|now|today|tomorrow|please|we|you|i|it|they|not|first|instead|too|"
+    r"north|south|east|west)\b)")
 _EN_THE = frozenset(
     "the a an any some every each this that what which only no next last same such".split())
 _EN_LABELS = frozenset("""
     step page room version option exit chapter section item figure table level phase part gate
     platform line unit suite apartment building channel episode season volume act scene lesson
     exercise slide appendix paragraph route highway interstate terminal tier stage round revision
+    port column row v
 """.split())
 _EN_DAY_RE = re.compile(
     rf"\b({_EN_MONTH}[ \t]+)(?:(twenty|thirty)[ \t-]+)?({'|'.join(_EN_ORD)})\b(?![-'’]|[ \t]+"
@@ -6106,11 +8528,21 @@ _EN_RATE_RE = re.compile(
     r"women|feet|foot|inch(?:es)?|[kcm]?m|k?g|[gm]b|mph|average|an?[ \t](?:gallon|pound|share|piece|unit|"
     r"barrel|liter|kilo|ounce|yard|foot|month|week|year|day|night|hour|minute|mile|person|bottle|box|"
     r"pack|ton))\b)|[ \t]+to[ \t]+\d+(?:,\d|\.[6-9]\d|\.\d\b)")
+# "The class goes from 6 to 7.30." Not "it went from 6 to 7.30".
+_EN_FROM_TO_RE = re.compile(r"\b(?:from|between)[ \t]+(?:[1-9]|1[0-2]|noon)[ \t]+(?:to|till|until|and)[ \t]+$")
+_EN_MOVED_RE = re.compile(r"\b(?:gr[eo]w|grown|rose|risen|fell|fallen|up|down|went|increas|decreas|improv|"
+                          r"rais|dropp|jump|gain|climb|cut|mov)\w*")
 _EN_NOT_TIME_RE = re.compile(
     r"\b(?:gr[eo]w|grown|rose|risen|fell|fallen|up|down|went|(?:increas|decreas|improv|rais)ed|"
     r"dropped|jumped|gained|climbed|cut)(?:[ \t]+\w+ly)?[ \t]+(?:by|from)[ \t]+$|\b(?:average|"
     r"rates?|scored?|gpa|ratio|pric\w+|costs?|stocks?|shares|trad(?:ed|ing)|s(?:old|ells?|elling)|"
     r"paid|versions?|python|rating|yields?|mortgage|inflation|magnitude|gas)\b")
+# "The meeting got pushed to 2.15", "does five thirty work", "let's do 3.30": here only the
+# quarters of an hour are times by themselves.
+_EN_PUSHED_RE = re.compile(r"\b(?:push|mov|resched)\w*(?:[ \t]+(?:(it|that|this|us)|the[ \t]+[\w-]+))?"
+                           r"(?:[ \t]+(?:back|up|out))?[ \t]+to[ \t]+$")
+_EN_OFFER_RE = re.compile(r"\b(?:let['’]s (?:do|say|make it)|how about|what about)[ \t]+$")
+_EN_WORKS_RE = re.compile(r"\b(?:does|would|will|if|think|hope)[ \t]+$")
 # A factor or a rate goes with these, unless something with a time is there too ("the loan
 # officer calls at 9.15", "the interest meeting is at 6.30").
 _EN_FACTOR_RE = re.compile(
@@ -6121,8 +8553,10 @@ _EN_FACTOR_RE = re.compile(
 # "at 4.30" is a time by itself. "at 1.25", "since 5.14", "around two fifty" are more often a
 # factor, a version, a weight: they need a word that goes with a time.
 _EN_ROUND_MINUTES = frozenset((0, 5, 10, 15, 20, 30, 35, 40, 45, 55))
+_EN_QUARTERS = frozenset((0, 15, 30, 45))
 _EN_CLOCK_WORD_RE = re.compile(
     r"\b(?:meet\w*|calls?|appointments?|flights?|trains?|bus|lunch|dinner|breakfast|class|session|slot|"
+    r"shifts?|stand-?up|"
     r"show|movie|game|party|leav\w+|left|arriv\w+|depart\w*|land\w*|start\w*|begin\w*|end|ends|ended|"
     r"open|opens|closes?|pick\w*|up|wake|woke|alarm|due|see|waiting|there|here|home|today|tomorrow|"
     r"tonight|morning|afternoon|evening|night|\w+day|zoom (?:with|call)|exam|interview|lecture|"
@@ -6130,17 +8564,51 @@ _EN_CLOCK_WORD_RE = re.compile(
 _EN_DOT_RE = re.compile(r"(?<![\w$€£#@.,:/\\-])(0?[1-9]|1\d|2[0-3])\.([0-5]\d)"
                         r"(?=[ap]\.?m\b|\W|$)(?![%/:\\-]|[.,]\w)")
 _EN_THEN_RE = re.compile(r"[ \t]+(?:to|or|and)[ \t]+")
+_EN_NO_COLON_RE = re.compile(                             # "545 AM", "eightam": how it hears some of them
+    r"(?<![\w.,:$€£/-])(?:(1[0-2]|[1-9])([0-5]\d)(?=[ \t]?[ap]\.?m\b(?![ \t]+(?:i|radio)\b))|"
+    rf"({_EN_SMALL}|ten|eleven|twelve)(?=[ap]m\b))", re.IGNORECASE)
+_EN_BARE = r"(?:1[0-2]|[1-9])(?:15|30|45)"                # "from 115 to 245 on Thursday", "the call to 945"
+_EN_BARE_RE = re.compile(rf"(?<![\w$€£#@.,:/\\-])(?:([Ff]rom) (\d\d?:\d\d|{_EN_BARE}) (to|until|till) )?({_EN_BARE})"
+                         r"(?![\w%/:-]|[.,]\d)")
 _EN_SHARED_RE = re.compile(rf"(?<![\w.,$€£-])(\d+|{_EN_W})(?:,|,?[ \t]+(?:to|or|and))[ \t]+$")
 
 # "609-555-0184-89 Maple Lane": the house number ran into the phone number.
 _EN_PHONE_RE = re.compile(r"(?<![\w$.,:/\\+-])(?:(\d{3})-(\d{3})-(\d{4})-?(\d{1,5})(?=[ \t]+[A-Z][a-z])|"
-                          r"([2-9]\d\d)([2-9]\d\d)(\d{4})(?![\w%/@-]|[.,]\d))")
+                          r"([2-9]-?\d-?\d)-?([2-9]-?\d-?\d)-?(\d-?\d-?\d-?\d)(?![\w%/@-]|[.,]\d))")
 _EN_PHONE_CUE_RE = re.compile(r"\b(?:call|text|phone|number|cell|reach|fax|mobile|dial)\b")
 _EN_NOT_PHONE_RE = re.compile(r"\b(?:order|tracking|account|invoice|case|serial|reference|routing|"
-                              r"confirmation|ticket|policy|member|id|code)\b")
+                              r"confirmation|ticket|policy|member|id|code|(?:part|model|item|product|lot) number)\b")
 _EN_CODE_CUE_RE = re.compile(
     r"\b(?:issue|number|room|code|pin|zip|passcode|password|extension|ticket|order|account|flight|"
     r"id|suite|apartment|bug|invoice|case|serial)(?:[ \t]+(?:number|code|is|was)){0,2}:?[ \t]+$")
+# "Exit two fifty", "room number is three twelve", "issue number three forty two": said like a time.
+_EN_HUNDREDS_RE = re.compile(
+    r"\b(?:(?:room|suite|apartment|unit|page|exit|highway|route|interstate|box|"
+    r"flight(?:[ \t]+(?!is|at|to|on|in|by)[a-z]{2})?|issue|"
+    r"ticket|bug|request|line|locker|extension)(?:[ \t]+number(?:[ \t]+is)?)?)[ \t]+$")
+_EN_OVER_RE = re.compile(r"[ \t]+over[ \t]+(?:(?:for|fif|six|seven|eigh|nine)ty|a hundred|[4-9]\d|1\d\d)\b")
+_EN_SPLIT_RE = re.compile(r"[ \t]+(?:split|rule|ownership|joint venture|partnership|ratio|mix|blend|custody|chance)\b")
+_EN_P_RE = re.compile(r"[ \t]+p\b(?![.]?[ \t]?m\b)")                       # "ten eighty p"
+_EN_PIECES_RE = re.compile(r"[ \t]+(?:packs?|boxes|bags|bottles|cans|cups|units|pieces|copies|pages|tickets|items)\b")
+_EN_N2 = rf"{_EN_W}(?:[ \t-]{_EN_W})?|\d{{1,4}}(?!,?\d)"
+# "Seat twenty two A", "gate b twelve", "apartment four B".
+_EN_SEATS = "seat row gate room apartment unit suite terminal building locker door".split()
+_EN_SEAT_RE = re.compile(
+    rf"\b((?:{'|'.join(_EN_SEATS)})(?:[ \t]+number)?"
+    rf"(?:[ \t]+is)?[ \t]+)(?:({_EN_N2})[ \t]+((?-i:[A-Z]))|([a-z])[ \t]+({_EN_N2}))(?![\w'’-])", re.IGNORECASE)
+_EN_INTERSTATE_RE = re.compile(                           # "take I thirty five north"
+    rf"(?<=[ \t])I[ \t]+({_EN_N2})(?=[ \t]+(?:(?i:north|south|east|west)|to|and|from|at|near|in|is|was|through|towards?)\b|"
+    r"[.,;!?]|$)")
+_EN_ROADS_RE = re.compile(rf"\bI[ -](?:\d|{_EN_W}\b)|(?i:\b(?:highway|interstate|route|exit|freeway|traffic)\b)")
+_EN_ROAD = frozenset("take taking took on off onto via along down up hit from near to and or".split())
+_EN_QUARTER_RE = re.compile(r"\bQ[ \t]((?i:one|two|three|four))\b"
+                            r"(?![-'’]|[ \t]+(?:times?|years?|months?|weeks?|days?|more|of)\b)")
+_EN_RATHER_RE = re.compile(                               # "a table for two, not ten": alike, or it looks odd
+    rf"(?<!ty[ -])\b(?!one)(?:{_EN_SMALL})\b(?![ \t-]+{_EN_W})[^.!?;:]{{0,60}}(?:,[ \t]+(?:and |but )?not|"
+    r"\b(?:instead of|rather than|versus|vs\.?))[ \t]+$|"
+    rf"(?:\b(?:{_EN_SMALL}),[ \t]+){{2}}(?:and|or)[ \t]+$")               # "five, eight, and eleven"
+_EN_ON_SCALE_RE = re.compile(r"\b(?:scale|rat(?:e|ed|ing)|scor(?:e|ed|ing)|rank(?:ed|ing)?)\b[^.!?;:]{0,40}?"
+                             r"\b(?:of|from|between)[ \t]+$")
 
 
 def _en_back(text: str, s: int) -> str:
@@ -6149,12 +8617,27 @@ def _en_back(text: str, s: int) -> str:
 
 
 def _en_is_time(low: str, s: int, e: int, minutes=()) -> bool:
-    back, when = _en_back(low, s), _EN_WHEN_RE.match(low, e)
+    if _EN_AMPM_RE.match(low, e):
+        return True
+    back = _en_back(low, s)
+    if _EN_RATE_RE.match(low, e) or _EN_NOT_TIME_RE.search(back):
+        return False
     clear = _EN_ROUND_MINUTES.issuperset(minutes) and not _EN_FACTOR_RE.search(back)
-    return bool(_EN_AMPM_RE.match(low, e) or not _EN_RATE_RE.match(low, e)
-                and not _EN_NOT_TIME_RE.search(back) and (
-                    _EN_AT_RE.search(back) and (clear or when or _EN_CLOCK_WORD_RE.search(back))
-                    or when and _EN_LEAD_RE.search(back)))
+    at, when = _EN_AT_RE.search(back), _EN_WHEN_RE.match(low, e)
+    if at and (clear or when) or when and _EN_LEAD_RE.search(back):
+        return True
+    clock = when or _EN_CLOCK_WORD_RE.search(back)
+    if clock and (at or _EN_FROM_TO_RE.search(back) and not _EN_MOVED_RE.search(back)):
+        return True
+    if not clear or not _EN_QUARTERS.issuperset(minutes):
+        return False
+    pushed = _EN_PUSHED_RE.search(back)
+    if pushed and clock:
+        return True
+    return (bool(when) or not low.startswith("1.", s)) and bool(         # ("let's do 1.15" may be a size)
+        pushed and pushed[1]
+        or _EN_OFFER_RE.search(back) and (_EN_END_RE.match(low, e) or low.startswith(" at ", e))
+        or _EN_WORKS_RE.search(back) and re.match(r" works?\b", low[e:e + 7]))
 
 
 def _en_values(words: "list[str]") -> "list[int]":
@@ -6208,7 +8691,8 @@ def _en_convert(text: str, low: str, s: int, e: int) -> "tuple[int, int, str] | 
     or None to leave it. The end may lie further on ("percent" becomes "%")."""
     back = _en_back(low, s)
     before = ["", ""] + back.split()
-    if _EN_GLUED_RE.match(low, e) or before[-1][-1:].isdigit() or before[-1] == "point":
+    if _EN_GLUED_RE.match(low, e) or before[-1] == "point" or before[-1][-1:].isdigit() and not (
+            re.fullmatch("q[1-4]", before[-1]) and low.startswith(("nineteen", "twenty"), s)):
         return None                                       # "3 45", "point five": part of more
     prev = before[-1]
     label = prev in _EN_LABELS or prev.rstrip("s") in _EN_LABELS or (
@@ -6231,25 +8715,40 @@ def _en_convert(text: str, low: str, s: int, e: int) -> "tuple[int, int, str] | 
 
     if prev == "a" and before[-2] in _EN_SCALE:
         return None                                       # "two thousand a hundred and fifty"
-    if prev == "a" and runs[0][0] == "hundred" and " and " in bits[0] \
-            and _EN_VAL.get(runs[0][1], 0) > 9:
-        runs[0].insert(0, "one")                          # "a hundred and fifty"
-        s = low.rindex("a", 0, s)
     pct, usd, k = (rx.match(low, e) for rx in (_EN_PCT_RE, _EN_USD_RE, _EN_K_RE))
+    sign = "€" if usd and usd.group(2) else "$"
+    if usd and label and len(runs) > 1:
+        return None                                       # "room twelve or thirty euros"
+    if prev == "a" and runs[0][0] in ("hundred", "thousand") and (
+            " and " in bits[0] and _EN_VAL.get(runs[0][1], 0) > 9       # "a hundred and fifty"
+            or runs[0] == ["hundred"] and pct or _EN_LIMIT_RE.search(back)):
+        runs[0].insert(0, "one")                          # "under a hundred words"
+        s = low.rindex("a", 0, s)
+    elif prev in _EN_HOW_MANY and runs[0][0] in ("hundred", "thousand"):
+        runs[0].insert(0, "one")                          # "the first hundred users"
     half = bool(pct and pct.group(1))                     # "seven and a half percent"
+    more = _EN_HALF_MORE_RE.match(low, e)                 # "two and a half million dollars"
+    if more and not floor and len(runs) == 1 and len(v := _en_values(runs[0])) == 1 and v[0] < 1000:
+        return s, more.end(), f"{'$' if more[2] else ''}{v[0]}.5 {more[1]}"
     if half and len(runs) > 1 or not pct and _EN_ODD_RE.match(low, e):
         return None
 
+    if len(runs) > 1 and all("point" in r for r in runs):     # "from one point four to one point nine million"
+        many = [_en_decimal(r) for r in runs]
+        if half or floor or usd and not many[-1][1] or not all(n and len(n) - n.index(".") == 2 for n, _ in many):
+            return None                                   # (two places behind the point look like a time)
+        return s, (pct.end() if pct else usd.end(1) if usd else e), write(
+            f"{sign if usd else ''}{n}{sc}" for n, sc in many) + ("%" if pct else "")
     if any("point" in r for r in runs):
         num, scale = _en_decimal(runs[0]) if len(runs) == 1 else ("", "")
         # "at one point two people left": a lone "one point" needs proof. And "at
         # four point three zero", written "4.30", would be 4:30 the next time.
         if not num or half or (usd or floor) and not scale or num.count(".") > 1 and not label \
                 or num[:2] == "1." and not (label or pct or scale or k or low[e:e + 1] in ".,;!?\n") \
-                or len(num) - num.index(".") == 3 and _en_is_time(low, s, e):
+                or len(num) - num.index(".") == 3 and _en_is_time(low, s, e, [int(num[-2:])]):
             return None
         if usd:
-            return s, usd.end(1), f"${num}{scale}"
+            return s, usd.end(1), f"{sign}{num}{scale}"
         return (s, pct.end(), num + "%") if pct else (s, e, num + scale)
 
     vals = [_en_values(r) for r in runs]
@@ -6268,13 +8767,30 @@ def _en_convert(text: str, low: str, s: int, e: int) -> "tuple[int, int, str] | 
                 and _EN_END_RE.match(low, e):
             return s, e, digits
 
+        steps = {int(b) - int(a) for a, b in zip(digits, digits[1:])}
+        counted = (len(steps) == 1 and steps != {0} or re.fullmatch("(?:123|1234|12)+", digits)
+                   or re.search(r"\b(?:won|lost|beat)\b", back))                # "one two three one two three"
+        if len(runs[0]) > 3 and not counted and _EN_END_RE.match(low, e) and prev.rstrip(",") not in _EN_VAL:
+            return s, e, digits                           # "that's Bill four four one seven"
+
     pairs, ampm = [_en_pair(v) for v in vals], _EN_AMPM_RE.match(low, e)
-    if before[-2:] == ["i", "for"] and low[s:e] == "one":
-        return None                                       # "I for one am happy"
+    if before[-2:] == ["i", "for"] and low[s:e] == "one" or low[s:e] == "one by one":
+        return None                                       # "I for one am happy", "items one by one"
     if one and runs[0][-1] == "hundred" and re.match(r"[ \t]+hours\b", low[e:]):
         return s, e, str(one[0])                          # "fourteen hundred hours"
-    if any(pairs) and _EN_STREET_RE.match(text, e):
-        return None                                       # "at four thirty Maple Avenue"
+    if any(pairs) and _EN_STREET_RE.match(text, e):       # "twelve forty Birchwood Lane"
+        return (s, e, "%d%02d" % pairs[0]) if one and not floor else None
+    if one and pairs[0] and (_EN_HUNDREDS_RE.search(back) and (_EN_END_RE.match(low, e) or low.startswith(" by ", e))
+                             or _EN_OVER_RE.match(low, e) and one[0] < 3):
+        return s, e, "%d%02d" % pairs[0]
+    if one and pairs[0] and k and one[0] < 10 and one[1] != 10:            # (not "five ten K races")
+        return s, k.end(), "%d%02d" % pairs[0] + text[k.end() - 1]         # "one twenty K", "my four oh one K"
+    if one and pairs[0] and sum(one) == 100 and _EN_SPLIT_RE.match(low, e):
+        return s, e, "%d/%d" % pairs[0]
+    if one and tuple(one) in ((4, 80), (7, 20), (10, 80), (14, 40), (21, 60)) and (m := _EN_P_RE.match(low, e)):
+        return s, m.end(), "%d%dp" % pairs[0]
+    if one and prev in ("foot", "feet") and one[0] < 12:
+        return None                                       # "five foot eleven"
     if any(pairs) and not (pct or usd or k):
         if _en_is_time(low, s, e, [p[1] for p in pairs if p]) and all(
                 p and 0 < p[0] < 13 and p[1] < 60 or len(v) == 1 and 0 < v[0] < 13
@@ -6288,7 +8804,8 @@ def _en_convert(text: str, low: str, s: int, e: int) -> "tuple[int, int, str] | 
             # "nineteen fifty" may be $19.50, and "twenty twenty" is eyesight.
             c, y = pairs[0]
             clear = c > 18 and y > 9 and y % 10 and (c == 19 or y < 40) and prev != "at" and not (
-                c == 19 and (prev in ("for", "was", "only", "just") or _EN_NOT_TIME_RE.search(back)))
+                _EN_NOT_TIME_RE.search(back) or c == 19 and prev in ("for", "was", "only", "just")
+                or _EN_PIECES_RE.match(low, e))           # "twenty twenty six packs"
             if clear or prev in _EN_YEAR_CUES or _EN_DATE_RE.search(back):
                 return s, e, f"{c}{y:02d}"
     if any(len(v) > 1 for v in vals):
@@ -6308,20 +8825,22 @@ def _en_convert(text: str, low: str, s: int, e: int) -> "tuple[int, int, str] | 
             rf",[ \t]+(?:and[ \t]+)?{_EN_W}", low[e:]):
         return None
     small, plain = min(nums), write(map(str, nums))
-    if small < floor:
+    if len(nums) == 2 and nums[0] < 2 < nums[1] < 101 and joins[1] == "to" and _EN_ON_SCALE_RE.search(back):
+        return s, e, plain                                # "on a scale of one to ten"
+    if small < floor or ampm and max(nums) > 99:          # "five hundred six am" is no time
         return None
     if pct:
         return s, pct.end(), write(f"{n:,}" for n in nums) + ".5" * half + "%"
-    if usd and (nums != [1] or usd.group(2)):             # "one dollar" is an idiom
-        cents = _en_values((usd.group(2) or "").replace("-", " ").split()) or [100]
-        whole = write("$" + _en_quantity(n) for n in nums)
+    if usd and (nums != [1] or usd.group(3)):             # "one dollar" is an idiom
+        cents = _en_values((usd.group(3) or "").replace("-", " ").split()) or [100]
+        whole = write(sign + _en_quantity(n) for n in nums)
         if one and nums[0] < 10**6 and len(cents) == 1 and cents[0] < 100:
             return s, usd.end(), f"{whole}.{cents[0]:02d}"
         return s, usd.end(1), whole
     if k:
         return s, k.end(), plain + text[k.end() - 1]      # "two K" -> "2K"
     if ampm and 0 < small and max(nums) < 13 or label and max(nums) < 10**5 and (  # "three p.m."
-            small > 9 or _EN_END_RE.match(low, e) and before[-2] not in _EN_THE):
+            small > 9 or prev == "v" or _EN_END_RE.match(low, e) and before[-2] not in _EN_THE):
         return s, e, plain
     if small < 10 or prev == "between" and one:
         return None
@@ -6329,6 +8848,8 @@ def _en_convert(text: str, low: str, s: int, e: int) -> "tuple[int, int, str] | 
                 and _EN_END_RE.match(low, e)):
         # "two thousand eight": the year, or that many? Only "in" and co. tell.
         return (s, e, plain) if prev in _EN_YEAR_CUES else None
+    if one and small < 100 and " " not in low[s:e] and _EN_RATHER_RE.search(back):
+        return None
     # "ten, milk, eleven, eggs" are the markers of a spoken list, which a later
     # stage must still see; "ten, eleven, twelve" is just counting.
     if one and small < 100 and low[e:e + 1] in (",", ".", ":", ";") and _EN_MARKER_RE.search(back) \
@@ -6345,7 +8866,37 @@ def _en_numbers(text: str) -> str:
                 m.group(1) or _EN_PHONE_CUE_RE.search(back)
                 or m.group() == m.string.strip(" .")):
             return m.group()
-        return "{}-{}-{}, {}".format(*m.groups()) if m.group(1) else "-".join(m.group(5, 6, 7))
+        return "{}-{}-{}, {}".format(*m.groups()) if m.group(1) else "-".join(
+            g.replace("-", "") for g in m.group(5, 6, 7))
+
+    def _bare(m: re.Match) -> str:
+        back, first, last = _en_back(low, m.start()), m[2] or "", f"{m[4][:-2]}:{m[4][-2:]}"
+        when, clock = _EN_WHEN_RE.match(low, m.end()), _EN_CLOCK_WORD_RE.search(back)
+        if _EN_RATE_RE.match(low, m.end()) or _EN_STREET_RE.match(m.string, m.end()) or any(
+                rx.search(back) for rx in (_EN_NOT_TIME_RE, _EN_FACTOR_RE)) or not (
+                ":" in first or (when or clock) and not _EN_MOVED_RE.search(back) if first
+                else clock and _EN_PUSHED_RE.search(back)):
+            return m.group()
+        return f"{m[1]} {first if ':' in first else first[:-2] + ':' + first[-2:]} {m[3]} {last}" if first else last
+
+    def _number(said: str) -> str:
+        return "".join(map(str, _en_values(re.split(r"[ \t-]+", said.lower()))))
+
+    def _seat(m: re.Match) -> str:
+        letter, n = (m[3] or m[4]).upper(), _number(m[2] or m[5])
+        if not n or letter == "I" or m[4] == "a" or not _EN_END_RE.match(m.string.lower(), m.end()):
+            return m.group()
+        return m[1] + (n + letter if m[3] else letter + n)
+
+    def _road(m: re.Match) -> str:
+        before = m.string[max(0, m.start() - 10):m.start()].lower().split()[-1:]
+        # "I ninety five and I eighty", but "my wife and I two to three times a week"
+        roads = before and (before[0] not in ("and", "or") or _EN_ROADS_RE.search(m.string[:m.start()]))
+        return f"I-{_number(m[1])}" if roads and before[0] in _EN_ROAD else m.group()
+
+    def _two_days(m: re.Match) -> str:
+        a, b = (_EN_ORD[m[d]] + (_EN_VAL[m[t]] if m[t] else 0) for d, t in (("day", "tens"), ("day2", "tens2")))
+        return m.group() if not 0 < a < b < 32 else f"{m[1]}{a}{m[4]}{m[5] or ''}{_nth(b) if m[5] else b}"
 
     def _day(m: re.Match) -> str:
         unit, tens = _EN_ORD[m.group(3)], _EN_VAL.get(m.group(2), 0)
@@ -6361,24 +8912,193 @@ def _en_numbers(text: str) -> str:
         last = m.end()
         return f"{m.group(1)}:{m.group(2)}"
 
-    text = _EN_DAY_RE.sub(_day, _EN_PHONE_RE.sub(_phone, text))
+    text = _EN_BROKEN_PHONE_RE.sub(lambda m: f"{m[1]}-{m[2]}-{last4}" if len(last4 := (
+        (m[3] or m[5]) + (m[4] or m[6]))) == 4 else m.group(), text)
+    text = _EN_LETTER_CODE_RE.sub(_letter_code, text)
+    text = _EN_FLIGHT_RE.sub(
+        lambda m: f"{m[1]}{_EN_VAL[m[2].lower()]}{m[3] if m[3].isdigit() else _number(m[3])}", text)
+    low = text.lower()                                    # each only where its words are: they cost time
+    if "£" in low and _EN_WEIGHT_RE.search(text):
+        text = _EN_POUNDS_RE.sub(r"\1 pounds", text)
+    if any(map(low.__contains__, _EN_SEATS)):
+        text = _EN_SEAT_RE.sub(_seat, text)
+    if " I " in text:
+        text = _EN_INTERSTATE_RE.sub(_road, text)
+    if "Q " in text:
+        text = _EN_QUARTER_RE.sub(lambda m: f"Q{_EN_VAL[m[1].lower()]}", text)
+    if "am" in low or "pm" in low or ".m" in low:
+        text = _EN_NO_COLON_RE.sub(lambda m: str(_EN_VAL[m[3].lower()]) if m[3] else f"{m[1]}:{m[2]}", text)
+    if _EN_NTH_HINT_RE.search(low):
+        text = _EN_DAY_RE.sub(_day, _EN_TWO_DAYS_RE.sub(_two_days, _month_days(text)))
+    text = _EN_PHONE_RE.sub(_phone, text)
+    if "cent" in low:
+        text = _EN_N_PCT_RE.sub(r"\1%", text)             # "a 34 percent increase"
     # Not text.lower(): "İ" grows by a character there, and the offsets must agree.
     low = "".join(c.lower() if len(c.lower()) == 1 else c for c in text) if "İ" in text else text.lower()
     last = -1                                             # end of the last clock time
     text = _EN_DOT_RE.sub(_dot, text)                     # same length, so `low` still fits
+    if (bare := _EN_BARE_RE.sub(_bare, text)) != text:
+        return _en_numbers(bare)
     out, done, at = [], 0, 0
     while m := _EN_CHAIN_RE.search(low, at):
         at = m.end()
         if new := _en_convert(text, low, *m.span()):
-            out += text[done:new[0]], new[2]
+            joined = re.search(r"\bv $", low[max(0, new[0] - 3):new[0]])        # "v two" -> "v2"
+            out += text[done:new[0] - bool(joined)], new[2]
             done = at = new[1]
-    return "".join(out) + text[done:]
+    text = _en_compounds("".join(out) + text[done:])
+    if ": " in text:
+        text = re.sub(r"\b(localhost|(?:\d{1,3}\.){3}\d{1,3}):[ \t]+(\d),?(\d{3,4})\b", r"\1:\2\3", text)
+    if "minus" in low or "negative" in low:
+        text = _EN_MINUS_RE.sub(lambda m: f"{m[1]}-{_EN_VAL.get(m[2].lower(), m[2])}", text)
+    return text
+
+
+def _letter_code(m: re.Match) -> str:
+    """"The order number is a B seven seven three one" -> AB7731."""
+    said = re.split(r"[ \t]+", m["run"])
+    letters = [w for w in said if re.fullmatch(r"[A-Za-z]", w)]
+    # "The number I two three times called", "a four five digit code"
+    if len(said) - len(letters) < 2 or not letters or said[0] in ("a", "I") and len(letters) < 2:
+        return m.group()
+    return m["front"] + "".join(
+        w.upper() if w in letters else w if w.isdigit() else "0" if w.lower() == "oh"
+        else str(_EN_VAL[w.lower()]) for w in said)
+
+
+def _nth(n: int) -> str:
+    return f"{n}{'th' if 10 < n < 14 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+_EN_NTH_HINT_RE = re.compile(r"(?:first|second|third|[efhnrx]th)\b", re.IGNORECASE)
+
+
+def _month_days(text: str) -> str:
+    """"7am on the twelfth" -> "7am on the 12th": where only a day of the month can stand, and
+    never one of two ("on the second, not the first")."""
+    def sentence(s: str) -> str:
+        if not _EN_NTH_HINT_RE.search(s):
+            return s
+        found = sorted([*_EN_NTH_RE.finditer(s), *_EN_SURE_NTH_RE.finditer(s)], key=lambda m: m.start())
+        if not found or len(found) != len(_EN_ANY_NTH_RE.findall(s)):
+            return s
+        for m in reversed(found):
+            day = _EN_ORD[m["day"].lower()]
+            n = day + (_EN_VAL[m["tens"].lower()] if m["tens"] else 0)
+            if m["tens"] and day > 9 or n > 31 or n < 10 and m.re is _EN_NTH_RE and not _EN_DATE_CUE_RE.search(s):
+                return s
+            s = f"{s[:m.start()]}{m['front']}{_nth(n)}{s[m.end():]}"
+        return s
+    return "".join(sentence(s) for s in re.split(r"((?<=[.?!])\s+|\n)", text))
+
+
+_EN_DIGIT = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine|\d+)"
+_EN_BROKEN_PHONE_RE = re.compile(
+    r"(?<![\w-])(\d{3})-(\d{3})-(?:(\d{1,3})-(\d{1,3})(?![\w-])|(\d{1,3}) (\d{1,3})(?=[.,;!?]|$))")
+# All of the letters and digits, or nothing: "the confirmation code is Q X 4 7 R 2".
+_EN_LETTER_CODE_RE = re.compile(
+    r"(?P<front>\b(?:number|code|id|sku|plate|reference)(?:[ \t]+(?:is|was))?:?[ \t]+)"
+    rf"(?P<run>(?:(?-i:[A-Z])|a)(?:[ \t]+(?:(?-i:[A-Z])|{_EN_DIGIT})){{3,}})"
+    r"(?=[.,;:!?]|$|[ \t]+(?:and|for|is|was|on|from|at|please|thanks)\b)", re.IGNORECASE)
+_EN_FLIGHT_RE = re.compile(
+    r"(\b(?:flight|room|order|ticket|invoice|bus|train|gate|case)[ \t]+number(?:[ \t]+(?:is|was))?[ \t]+"
+    r"(?:(?-i:[A-Z])\w+[ \t]+)?|(?-i:\b(?:United|Delta|American|Southwest|JetBlue|Alaska|Spirit|Frontier|"
+    r"Lufthansa|Emirates|Ryanair|KLM|Qantas|Air [A-Z]\w+))[ \t]+)"
+    r"(ten|eleven|twelve|(?:thir|four|fif|six|seven|eigh|nine)teen|(?:twen|thir|for|fif|six|seven|eigh|nine)ty)"
+    rf"[ \t]+(\d\d(?![\w-])|{_EN_W}(?:[ \t-]{_EN_W})?(?=[ \t]*(?:[.,;!?]|$)|[ \t]+(?:is|was|on|at|to|from|and|lands|leaves|"
+    r"arrives|departs|got|has|will|today|tomorrow|tonight)\b))", re.IGNORECASE)
+_EN_NTH = rf"(?:(?P<tens>twenty|thirty)[ \t-]+)?(?P<day>{'|'.join(sorted(_EN_ORD, key=len, reverse=True))})\b"
+_EN_NTH_RE = re.compile(
+    rf"(?P<front>\b(?:on|by|until|till)[ \t]+the[ \t]+)(?!second\b(?<=by the second)){_EN_NTH}(?![-'’])"
+    # "On the first floor", "on the fifteenth and last lap": it has to end there.
+    r"(?=[ \t]*(?:[.,;!?\n]|$)|[ \t]+(?:at[ \t]+(?:\d|noon|midnight)|so|because|but|if|when|we|i|please|"
+    r"and[ \t]+(?:we|i|come|go|get|leave|return|fly|drive|arrive|stay))\b)", re.IGNORECASE)
+# "Leave on the twenty third of June", "Tuesday the fourteenth works": always a date. (Not "the
+# Fourth of July", and not "on Monday the second I saw it".)
+_EN_SURE_NTH_RE = re.compile(
+    rf"(?P<front>(?<=\w )the[ \t]+(?=[\w-]+(?:[ \t]\w+)?[ \t]of[ \t]{_EN_MONTH}\b(?!['’]))(?!fourth of july)|"
+    r"\b(?:mon|tues|wednes|thurs|fri|satur|sun)day,?[ \t]+the[ \t]+|\b(?:push|mov|resched)\w*[ \t]+(?:it|that|this|us)"
+    r"[ \t]+(?:back[ \t]+|up[ \t]+)?to[ \t]+the[ \t]+(?!(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)\b))"
+    rf"{_EN_NTH}(?![-'’])"
+    rf"(?=[ \t]*(?:[.,;!?\n]|$)|[ \t]+(?:of[ \t]{_EN_MONTH}|at|works?|is|was|to|through|for|from|in|between|around|"
+    r"(?:and|or)(?![ \t]+(?:final|last|only)\b)|before|after|would|will|so|because|but|if|when|please)\b)", re.IGNORECASE)
+_EN_TWO_DAYS_RE = re.compile(                             # "February nineteenth and twentieth"
+    rf"\b({_EN_MONTH}[ \t]+){_EN_NTH}([ \t]+(?:and|or|to|through)[ \t]+)(the[ \t]+)?"
+    rf"{_EN_NTH.replace('<tens>', '<tens2>').replace('<day>', '<day2>')}(?![-'’])"
+    r"(?=[ \t]*(?:[.,;!?\n]|$)|[ \t]+(?:at|in|is|was|are|were|so|because|but|if|when|we|i|please|for)\b)")
+_EN_ANY_NTH_RE = re.compile(
+    rf"(?<!january )(?<!february )(?<!march )(?<!april )(?<!may )(?<!june )(?<!july )(?<!august )"
+    rf"(?<!september )(?<!october )(?<!november )(?<!december )\b{_EN_NTH}".replace("?P<tens>", "?:").replace(
+        "?P<day>", "?:"), re.IGNORECASE)
+_EN_DATE_CUE_RE = re.compile(
+    r"\b(?:due|rent|paid|pay(?:s|day|ment|ments)?|deadline|appointments?|meet(?:s|ing)?|leav(?:e|es|ing)|arriv\w+|"
+    r"fly|flying|flights?|party|birthday|invoices?|month|months|noon|midnight|starts?|begins?|opens?|closes?|"
+    r"moves?|moving|expires?|scheduled|booked|see you|morning|afternoon|evening|\d ?[ap]\.?m)\b", re.IGNORECASE)
+
+
+# "£200" for what somebody lifts, or in a text with dollars in it, was said as "two hundred pounds".
+_EN_WEIGHT_RE = re.compile(
+    r"\b(?:bench|squat|deadlift|lift|weigh|parcel|package|luggage|suitcase|dumbbell|dollar)|\$\d", re.IGNORECASE)
+_EN_POUNDS_RE = re.compile(r"£(\d+(?:,\d{3})*(?:\.\d)?)(?![\w.,]*\d|[ \t]+(?:million|billion|pounds?)\b)")
+# "It dropped to minus four overnight", "it's negative five outside". Not "ten minus four".
+_EN_MINUS_RE = re.compile(
+    r"(\b(?:to|at|is|was|be|it['’]s|that['’]s|hit|hits|reach(?:ed|es)?|around|about|like|below|equals?)[ \t]+)"
+    rf"(?:minus|negative)[ \t]+(\d+(?:\.\d+)?|{_EN_SMALL})(?=[ \t]*(?:[.,;!?\n](?!\d)|$)|"
+    r"[ \t]+(?:degrees?|celsius|fahrenheit|outside|overnight|today|tonight|tomorrow|this|last|in|with|and|or|"
+    r"here|there|now|right now|already|by|when|but|so|at|all|on|for)\b)", re.IGNORECASE)
+# A number and ONE unit in front of a thing: "a 16 week plan" -> "a 16-week plan". Behind "a" it
+# can't be anything else; behind "the" or "my" a measure can't ("the two car seats" can).
+_EN_MEASURE = (r"(?:second|minute|hour|day|week|month|year|inch|foot|mile|meter|yard|acre|pound|ounce|gram|gallon|"
+               r"liter|watt|volt)")
+_EN_UNIT = (rf"(?:{_EN_MEASURE}|(?:kilo|mega|giga|tera)byte|pixel|page|word|person|star|story|bedroom|point|"
+            r"step|part|digit|character|line|lane|door|car|course)")
+_EN_WHOSE = frozenset("the my our your his her their this that".split())
+_EN_COMPOUND_RE = re.compile(
+    rf"\b(\w+)[ \t]+(\d+(?:,\d{{3}})*(?:\.\d)?|{_EN_SMALL})[ \t]+({_EN_UNIT})[ \t]+"
+    r"(?=(?!(?:and|but|for|from|with|who|was|has|had|ago|later|away|after|before|until|when|while|because|then|than|"
+    rf"that|this|long|old|tall|high|wide|deep|today|tomorrow|now|half|grade\w*|hand|place|floor|{_EN_W})\b)[a-z]{{3}})")
+_EN_AGE_RE = re.compile(rf"(?<![\w.,$€£/’'-])(\d+|{_EN_SMALL}|(?:{_EN_TEN_UP})(?:-(?:{_EN_SMALL}))?)[ \t-]+"
+                        r"(year|month|week|day|hour)[ \t-]old(s?)\b(?!-)")
+# "A ten-minute break": the number is as good as in "10 minutes". (Not "thirty-second": that may be 32nd.)
+_EN_HYPHEN_RE = re.compile(rf"(?<![\w-])({_EN_TEN_UP})-(?={_EN_UNIT}\b)(?<!ty-(?=second))")
+_EN_DOLLAR_RE = re.compile(rf"(?<![\w-])({_EN_SMALL}|{_EN_TEN_UP})-dollar\b(?=[ \t]+(?!million|percent)[a-z])")
+_SLASH_SPOKEN_YEAR_RE = re.compile(
+    rf"(\bslash )((?:nineteen|twenty)[ -](?:{_EN_TEN_UP})(?:[ -](?:{_EN_SMALL}))?)\b", re.IGNORECASE)
+
+
+def _en_compounds(text: str) -> str:
+    """"A 16 week plan" -> "a 16-week plan", "a ten-year-old" -> "a 10-year-old"."""
+    def digits(w: str) -> str:
+        n = _en_values(w.split("-"))
+        return str(n[0]) if n and n[0] > 9 else w
+
+    def age(m: re.Match) -> str:
+        if not m[3] and re.search(rf"\b(?:{_EN_SMALL}) $", m.string[max(0, m.start() - 7):m.start()]):
+            return m.group()                              # "a two three year old car"
+        return f"{digits(m[1])}-{m[2]}-old{m[3]}"
+
+    def thing(m: re.Match) -> str:
+        front = m[1].lower()
+        if front in ("every", "each") and m[2] in ("one", "1"):
+            return m.group()                              # "for every one step forward"
+        one = front in ("a", "an", "another", "every", "each")
+        if one or front in _EN_WHOSE and m[2] != "one" and re.fullmatch(_EN_MEASURE, m[3]):
+            return f"{m[1]} {m[2]}-{m[3]} "
+        return m.group()
+
+    if "-" in text:
+        text = _EN_DOLLAR_RE.sub(lambda m: f"${_EN_VAL[m[1]]}", text)           # "a five-dollar tip"
+        text = _EN_HYPHEN_RE.sub(lambda m: digits(m[1]) + "-", text)
+    if "old" in text:
+        text = _EN_AGE_RE.sub(age, text)
+    return _EN_COMPOUND_RE.sub(thing, text)
 
 
 def tidy_numbers(text: str) -> str:
     """Write the numbers in a finished English transcript the way you would type
     them. Running it twice changes nothing."""
-    if not text or not _EN_ANY_RE.search(text.lower()):
+    low = text.lower() if text else ""
+    if not _EN_ANY_RE.search(low) or not _EN_SOME_RE.search(low):       # "for", "nobody"
         return text
     if "`" not in text:
         return _en_numbers(text)
@@ -6777,12 +9497,14 @@ class _LocalRepairer:
         greedy decoding only. With `keep` its words stay, too (see _proofread). What was
         asked before while this dictation was being recorded (see FlowApp._work_ahead) is
         not worked out again."""
-        tok = self.tokenizer
-        prompt_text = tok.apply_chat_template(
-            messages, add_generation_prompt=True, tokenize=False)
-        question, answers = (prompt_text, max_tokens, temp, draft, keep), self.answers
+        tok, answers = self.tokenizer, self.answers
+        question = (*((m["role"], m["content"]) for m in messages), max_tokens, temp, draft, keep)
         if answers and question in answers:
             return answers[question]
+        if getattr(_AHEAD, "words_first", None):
+            raise _TalkedOn                  # see local_repair
+        prompt_text = tok.apply_chat_template(
+            messages, add_generation_prompt=True, tokenize=False)
         if self._cache_mod is None or len(messages) < 2:
             return self.generate(prompt_text, max_tokens=max_tokens, temp=temp)
         try:
@@ -6816,7 +9538,7 @@ class _LocalRepairer:
                 answers[question] = out
             return out
         except Exception as e:  # noqa: BLE001  never let the cache cost a dictation
-            print(f"[flow] repair prompt cache disabled for this call ({e}).",
+            print(f"[flow] repair prompt cache disabled for this call ({_what(e)}).",
                   flush=True)
             self._cache = None
             self._cache_tokens = []
@@ -6860,6 +9582,178 @@ class _LocalRepairer:
         except Exception:
             self._cache, self._cache_tokens = None, []   # its contents are unknown now
             raise
+
+    _WEIGH_BEHIND = 14      # so many tokens behind the word in question still count
+
+    def weigh(self, sentences: list) -> "list[list[float]]":
+        """How much more likely is a sentence with another word in it? `sentences` holds
+        (text, [(start, end, other), ...]); the answer has a number for each `other`: over 0,
+        and the sentence reads better with it than with text[start:end] (3 is 20 times as
+        likely, 10 is 22,000 times). Writing word by word the model can't know how a sentence
+        goes on; reading both to the end, the same small model is a very good judge.
+        What there is no time to look at gains nothing (-inf), and so does, for now, what is
+        only to be noted (_AHEAD.noted, see clean)."""
+        known = {} if self.answers is None else self.answers
+        asked = [[(text, tuple(place)) for place in places] for text, places in sentences]
+        new = [q for q in dict.fromkeys(q for some in asked for q in some)
+               if self._question(q, known)[0] not in known]
+        noted = getattr(_AHEAD, "noted", None)
+        if new and noted is not None:
+            noted += [q for q in new if q not in noted]
+        elif new:
+            self.judge(new, known)
+        return [[known.get(self._question(q, known)[0], -math.inf) for q in some] for some in asked]
+
+    def _question(self, q: tuple, known: dict) -> tuple:
+        """What (text, (start, end, other)) comes down to: (what is remembered, the tokens of
+        `text`, so many are the same with `other` in it, so far they count, the tokens instead).
+        What stands farther behind counts for nothing, so an answer is still good when you have
+        talked on."""
+        found = known.get(("question", q))
+        if found is None:
+            text, (start, end, other) = q
+            encode = self.tokenizer.encode
+            base = known.get(("tokens", text))
+            if base is None:
+                base = known["tokens", text] = encode("\n" + text, add_special_tokens=False)
+            row = encode("\n" + text[:start] + other + text[end:], add_special_tokens=False)
+            short = min(len(base), len(row))
+            same = max(1, next((i for i in range(short) if base[i] != row[i]), short))
+            tail = next((i for i in range(short - same) if base[-1 - i] != row[-1 - i]), short - same)
+            behind = tail - min(tail, self._WEIGH_BEHIND)
+            stop, instead = len(base) - behind, row[same:len(row) - behind]
+            found = known["question", q] = (("weigh", tuple(base[:stop]), same, tuple(instead)),
+                                            base, same, stop, instead)
+        return found
+
+    _JUDGE_AT_ONCE = 512    # tokens in one pass of the judge: each is held against all of them,
+    _JUDGE_AHEAD = 128      # and in a pause no more than this, or the key would wait for it.
+    _JUDGE_MS = (10.0, 14.0)    # what a pass takes on an M5, and every 64 tokens of it
+    _judge_pace = 1.0       # so many times as long it takes here
+
+    def judge(self, asked: list, known: dict, too: list = ()) -> bool:
+        """Answer weigh()'s questions, [(text, (start, end, other)), ...], into `known`. A few in
+        every pass if it runs ahead of the key; and if somebody waits (_AHEAD.seconds), only the
+        first ones, as many as there is time for. `too`: those that cost nothing, because the
+        pass has room for them. Has it answered any?"""
+        learned = False
+        while asked := [q for q in asked if self._question(q, known)[0] not in known]:
+            seconds = getattr(_AHEAD, "seconds", None)
+            most = self._JUDGE_AT_ONCE
+            if getattr(_AHEAD, "wanted", None) is not None:
+                most = self._JUDGE_AHEAD
+            while seconds is not None and most and self._judge_ms(most) > seconds * 1000:
+                most -= 64
+            part, read, size = {}, {}, 0                 # read: {text: so far into it}
+
+            def takes(q, most) -> None:
+                nonlocal size
+                key, _base, same, stop, instead = self._question(q, known)
+                if key in part or key in known:
+                    return
+                upto = max(read.get(q[0], 0), same, stop - 1)
+                more = upto - read.get(q[0], 0) + len(instead) - 1
+                if size + more <= most or not part and seconds is None:
+                    size, read[q[0]], part[key] = size + more, upto, q
+            for q in asked:
+                takes(q, most)
+            if not part:
+                break
+            for q in too:
+                takes(q, -(-size // 64) * 64)
+            _stop_if_unwanted()
+            began = time.perf_counter()
+            known.update(zip(part, self._gains([(q[0], q[1], *self._question(q, known)[1:])
+                                                for q in part.values()], read)))
+            took = time.perf_counter() - began
+            # (No more than 3 at once: it may have waited for memory that was on the SSD.)
+            times = took * 1000 * self._judge_pace / self._judge_ms(size)
+            self._judge_pace += 0.3 * (min(3.0, times) - self._judge_pace)
+            if seconds is not None:
+                _AHEAD.seconds = seconds - took
+            learned = True
+        return learned
+
+    def _judge_ms(self, tokens: int) -> float:
+        """How long a pass of the judge over so many tokens will take."""
+        fixed, block = self._JUDGE_MS
+        return (fixed + block * -(-tokens // 64)) * self._judge_pace
+
+    def _gains(self, part: list, read: dict) -> "list[float]":
+        """What judge() has to work out: [(text, place, its tokens, same, stop, other tokens)],
+        and how far each text is read. Each text stands in the row once, and behind it for every
+        other word only what is different from there on (_read_branches)."""
+        import mlx.core as mx
+        _use_this_threads_mlx_stream()
+        rows, start, size = [], {}, 0        # rows: [(tokens, number of the row it goes on from, where)]
+        for text, base in {p[0]: p[2] for p in part}.items():
+            start[text] = (len(rows), size)
+            rows.append((base[:read[text]], None, 0))
+            size += read[text]
+        looks = []                           # for each question: [(place in the row, next token)], twice
+        for text, _place, base, same, stop, other in part:
+            row, first = start[text]
+            rows.append((other[:-1], row, same))
+            looks.append(([(first + same - 1 if not k else size + k - 1, t)
+                           for k, t in enumerate(other)],
+                          [(first + k - 1, base[k]) for k in range(same, stop)]))
+            size += len(rows[-1][0])
+        hidden = self._read_branches(rows)
+        head = getattr(self.model, "lm_head", None) or self.model.model.embed_tokens.as_linear
+        after: "dict[int, dict]" = {}        # {place: {token: how sure it is of it}}
+        for i, t in (look for both in looks for one in both for look in one):
+            after.setdefault(i, {})[t] = 0.0
+        places, sure = sorted(after), []
+        for n in range(0, len(places), 64):          # the vocabulary is long: 40 MB at a time
+            out = head(hidden[mx.array(places[n:n + 64])]).astype(mx.float32)
+            which = [(k, t) for k, i in enumerate(places[n:n + 64]) for t in after[i]]
+            # One word it would never have expected ("In the room were Hannah and Raj") must not
+            # outweigh a whole sentence.
+            sure.append(mx.maximum(out[mx.array([k for k, _t in which]), mx.array([t for _k, t in which])]
+                                   - mx.logsumexp(out, axis=1)[mx.array([k for k, _t in which])], -14.0))
+        said = iter(mx.concatenate(sure).tolist()) if sure else iter(())
+        for i in places:
+            after[i] = {t: next(said) for t in after[i]}
+        return [sum(after[i][t] for i, t in new) - sum(after[i][t] for i, t in old)
+                for new, old in looks]
+
+    def _read_branches(self, rows: list):
+        """What the model makes of each token of several texts, all in one row. The GPU works on 64
+        tokens of ONE row together: five short texts below one another take it nearly twice as
+        long as behind one another. So they stand in one row, and none sees the others, but for
+        one: (tokens, n, k) goes on behind the first k tokens of row n, as if they stood in front
+        of it. With twelve words that "store" may have been, that is a quarter of the reading."""
+        import mlx.core as mx
+        lm = self.model.model
+        attention = getattr((getattr(lm, "layers", None) or [None])[0], "self_attn", None)
+        if (type(attention).__module__ != "mlx_lm.models.qwen2"
+                or type(attention.rope).__name__ != "RoPE"):
+            # A model that is built differently: every text by itself, and from its beginning.
+            whole = [(row if n is None else rows[n][0][:k] + row, k) for row, n, k in rows if row]
+            return mx.concatenate([lm(mx.array([row]))[0][k:] for row, k in whole])
+        row_of = np.repeat(np.arange(len(rows)), [len(row) for row, _n, _k in rows])
+        at = np.concatenate([k + np.arange(len(row)) for row, _n, k in rows]).astype(np.int32)
+        front = np.array([-1 if n is None else n for _row, n, _k in rows])[row_of]
+        upto = np.array([k for _row, _n, k in rows])[row_of]
+        mask = mx.array((row_of[:, None] == row_of) & (at[:, None] >= at)
+                        | (front[:, None] == row_of) & (at < upto[:, None]))
+        x = lm.embed_tokens(mx.array([t for row, _n, _k in rows for t in row])[None])
+        size, where, rope = len(at), mx.array(at), attention.rope
+
+        def placed(v):                       # (each token by itself: it says where it stands)
+            v = v[0].transpose(1, 0, 2)[:, :, None]
+            v = mx.fast.rope(v, rope.dims, traditional=rope.traditional, base=rope.base,
+                             scale=rope.scale, offset=where)
+            return v[:, :, 0].transpose(1, 0, 2)[None]
+        for layer in lm.layers:
+            a, y = layer.self_attn, layer.input_layernorm(x)
+            q, k, v = (project(y).reshape(1, size, heads, -1).transpose(0, 2, 1, 3)
+                       for project, heads in ((a.q_proj, a.n_heads), (a.k_proj, a.n_kv_heads),
+                                              (a.v_proj, a.n_kv_heads)))
+            y = mx.fast.scaled_dot_product_attention(placed(q), placed(k), v, scale=a.scale, mask=mask)
+            x = x + a.o_proj(y.transpose(0, 2, 1, 3).reshape(1, size, -1))
+            x = x + layer.mlp(layer.post_attention_layernorm(x))
+        return lm.norm(x)[0]
 
     takes_draft = True      # generate_chat(draft=...); see local_repair
     answers = None          # {question: answer} while a dictation is worked on ahead
@@ -6935,7 +9829,12 @@ class _LocalRepairer:
         Only what may be a repair is followed, until the model is back on your text; if it
         turns out not to be one, your words go on from there. Every repair costs a pass, even
         a comma, because the rest depends on it: "Yes your right" needs the comma AND
-        "you're". Only not the comma in front of an "and". `known`: as in _light_merge."""
+        "you're". Only not the comma in front of an "and". `known`: as in _light_merge.
+
+        But most repairs can be told in advance: the model wanted them further on in the same
+        pass, or when it was asked about the beginning of this text while you were still talking.
+        So these stand in what it is shown (`later`), and if it wants them there, too, one pass
+        is enough for all of them. If not, they are taken out again."""
         tok, cache, trim = self.tokenizer, self._cache, self._cache_mod.trim_prompt_cache
         texts = self.__dict__.setdefault("_token_texts", {})
 
@@ -6952,19 +9851,54 @@ class _LocalRepairer:
         edit = None                          # an edit being followed: (where, its tokens,
                                              # where your text should go on behind it)
         marked = None                        # the token that was given a mark in front of it
+        # {six tokens of yours: {the one it wanted in front of the fourth: how many of yours it
+        # took the place of, or None if yours stayed}}
+        so_far = {} if self.answers is None else self.answers.setdefault("repairs", {})
+
+        def place(p):
+            return (*source[max(0, p - 3):p], None, *source[p:p + 3])
+
+        def note(p, want, n):
+            so_far.setdefault(place(p), {})[want] = n
+
+        def choose(p, want):
+            again = next((j for j in range(p, min(p + 9, len(source))) if source[j] == want), None)
+            on = (None if again == p or want in tok.eos_token_ids
+                  or so_far.get(place(p), {}).get(want, 0) is None
+                  else proof.choose(p, says(want), again))
+            # One mark in front of a word, not another, or this would never end.
+            return None if on == p == marked else on
+
+        later = {p: (want, p + n) for p in range(len(source) - 1)     # {where: (token, where your
+                 for want, n in so_far.get(place(p), {}).items()      # text goes on behind it)}
+                 if n is not None and p + n < len(source)      # (this text may end sooner)
+                 and proof.is_repair(p, says(want), p + n)}
+
+        def shown(start, stop):              # [(token, where in your text, is it a repair?)]
+            row, i = [], start
+            while i < min(stop, len(source)) or row and row[-1][2]:     # (never ends with one)
+                if i in later:
+                    row.append((later[i][0], i, True))
+                    if later[i][1] > i:      # in place of some of yours; a mark is put in front
+                        i = later[i][1]
+                        continue
+                row.append((source[i], i, False))
+                i += 1
+            return row
+
         while at < len(source):
             _stop_if_unwanted()
             if edit is None:
-                rest = source[at:]
+                rest = shown(at, len(source))
             else:
                 where, new, on = edit
-                rest = source[on:on + (self._DRAFT_TOKENS if len(new) == 1 else 24)]
-            wants = self._next_tokens([*unread, *rest[:-1]], len(rest))
+                rest = shown(on, on + (self._DRAFT_TOKENS if len(new) == 1 else 24))
+            wants = self._next_tokens([*unread, *(t for t, _p, _r in rest[:-1])], len(rest))
             if edit is not None:
                 written, more = "".join(map(says, new)), says(wants[0])
                 good = proof.is_repair(where, written, on) and proof.fits(written, more, on)
                 # Your next word may need a repair, too ("its to cold"): the loop below sees it.
-                if wants[0] != rest[0] and not (good and (more[:1].isspace() or not _letters(more))):
+                if wants[0] != rest[0][0] and not (good and (more[:1].isspace() or not _letters(more))):
                     trim(cache, len(rest) - 1)       # it isn't where it was expected; nearby?
                     wants, first = [], wants[0]
                     on = next((j for j in range(where, min(where + 9, len(source)))
@@ -6973,9 +9907,12 @@ class _LocalRepairer:
                             and proof.may_grow(where, written + more)):
                         edit = (where, [*new, first], proof.next_begin(where))
                         unread = [first]
+                        later.pop(edit[2], None)
                         continue
                     good = on is not None and proof.is_repair(where, written, on)
                 edit = None
+                if len(new) == 1 or not good:
+                    note(where, new[0], on - where if good else None)
                 if not good:
                     trim(cache, len(new) + max(0, len(wants) - 1))
                     new, on, wants = [], where, []
@@ -6985,22 +9922,38 @@ class _LocalRepairer:
                     out.append(source[on])
                     at, unread = on + 1, [source[on]]
                     continue
-            for p, want in enumerate(wants, at):
-                again = next((j for j in range(p, min(p + 9, len(source))) if source[j] == want), None)
-                on = (None if again == p or want in tok.eos_token_ids
-                      else proof.choose(p, says(want), again))
-                if on == p == marked:        # one mark in front of a word, not another, or
-                    on = None                # this would never end
+            for j, (want, (token, p, repair)) in enumerate(zip(wants, rest)):
+                if repair:
+                    (behind, on, _r), more = rest[j + 1], says(wants[j + 1])
+                    if want == token and proof.fits(says(token), more, on) and (
+                            wants[j + 1] == behind or more[:1].isspace() or not _letters(more)):
+                        out.append(token)
+                        note(p, token, on - p)
+                        marked = on if on == p else None
+                        continue
+                    so_far.get(place(p), {}).pop(token, None)
+                    later.clear()            # not here: one at a time again
+                    trim(cache, len(rest) - j)
+                    at, unread = p, [rest[j - 1][0] if j else unread[-1]]
+                    break
+                on = choose(p, want)
                 if on == p and says(want) == "," and proof.is_link(p):
+                    if says(source[p]).strip()[:1].isupper():       # "great And it was"
+                        want = tok.encode(".", add_special_tokens=False)[0]
                     out += [want, source[p]]
                     continue                 # nothing else depends on it: it costs no pass
                 if on is not None:
-                    trim(cache, len(rest) - 1 - (p - at))
+                    trim(cache, len(rest) - 1 - j)
                     edit, unread = (p, [want], on), [want]
+                    later = {}
+                    for want, (token, p, _r) in zip(wants[j + 1:], rest[j + 1:]):
+                        if p > on and (to := choose(p, want)) is not None and proof.is_repair(
+                                p, says(want), to) and not (says(want) == "," and proof.is_link(p)):
+                            later[p], on = (want, to), to
                     break
                 out.append(source[p])
             else:
-                at, unread = at + len(rest), rest[-1:]
+                at, unread = rest[-1][1] + 1, [rest[-1][0]]
         return tok.decode([t for t in out if t not in tok.eos_token_ids])
 
     def _next_tokens(self, tokens: list[int], n: int) -> list[int]:
@@ -7384,6 +10337,15 @@ def _light_name_like(toks: list, k: int) -> bool:
     return not (prev == "\n" or prev.rstrip().endswith((".", "?", "!")))
 
 
+# "A long long day", "a big big problem", "I'm so so tired", "Now now, don't be sad": said twice on
+# purpose. The model drops one of them. ("I want want to", "the store store" are slips.)
+_MEANT_TWICE = frozenset("""
+    very really so too much many way super no yes well there here okay ok now my long big bad good real old new
+    far high low deep wide small little tiny huge great hard fast slow early late hot cold dark nice pretty close
+    tight dear sad happy loud thick thin tall short strong heavy light bright clear clean easy quick rich poor
+""".split())
+
+
 def _light_is_repeat(cores: list, i1: int, i2: int, toks: "list | None" = None) -> bool:
     """Is cores[i1:i2] a stutter: a filler, or a repeat of the words beside it?
     Never a number ("4 4 7 1") or a name ("Bora Bora") when `toks` says so."""
@@ -7399,11 +10361,73 @@ def _light_is_repeat(cores: list, i1: int, i2: int, toks: "list | None" = None) 
         twin = range(i2, i2 + n)
     else:
         return False
+    if n == 1 and run[0] in _MEANT_TWICE:
+        return False
     if toks is not None:
         for k in list(range(i1, i2)) + list(twin):
             if any(c.isdigit() for c in toks[k]) or _light_name_like(toks, k):
                 return False
     return True
+
+
+# "Can you edit this in cap cut?" came back as "CAN YOU EDIT THIS IN Cap cut?", "Make it bold."
+# between stars: the model does what it reads. Its words were refused before; now its letters are,
+# too. What it may give a word is a capital where a sentence starts, the capitals of a name or
+# of letters that stand for something ("asap" -> "ASAP"), and no signs nobody types into a text.
+_MARKUP = frozenset("*_#`~<>[]{}|\\")
+_LETTERS_AND_WORDS = frozenset("us it led pin ram sat act who ai pr hr er or cad aids ok gps am pm id".split())
+_QUOTES_RE = re.compile("[\"“”]")
+_ABOUT_CAPITALS_RE = re.compile(r"\b(?:caps?|capital\w*|upper ?-?case|lower ?-?case|letters?)\b", re.IGNORECASE)
+
+
+def _is_plain_word(low: str) -> bool:
+    return low in _STYLE_STOPWORDS or low in _COMMON_WORDS or _is_ordinary_english(low)
+
+
+def _your_letters(res: list) -> None:
+    """Put back the capitals of the words you said where the model shouts ("MAKE THE TITLE"),
+    writes a sentence like a headline ("Make The Title Bigger") or takes a name its capital.
+    `res`: [text, the model's?, the token you said] for each token."""
+    start = 0
+    for end in range(len(res)):
+        if end + 1 < len(res) and not re.search(r"[.?!\n]\W*$", res[end][0]):
+            continue
+        shouted, maybe, titled, named, back, small = [], [], [], [], [], 0
+        for p in range(start, end + 1):
+            if res[p][2] is None:
+                continue
+            a, b = _light_parts(res[p][2])[1], _light_parts(res[p][0])[1]
+            low = a.lower()
+            if p > start and b.islower() and len(b) > 2 and b not in _STYLE_STOPWORDS:
+                small += 1                   # a word of its own that a headline would give a capital
+            if a == b or low != b.lower() or not low.isalpha():
+                continue
+            if len(b) > 1 and b.isupper():
+                (shouted if len(low) > 6 or _is_plain_word(low) and low not in _LETTERS_AND_WORDS else maybe).append(p)
+            elif a[0].islower() and b[0].isupper() and p > start and b[1:] == a[1:]:
+                if low in _STYLE_STOPWORDS or _is_plain_word(low):
+                    (titled if low in _STYLE_STOPWORDS or low not in _english_proper_nouns() else named).append(p)
+            elif a[0].isupper() and b.islower() and p > start and (
+                    not _is_plain_word(low) or low in _english_proper_nouns()):
+                back.append(p)               # "Write to John in lowercase." -> "john"
+        if len(shouted) > 1 or shouted and _ABOUT_CAPITALS_RE.search(" ".join(t[0] for t in res)):
+            back += shouted + maybe              # alone and out of the blue it is a name: "a SWAT team"
+        # "Call the Red Cross" is a name. A headline gives "The" and "It" a capital as well.
+        if len(titled) > 1 and not small and (len(titled) > 3 or any(
+                _light_parts(res[p][2])[1] in _STYLE_STOPWORDS for p in titled)):
+            back += titled + named
+        for p in back:
+            lead, _body, trail = _light_parts(res[p][0])
+            res[p][0] = lead + _light_parts(res[p][2])[1] + trail
+        start = end + 1
+
+
+def _without_quotes_around(src: str, merged: str) -> str:
+    """The model's quotation marks around a whole sentence ("Put the title in quotes.") go."""
+    if _QUOTES_RE.search(src) or not _QUOTES_RE.search(merged):
+        return merged
+    return re.sub(r'(^|(?<=[.?!\n])\s+)["“]([^"“”\n]*?)(?:(?P<end>[.?!])["”]|["”](?P<mark>[.?!]?))(?=\s|$)',
+                  lambda m: m[1] + m[2] + (m["end"] or m["mark"] or ""), merged)
 
 
 def _light_keep_marks(s_tok: str, o_tok: str, accents=False) -> str:
@@ -7420,6 +10444,9 @@ def _light_keep_marks(s_tok: str, o_tok: str, accents=False) -> str:
         o_body = (o_body if o_body[0].lower() == s_body[0].lower() else s_body)[0] + s_body[1:]
     if "?" in s_trail and "?" not in o_trail:
         o_trail = s_trail
+    if _MARKUP & set(o_lead + o_trail):
+        o_lead = "".join(c for c in o_lead if c not in _MARKUP or c in s_lead)
+        o_trail = "".join(c for c in o_trail if c not in _MARKUP or c in s_trail)
     if any(c.isdigit() for c in s_body):
         quotes = "'\"‘’“”"
         # "4" -> "4'" is a mark the model invented, not punctuation you need.
@@ -7584,7 +10611,13 @@ def _light_merge(src: str, out: str, known=None, accents=False) -> str:
             s_body = _light_parts(right[2])[1]
             if s_body[:1].isupper() and body[:1].lower() == s_body[0].lower():
                 right[0] = lead + s_body[0] + body[1:] + trail
+    if not accents:                          # English; German nouns have a capital
+        _your_letters(res)
     merged = _light_join([t for t, _m, _s in res])
+    if not accents:
+        merged = _without_quotes_around(src, merged)
+    if src.lstrip()[:1].isupper() and merged[:1].islower() and _may_capitalize(merged, 0):
+        merged = merged[0].upper() + merged[1:]      # "Are are you coming" without its first word
     merged = _preserve_source_terminal_punctuation(src, merged)
     # The word rules above already refuse these; this is the backstop.
     return merged if _facts_ok(src, merged, known or ())[0] else src
@@ -7661,6 +10694,8 @@ class _Proof:
         if not have or not new or "?" in have or "\n" in have + new:
             return None
         a, b, starts = _letters(new), _letters(have), self.word[p] == p
+        if not a and have.startswith(new):
+            return None                      # it is there: "." and "m" are your ".m" ("9 a.m.")
         if not a:                            # a mark (but no comma in front of a dash)
             if p and (new in (".", "?", "!", "'", "\u2019") or new == "," and starts and b):
                 return p if b else p + 1
@@ -7681,16 +10716,18 @@ class _Proof:
         if again is not None and starts:     # it leaves out what stands between: a stutter?
             run, n = self._between(p, again), again - p
             if run in (self._between(p - n, p), self._between(again, again + n)) \
-                    or said in _LIGHT_FILLERS:
+                    and run not in _MEANT_TWICE or said in _LIGHT_FILLERS:
                 return again + 1
         return None
 
     def may_grow(self, p: int, new: str) -> bool:
         """The model went on to write `new` at token p. Can it still become a repair?"""
         said, typed, after = self._around(p)
+        begin = typed + _letters(new)
         if " " in new.strip():               # more than a word: only yours, spaced otherwise
-            return (said + after).startswith(typed + _letters(new))
-        return _may_become(said, typed + _letters(new), after, self.known)
+            return (said + after).startswith(begin)
+        # ("x rate limit" -> "X-Rate-Limit-Remaining": every piece of it would be one more pass)
+        return len(begin) <= len(said + after) + 3 and _may_become(said, begin, after, self.known)
 
     def is_link(self, p: int) -> bool:
         """Is the word at p one that joins two parts of a sentence?"""
@@ -7750,6 +10787,688 @@ def _in_pieces(text: str) -> "list[str]":
     return pieces if " ".join(pieces) == text else [text]
 
 
+# --- marks that were only a pause -------------------------------------------------------
+# The engine sets its marks by ear. A pause in the middle of a sentence is a period to it ("the
+# bench under the maple. So there's somewhere to sit"), and two sentences in one breath get a comma.
+# Whole sentences tell which it was, so the judge is asked (_LocalRepairer.weigh), and a mark
+# changes only if the text gets clearly likelier. No word does.
+
+# Words that mostly go on with the sentence in front of them. (40 everyday sentences cut there gained
+# 5.2 to 21 without the period. Between 3 and 4 it was often two sentences: "... in it. And for the ...")
+_GOES_ON = frozenset("""
+    and but or so because which who whose than since when while before after until unless although
+    though if that to for with without of in on at from by about as like instead including starting
+    mostly especially whether is was
+""".split())
+_JOIN_GAIN = 4.0
+_HALF_A_SENTENCE_RE = re.compile(        # "After we finish the kitchen. We can start on the bathroom."
+    r"(?:(?:and|but|so) )?(?:if|when|whenever|while|after|before|although|though|because|since|unless|once|"
+    r"until|as soon as|every time)\b(?![^,]*,)", re.IGNORECASE)
+_LEADS_IN_RE = re.compile(               # "In the morning, I go for a run": that comma is right
+    _HALF_A_SENTENCE_RE.pattern + r"|(?:in|on|at|for|from|with|by|as|to|during|without|like)\b(?!(?:\W+\w+){7})",
+    re.IGNORECASE)
+# And the other way round, a comma between two sentences: "It fell asleep, please don't ring".
+_NEW_SENTENCE = frozenset("""
+    i im ive ill id you youre youve youll he hes she shes it its we were weve well they theyre theyve
+    theyll there theres this that thats these those the my your his her our their lets please can could
+    would will do dont did wont what where how why everyone everybody everything nobody nothing no see
+""".split())
+_NAME_DOES_RE = re.compile(r"(?:['’]s)? (?:is|are|was|were|has|had|will|can|wants|needs|said|says|just)\b")
+_SPLIT_GAIN = 2.0
+_NO_COMMA_GAIN = 5.0         # "I think we should, wait until the numbers are in" gains 11.5
+_SAID_MARK_RE = re.compile(r"\b(?:period|full stop|comma|dash|hyphen|(?:semi)?colon|question mark|"
+                           r"exclamation (?:mark|point))\b", re.IGNORECASE)     # your own marks stay
+
+
+def _in_small(word: str) -> str:
+    """`word` as it looks inside a sentence: "I", names and "GitHub" keep their capitals."""
+    low = word.lower()
+    start = re.split(r"n?['’]", low)[0]                  # "we're", "don't"
+    return low if word[1:] == low[1:] and not re.match(r"I(?!\w)", word) and (
+        start in _STYLE_STOPWORDS or low in _GOES_ON or _light_core(word) in _NEW_SENTENCE
+        or _is_ordinary_english(low) and low not in _english_proper_nouns()) else word
+
+
+def _doubtful_marks(said: str, text: str) -> "dict[tuple[int, int], list]":
+    """Where a mark in `text` may be wrong: {(start, end): [(what could stand there, gain it
+    needs)]}. `said` is the text before the tidying model saw it."""
+    places = {}
+    for m in re.finditer(r"(?<=[\w%)’'\"])\.[ \t]+([A-Z][\w'’]*)(?=[ \t]+\S)", text):
+        front = re.split(r"[.?!:]\s+|\n", text[:m.start()])[-1]
+        word = _in_small(m[1])
+        if (_ABBREVIATION_RE.search(front + ".") or len(front.split()) > 40
+                or re.fullmatch(r"\W*(?:\d{1,2}|[A-H])", front)):       # "2. Because we said so"
+            continue
+        behind = text[m.end(1):]
+        if word in ("and", "or", "but", "so"):
+            if _to_do(re.sub(r"\s*(?:please )?", "", behind, count=1)) and not _to_do(front):
+                continue                     # "She'll be back on Thursday. And ask them to send ...": that is for you
+        elif word in _GOES_ON - {"which", "who", "whose", "than"} and re.match(
+                r"(?:[ \t]+[^\s,;:.?!]+){1,7},[ \t]", behind):
+            continue                         # "The office is closed. On Friday, we're open until six."
+        if word in _GOES_ON:
+            places[m.span()] = [(f", {word}", _JOIN_GAIN), (f" {word}", _JOIN_GAIN)]
+        elif _HALF_A_SENTENCE_RE.match(front):
+            places[m.span()] = [(f", {word}", _JOIN_GAIN)]
+    for m in re.finditer(r",[ \t]+([^\W\d_][\w'’]*)(?=(?:[ \t]+[^\s,;:.?!]+){2})", text):
+        front = re.split(r"[.?!,;:]\s+|\n", text[:m.start()])[-1]
+        if len(front.split()) > 2 and not _LEADS_IN_RE.match(front) and (
+                _light_core(m[1]) in _NEW_SENTENCE
+                or m[1][0].isupper() and _NAME_DOES_RE.match(text, m.end())):
+            places[m.span()] = [(". " + _capitalized(m[1]), _SPLIT_GAIN)]
+            if " ".join(text[m.start(1):].lower().split()[:2]) not in front.lower():
+                places[m.span()].append((" " + m[1], _NO_COMMA_GAIN))        # not "that one, that one over there"
+    # Now and then the engine writes a dash for a period: "both jerseys - Parking fills up fast".
+    for m in re.finditer(r"(?<=\w)[ \t]+-[ \t]+([^\W\d_][\w'’]*)", text):
+        places[m.span()] = [(", " + m[1], _SPLIT_GAIN)] + (
+            [(". " + _capitalized(m[1]), _SPLIT_GAIN)] if m[1].lower() not in _GOES_ON else [])
+    # A comma of the tidying model's own: "find out where the session is, checked, and tell me".
+    if text.count(",") > said.count(","):
+        from difflib import SequenceMatcher
+        yours, words, seen = said.split(), list(re.finditer(r"\S+", text)), {a for a, _b in places}
+        for i, j, n in SequenceMatcher(None, [_light_core(w) for w in yours], [
+                _light_core(w.group()) for w in words], autojunk=False).get_matching_blocks():
+            for a, w, after in zip(yours[i:i + n], words[j:j + n], words[j + 1:j + n + 1]):
+                if (w.group()[-1] == "," and a[-1:].isalnum() and w.end() - 1 not in seen
+                        and _light_core(after.group()) not in _LINKS
+                        and "\n" not in text[w.end():after.start()]):
+                    places[(w.end() - 1, after.end())] = [(text[w.end():after.end()], _NO_COMMA_GAIN)]
+    return places
+
+
+def _settle_marks(said: str, text: str, weigh) -> str:
+    """`text`, English, with the marks that whole sentences want. Each question is asked by itself,
+    because weigh() remembers the answers: those about sentences that were finished while you
+    talked on are there when you let go of the key."""
+    asks: "dict[tuple[int, int], list]" = {}
+    for (start, end), options in _doubtful_marks(said, text).items():
+        line = text.rfind("\n", 0, start) + 1
+        ends = [line, *(m.end() + line for m in re.finditer(r"[.?!]+[\"'”’)]*\s+", text[line:start]))]
+        close = re.compile(r"[.?!]+(?=\s|$)|(?=\n)").search(text, end)
+        asks.setdefault((ends[-2] if len(ends) > 1 else line, close.end() if close else len(text)),
+                        []).extend((start, end, other, need) for other, need in options)
+    best: "dict[tuple[int, int], tuple[float, str]]" = {}
+    for (lo, hi), options in sorted(asks.items()):       # those that are known come first
+        gains = weigh([(text[lo:hi], [(a - lo, b - lo, other) for a, b, other, _need in options])])[0]
+        for (a, b, other, need), gain in zip(options, gains):
+            if gain > max(need, best.get((a, b), (need, ""))[0]):
+                best[(a, b)] = (gain, other)
+    for (a, b), (_gain, other) in sorted(best.items(), reverse=True):
+        text = text[:a] + other + text[b:]
+    return text
+
+
+def _with_settled_marks(said: str, text: str, cfg: dict, gpu_lock=None) -> str:
+    """_settle_marks with the loaded model, where it applies; `text` as it is on any trouble."""
+    rep = _LOCAL_REPAIRER
+    if cfg.get("own_marks") or cfg.get("unsure") or not _is_english(cfg) or not hasattr(rep, "weigh"):
+        return text
+    try:
+        with gpu_lock if gpu_lock is not None else contextlib.nullcontext():
+            return _settle_marks(said, text, rep.weigh)
+    except Exception as e:  # noqa: BLE001  a second opinion only
+        print(f"[flow] couldn't look at the marks again ({_what(e)}).", flush=True)
+        return text
+
+
+# Words that sound the same, or nearly ("latter", "ladder"). The speech model writes one of
+# them, and only the sentence tells whether it is the right one: "the new higher orientation",
+# "review my dock today". A group works in every direction, "a -> b" only in this one: nobody
+# means "pleas" where it wrote "please". Left out: what _LIGHT_SWAPS already looks after
+# ("their", "your", "too"), and the most frequent words, or every dictation would be weighed.
+_SOUND_ALIKES_TEXT = """
+hire higher|role roll|roles rolls|ad add|ads adds|break brake|breaks brakes|board bored|doc dock|
+docs docks|pull pool|pulls pools|pulled pooled|piece peace|plain plane|plains planes|mail male|
+mails males|steal steel|sight site cite|sights sites cites|cell sell|cells sells|die dye|
+flour flower|heal heel|heals heels|loan lone|pole poll|poles polls|pour poor|
+pray prey|principal principle|principals principles|profit prophet|profits prophets|rays raise|
+root route|roots routes|sole soul|stair stare|stairs stares|stake steak|stakes steaks|
+stationary stationery|suite sweet|tail tale|tails tales|throne thrown|tide tied|toe tow|toes tows|
+waist waste|warn worn|aloud allowed|altar alter|ascent assent|bail bale|band banned|bare bear|
+basis bases|beach beech|beat beet|beats beets|berry bury|berth birth|bold bowled|boulder bolder|
+bruise brews|cereal serial|chord cord|chords cords|complement compliment|complements compliments|
+complementary complimentary|core corps|council -> counsel|councilor -> counselor|crews cruise|
+dessert desert|desserts deserts|device devise|devices devises|dual duel|fax facts|feat feet|
+fir fur|flair flare|flew flu|foul fowl|formally formerly|jeans genes|groan grown|guest guessed|
+guise guys|hail hale|heroin heroine|horse hoarse|idle idol|elicit illicit|insight incite|
+insights incites|intense intents|leak leek|leaks leeks|lesson lessen|manner manor|martial marshal|
+metal medal|metals medals|muscle mussel|muscles mussels|naval navel|overdue overdo|packed pact|
+pale pail|pain pane|pains panes|pause paws|peak peek|pedal petal|pedals petals|peer pier|
+personal personnel|presence presents|residence residents|wrap rap|wrapped rapped|sheer shear|
+soar sore|stayed staid|style stile|taught taut|tear tier|tears tiers|tense tents|tract tracked|
+troop troupe|vice vise|wave waive|waves waives|wine whine|yolk yoke|accept except|access excess|
+adapt adopt|adapted adopted|advice advise|affect effect|affects effects|affected effected|
+cache cash|caching cashing|sink -> sync|sinks -> syncs|sinking -> syncing|queue cue|queues cues|
+kernel colonel|bite byte|bites bytes|rose rows|coding coating|title tidal|aisle isle|air heir|
+aunt ant|aunts ants|bread bred|browse brows|chilly chili|clause claws|creek creak|dough doe|
+hose hoes|lapse laps|praise prays|quartz quarts|rapper wrapper|rappers wrappers|rack wrack|
+rumor roomer|sensor censor|sensors censors|surf serf|vile vial|toad towed|trust trussed|
+paste paced|sword soared|moose mousse|plate plait|pride pried|tray trey|instance instants|
+attendance attendants|assistance assistants|dependence dependents|correspondence correspondents|
+prince prints|mints mince|latter ladder|diary dairy|casual causal|conscience conscious|
+decent descent|moral morale|quiet quite -> quiet quite|lose loose|fair fare|pear -> pair peer|
+pears -> pairs peers|weak -> week|fined -> find|mourning -> morning|
+threw -> through|weigh -> way|weighs -> ways|costumer -> customer|red -> read|knight -> night|
+knights -> nights|weight -> wait|weights -> waits|weather -> whether|vary -> very|passed -> past|
+mite -> might|scene -> seen|currant -> current|tolled -> told|herd -> heard|scent cent -> sent|
+blew -> blue|clothes -> close|forth -> fourth|coarse -> course|reign rein -> rain|rote -> wrote|
+collage -> college|capitol -> capital|mowed -> mode|mist -> missed|meat -> meet|meats -> meets|
+bass -> base|seam -> seem|seams -> seems|mined -> mind|sauce -> source|miner -> minor|
+miners -> minors|foreword -> forward|gait -> gate|haul -> hall|sail -> sale|sails -> sales|
+vein vain -> vein vain|whale wail -> whale wail|wore -> war|wood -> would|maid -> made|hymn -> him|
+hare -> hair|grate -> great|pleas -> please|sum -> some|daze -> days|mane -> main|tern -> turn|
+sew sow -> so|knot -> not|bee -> be|wring -> ring|won -> one|witch -> which|hole -> whole|
+incidence -> incidents|faze -> phase|cheep -> cheap|shudder -> shutter|pudding -> putting|
+wading -> waiting|madder -> matter|strait -> straight|reel -> real|dying -> dyeing|
+tax tacks -> tax tacks|rude rued -> rude|curser -> cursor|cloud clawed clod -> Claude|jason -> JSON
+"""
+
+
+def _sound_alikes() -> "dict[str, list[str]]":
+    others: "dict[str, list[str]]" = {}
+    for group in _SOUND_ALIKES_TEXT.replace("\n", "").split("|"):
+        said, arrow, meant = group.partition("->")
+        for word in said.split():
+            others.setdefault(word, []).extend(
+                w for w in (meant if arrow else said).split() if w != word)
+    return {word: list(dict.fromkeys(ws)) for word, ws in others.items() if ws}
+
+
+_SOUND_ALIKES = _sound_alikes()
+# "My last get commit", "run get status": nobody says that but about Git.
+# "I was suppose to call", "we use to live there": nobody hears that "d". But "the knife we use
+# to cut it" is right as it is.
+_USED_TO = {"use": "used", "suppose": "supposed"}
+_TO_BE = frozenset("""
+    am is are was were be been being get gets got getting im hes shes its were theyre youre wasnt isnt
+    arent werent not
+""".split())
+_GIT_WORDS = frozenset("""
+    commit commits push pull status branch branches checkout rebase stash merge log diff clone
+    repo repos repository ignore history hook hooks tag tags blame bash config init submodule
+""".split())
+
+# What a sentence has to gain (_LocalRepairer.weigh) before a word is written another way.
+_ALIKE_GAIN = 3.5            # a word that sounds the same, found by looking for it
+# A short sentence likes the everyday word better than one of these: "The brake is broken" gains
+# 3.7 with "break", "Where is the brake?" 6.5. And the speech model writes them only where it is
+# sure: in 3.7 hours it never put one in the other's place. ("Give me a brake" gains 9.3.)
+_RARER_TWINS = frozenset(("brake", "brakes", "heir"))
+_RARER_GAIN = 7.0
+_SWAP_GAIN = 2.0             # one the model came up with by itself
+_ENDING_GAIN = 10.0          # another ending: the speech model hears those well. In 3.7 hours of
+                             # speech the tidying had put 10 right and 13 wrong ("a looser one"
+                             # -> "a loose one", "taco" -> "tacos"). The wrong ones gained up to
+                             # 9.3, "completely preliminary" -> "completed preliminary" 12.
+_SHORT_ENDING_GAIN = 7.0     # the same in a sentence of two words
+_AGREEMENT_GAIN = 6.0        # "is" -> "are", "have" -> "has": heard well, too, so this mends YOUR
+                             # grammar. It was wrong 2 times out of 2 there ("the pads is so good":
+                             # 5.4), and "if it was up to me" gains 4.3, "the team have" 4.2.
+_WEIGH_WORDS = 30            # at most so many words in front of the one in question
+
+_ONE_OF_THEM = frozenset("he she it everyone everybody nobody somebody someone anybody anyone".split())
+_SOME_OF_THEM = frozenset("i you we they".split())
+_MANY_OF_THEM = frozenset("""
+    two three four five six seven eight nine ten eleven twelve fifteen twenty thirty forty fifty
+    several many few these those both
+""".split())
+
+
+_FOR_ONE = dict(do="does", dont="doesnt", have="has", havent="hasnt", are="is", arent="isnt", go="goes")
+_FOR_SOME = dict({b: a for a, b in _FOR_ONE.items()}, was="were", wasnt="werent")
+# Sounds the speech model does mix up, unlike "is" and "are".
+_ALIKE_IN_A_HURRY = tuple(map(frozenset, (("a", "an"), ("this", "these"), ("that", "those"))))
+
+
+def _plain_slip(before: str, a: str, b: str) -> bool:
+    """`a` -> `b` behind the word `before`: "he want", "we needs", "three meeting", "he don't",
+    "they was". Nobody means it that way, so here the ending needn't gain as much. "I saw him
+    leave" is no such case, and "I suggest he go" loses by "goes"."""
+    if before in _ONE_OF_THEM and _FOR_ONE.get(a) == b or before in _SOME_OF_THEM \
+            and _FOR_SOME.get(a) == b and (before, a[:3]) != ("i", "was"):        # "if I was you"
+        return True
+    longer, shorter = b in _light_inflections(a), a in _light_inflections(b)
+    return (longer and not b.endswith("ing") and before in _ONE_OF_THEM
+            or shorter and a.endswith("s") and before in _SOME_OF_THEM
+            or longer and b.endswith("s") and (before in _MANY_OF_THEM or before.isdigit() and before != "1"))
+
+
+def _second_look(said: str, text: str, weigh) -> str:
+    """`text` is what the model made of `said`, in English. Look at its words once more, now
+    that whole sentences are there: take back a change that doesn't make its sentence clearly
+    better, and write a word that sounds the same as another the way its sentence needs it."""
+    better, doubts = _weighed(said, text, weigh)
+    if better == text or doubts < 2 and not re.search(r"[.?!][ \t]+[a-z]", text):
+        return better
+    # "Run git status and then get push": the first one makes the second one plain.
+    return _weighed(better, better, weigh)[0]
+
+
+def _weighed(said: str, text: str, weigh) -> "tuple[str, int]":
+    """One round of _second_look, and how many places it had to look at."""
+    words = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+    cores = [_light_core(text[a:b]) for a, b in words]
+    before = said.split()
+    places: "dict[tuple, list]" = {}             # (start, end): [(other word, gain it needs)]
+
+    def body(i) -> "tuple[int, int]":
+        lead, core, tail = _light_parts(text[words[i][0]:words[i][1]])
+        return words[i][0] + len(lead), words[i][1] - len(tail)
+
+    def used_gain(j) -> float:
+        """"The knife we use to cut it" is right; "I'm use to it" never is, and "I use to play
+        the piano" hardly ever, where the sentence begins."""
+        plain = cores[j] in ("suppose", "supposed") or j and (
+            cores[j - 1] in _TO_BE or j == 1 and cores[0] in _ONE_OF_THEM | _SOME_OF_THEM
+            or j > 1 and cores[j - 1] in _ONE_OF_THEM | _SOME_OF_THEM and text[words[j - 2][1] - 1] in ".?!")
+        return _SWAP_GAIN if plain else 6.0
+
+    changed = set()
+    old = [_light_core(t) for t in before]
+    if old != cores:
+        from difflib import SequenceMatcher
+        for op, i1, i2, j1, j2 in SequenceMatcher(None, old, cores, autojunk=False).get_opcodes():
+            if op != "replace" or i2 - i1 != j2 - j1:
+                continue
+            for i, j in zip(range(i1, i2), range(j1, j2)):
+                a, b = old[i], cores[j]
+                if a == b or not (a + b).isalpha():
+                    continue
+                # ("was" -> "were" is one of a few fixed pairs: "the results was late" is put right.)
+                short, long = sorted((a, b), key=len)
+                ending = (not _LIGHT_SWAPS.get(a, frozenset()) & _LIGHT_SWAPS.get(b, frozenset())
+                          and (b in _light_inflections(a) or a in _light_inflections(b)
+                               or len(short) > 2 and re.fullmatch(  # not "weigh" and "weight"
+                                   rf"{short}(?:{short[-1]}?(?:e?r|e?st|en|ing|ed)|ly|y|n|s|es|d)", long)))
+                grammar = (bool(_LIGHT_SWAPS.get(a, frozenset()) & _LIGHT_SWAPS.get(b, frozenset()))
+                           and _light_is_grammar(a, b) and {a, b} not in _ALIKE_IN_A_HURRY)
+                need = _ENDING_GAIN if ending else _AGREEMENT_GAIN if grammar else _SWAP_GAIN
+                if (ending or grammar) and j and _plain_slip(cores[j - 1], a, b):
+                    need = 0.0
+                elif _USED_TO.get(a) == b and cores[j + 1:j + 2] == ["to"]:
+                    need = used_gain(j)
+                was = _light_parts(before[i])[1]
+                start, end = body(j)
+                if text[start].isupper() and was[:1].islower():
+                    was = was[0].upper() + was[1:]
+                places[(start, end)] = [(was, -need)]
+                changed.add(j)
+    taught = None
+    for j, core in enumerate(cores):
+        others = _SOUND_ALIKES.get(core)
+        if core == "get" and j + 1 < len(cores) and cores[j + 1] in _GIT_WORDS:
+            others = ["git"]
+        elif (core == "know" and j and text[words[j][1] - 1] == ","
+              and text[words[j - 1][1] - 1] in ",.?!"):
+            others = ["no"]                                  # "the red one, know, the blue one"
+        elif (core == "of" and j and j + 1 < len(cores) and cores[j + 1] != "course"
+              and cores[j - 1].replace("nt", "") in ("should", "could", "would", "must", "might")):
+            others = ["have"]                                # "we should of asked"
+        elif core in _USED_TO and cores[j + 1:j + 2] == ["to"]:
+            others = [_USED_TO[core]]
+        if core in ("add", "adds") and (not j or cores[j - 1] not in _DETERMINERS):
+            continue                                         # a verb: "Add a table."
+        if not others or j in changed:
+            continue
+        if core in _SOUND_ALIKES and any(o in cores for o in others):
+            continue                                         # "Replace higher with hire."
+        start, end = body(j)
+        taught = _taught_spans(text) if taught is None else taught
+        if _overlaps(start, end, taught):
+            continue                                         # it has a spelling of yours
+        word = text[start:end]
+        opens = not j or text[words[j - 1][1] - 1] in ".?!:\n" or "\n" in text[words[j - 1][1]:start]
+        if word.lower() != core or word[1:] != word[1:].lower() or word[0].isupper() and not opens:
+            continue                                         # a name, or "PAIR"
+        need = (used_gain(j) if core in _USED_TO else _RARER_GAIN if core in _RARER_TWINS
+                else _ALIKE_GAIN)
+        places[(start, end)] = [(w[0].upper() + w[1:] if word[0].isupper() else w, need)
+                                for w in others]
+    # "On a Friday night. and I need a reply": the model wanted a new sentence, but the capital
+    # wasn't its to write. A new sentence, a comma, or nothing: whichever reads best.
+    for m in re.finditer(r"(?<=[\w%)’'\"])([.?!])[ \t]+([a-z][\w'’]*)", text):
+        front = text[:m.end(1)]
+        if _ABBREVIATION_RE.search(front):
+            continue
+        left = re.escape(re.search(r"\S+$", front[:-1]).group())
+        if re.search(rf"(?<!\S){left}[ \t]+{re.escape(m[2])}(?!\w)", said, re.IGNORECASE):
+            word = m[2]
+            for a, b in [at for at in places if at[0] < m.end(2) and at[1] > m.start(1)]:
+                del places[(a, b)]                           # the word itself: next round
+            places[(m.start(1), m.end(2))] = [
+                (f"{m[1]} {word[0].upper()}{word[1:]}", -math.inf), (f", {word}", -math.inf),
+                (f" {word}", -math.inf)]
+    if not places:
+        return text, 0
+
+    # Each sentence once, with all its places; a very long one in windows.
+    ask: "dict[tuple[int, int], list]" = {}
+    for start, end in sorted(places):
+        ends = [m.end() for m in re.finditer(r"[.?!]+[\"'”’)]*\s+|\n+", text[:start])]
+        # With the sentence in front of it: "The lawyer called. Counsel wants another week."
+        lo = ends[-2] if len(ends) > 1 else 0
+        m = re.compile(r"[.?!]+(?=\s|$)|(?=\n)").search(text, end)
+        hi = m.end() if m else len(text)
+        if len(text[ends[-1] if ends else 0:hi].split()) < 3:
+            was, need = places[(start, end)][0]
+            if need != -_ENDING_GAIN:
+                continue                                     # "Peace." says nothing
+            # Two words can't gain as much: "Try agains." -> "again" 9.8, "Almost die." -> "died" 2.
+            places[(start, end)] = [(was, -_SHORT_ENDING_GAIN)]
+        in_front = [a for a, _b in words if lo <= a < start]
+        if len(in_front) > _WEIGH_WORDS:
+            lo = in_front[-_WEIGH_WORDS]
+        ask.setdefault((lo, hi), []).append((start, end))
+    if not ask:
+        return text, 0
+    groups = [(lo, hi, [(a, b, other, need) for a, b in at for other, need in places[(a, b)]])
+              for (lo, hi), at in ask.items()]
+    gains = weigh([(text[lo:hi], [(a - lo, b - lo, other) for a, b, other, _n in opts])
+                   for lo, hi, opts in groups])
+    best: "dict[tuple[int, int], tuple[float, str]]" = {}
+    for (_lo, _hi, opts), got in zip(groups, gains):
+        for (a, b, other, need), gain in zip(opts, got):
+            if gain > need and gain > best.get((a, b), (-math.inf, ""))[0]:
+                best[(a, b)] = (gain, other)
+            elif gain == -math.inf and need <= -6.0:
+                # Nobody was asked. Another ending of the model's own is wrong more often than right:
+                # yours comes back. And where it wanted a new sentence, that one gets its capital.
+                best.setdefault((a, b), (gain, other))
+    for (a, b), (_gain, other) in sorted(best.items(), reverse=True):
+        text = text[:a] + other + text[b:]
+    return text, len(places)
+
+
+_RIVAL_WEIGHT = 0.35         # what the sentence gains by other words counts so much against
+                             # how much less likely they sounded,
+_RIVAL_GAIN = 1.75           # and together this has to come out. A right word changed into a
+                             # wrong one is worse than a wrong one that stays: in 23,000 words
+                             # this put 50 right and 1 wrong (at 1.0 it was 58 and 6).
+_RIVAL_ENDING = 1.0          # so much more if only the ending is another: see _ENDING_GAIN
+_RIVAL_ASKS = 12             # so many questions at once: each costs a millisecond or two
+_NAME_ALIKE = 0.5            # so alike must a name be to what was written before the ear is asked,
+_NAME_GAP = -8.0             # and may sound so much less likely:
+_NAME_LEAD = 8.0             # the speech model had never heard of it, so it gets a lead
+_NAME_CLOSE = 1.1, 1.4       # look and sound together, of 2; the second for a word like "storm"
+_NAME_ASKS = 3               # so many names at most for one place: each question costs a millisecond
+
+
+class _NameBook:
+    """Names to look for, yours or those on the screen, made ready once. With 400 of them, each
+    compared with every word in doubt, a pass took milliseconds, and the ear had up to 79
+    questions to answer, a millisecond each."""
+
+    def __init__(self, terms=(), taught=None):
+        """No ordinary words among them: "Pages" and "Images" are learned off buttons and titles.
+        Unless you taught them: `taught` is {what you corrected: how you want it}."""
+        right = set((taught or {}).values())
+        self.terms, self.taught = set(terms), {_letters(w) for w in taught or ()}
+        self.names: "dict[str, str]" = {}    # {letters: how it is written}
+        for t in terms:
+            if t in right or t[1:] != t[1:].lower() or not _is_ordinary_english(t.lower()):
+                self.names.setdefault(_letters(t), t)
+        self.names = {low: t for low, t in self.names.items() if len(low) > 2}
+        # {as it may be written: (letters of the name, spelling, how it sounds)}, with an "s"
+        # behind it, too: "Priya's" came out as "Prius".
+        self.forms = {low + "s": (low, t + "'s", _sound(low) + "S")
+                      for low, t in self.names.items() if low[-1:] != "s"}
+        self.forms.update((low, (low, t, _sound(low))) for low, t in self.names.items())
+        self.lists = list(self.names), list(self.forms)
+        self.sounds: "dict[str, list]" = {}
+        for form, (_low, _name, sound) in self.forms.items():
+            self.sounds.setdefault(sound, []).append(form)
+        self._known: dict = {}               # what was looked up before: the next pass asks again
+
+    def look_up(self, old: str) -> "tuple | None":
+        """The names that look and sound like the words `old`, likest first: ((how alike, letters
+        of the name, is it nearly what is written, spellings), ...). None if one of the words is a
+        name already, or one you taught it to write another way."""
+        known = self._known.get(old, False)
+        if known is False:
+            parts = [_letters(w) for w in old.split()]
+            if any(p in self.names or p[-1:] == "s" and p[:-1] in self.names or p in self.taught
+                   for p in (*parts, "".join(parts))):
+                known = None
+            elif not self.names or _STYLE_STOPWORDS.issuperset(parts):
+                known = ()                   # ("that" is in doubt all the time, and never was a name)
+            else:
+                known = tuple(self._like(old, parts))
+            if len(self._known) > 2000:
+                self._known.clear()
+            self._known[old] = known
+        return known
+
+    def _like(self, old: str, parts: list) -> list:
+        text = "".join(parts)
+        sound, owned = _sound(text), text[-1:] == "s"
+        found = dict(_alike(text, self.lists[owned], _NAME_ALIKE + 0.1 * (len(parts) - 1)))
+        for form in self.sounds.get(sound, ()) if sound else ():
+            if owned or form in self.names:
+                found.setdefault(form, _lev_sim(text, form))
+        if not found:
+            return []
+        # "storm" is most likely what was said; "Prius" or "infigma" is what a name turns into. And
+        # what is nearly a name is put right at the end (_finish), but never an ordinary word.
+        plain = all(w[:1].islower() and _is_ordinary_english(p) for w, p in zip(old.split(), parts))
+        like: "dict[str, list]" = {}
+        for form, alike in found.items():
+            low, name, spoken = self.forms[form]
+            if abs(len(low) - len(text)) > 4:
+                continue
+            close = alike + _lev_sim(sound, spoken)
+            nearly = not plain and alike + 0.25 * _phonetic_match(text, low) >= 0.74     # as _best_fuzzy_term
+            if (nearly or close >= _NAME_CLOSE[plain]) and _may_be_rivals(old, name, True):
+                like.setdefault(low, []).append((close, nearly, name))
+        return sorted(((max(forms)[0], low, any(f[1] for f in forms), sorted((f[2] for f in forms), key=len))
+                       for low, forms in like.items()), reverse=True)
+
+
+def _alike(text: str, words: list, enough: float) -> list:
+    """[(word, how alike)] of the `words` that have at least so much in common with `text`."""
+    enough -= 1e-6                           # (0.6 is enough for 0.6, whoever rounds it)
+    if _rf_extract is not None:              # 400 at once, in the time of ten one by one
+        return [(w, alike) for w, alike, _i in _rf_extract(
+            text, words, scorer=_RFLev.normalized_similarity, score_cutoff=enough, limit=None)]
+    return [(w, alike) for w in words if (alike := _lev_sim(text, w)) >= enough]
+
+
+_names_on_screen = functools.lru_cache(maxsize=8)(_NameBook)
+_YOUR_NAMES: tuple = (None, None, _NameBook())      # (words you use, words you taught, both as a book)
+
+
+def _your_names() -> _NameBook:
+    """Your own names. To read and sort them takes milliseconds: only when they have changed
+    (learn_vocab does it behind each dictation, when nobody waits)."""
+    global _YOUR_NAMES
+    lists = (_read_unless_known(VOCAB_PATH, _sanitize_vocab),
+             _read_unless_known(CORRECTIONS_PATH, _sanitize_corrections))
+    if _YOUR_NAMES[:2] != lists:
+        terms, book = distinctive_terms(max_terms=400), _YOUR_NAMES[2]
+        if book.terms != set(terms) or _YOUR_NAMES[1] != lists[1]:      # (else you only used them again)
+            book = _NameBook(terms, lists[1])
+        _YOUR_NAMES = (*lists, book)
+    return _YOUR_NAMES[2]
+
+
+def _names_it_may_be(rivals, *books) -> list:
+    """`rivals`, with names you use or that are on the screen in place of the open questions.
+    "Priya's" comes out as "Prius", "Okafor" as "O'Coffar", and the right pieces are never among
+    the best, because the speech model doesn't know the name. But asked how likely exactly that
+    name is at this place, it tells right from wrong like nobody else: with 400 names known, 36
+    of the misheard ones in 788 recordings were recognized, and 4 where none was (which their
+    sentences then turned down). What you taught it to write another way stays as it is, and so
+    does what is nearly a name: that is put right at the end (_finish)."""
+    out, nearly = [], set()
+    for k, old, new, how in rivals:
+        found = [book.look_up(old) for book in books]
+        if None in found:
+            continue
+        if new is not None:
+            out.append((k, old, new, how))
+            continue
+        likest: dict = {}                    # (a name in both books once, the way you write it)
+        for hit in (hit for hits in found for hit in hits):
+            likest.setdefault(hit[1], hit)
+        if any(near for _close, _low, near, _names in likest.values()):
+            nearly.add((k, old))
+        for *_, names in sorted(likest.values(), reverse=True)[:_NAME_ASKS]:
+            for name in names:
+                value = how(name)
+                if value is not None and value > _NAME_GAP:
+                    out.append((k, old, name, value + _NAME_LEAD))
+    return [r for r in out if (r[0], r[1]) not in nearly
+            or any(_letters(re.sub(r"['’]s$", "", r[2])) in book.names for book in books)]
+
+
+# "I want it to be blue" sounds nearly like "I wanted to be blue", and the speech model wrote
+# "wanted" for one in five of them, "needed" for one in four "I need it to" (four voices, 168
+# sentences). Never the other way round.
+_WANT_IT = {"wanted": "want it", "needed": "need it"}
+_WANT_IT_LEAD = 9.5
+
+
+def _want_it(text: str, rivals) -> list:
+    """`rivals`, with "want it" for every "wanted to". Asked how likely exactly these words are,
+    the ear knows better than what it wrote: where "wanted to" was right, "want it to" sounded at
+    least 700 times less likely, where it was wrong mostly less than 100 times. So with this lead
+    the ear decides, unless the sentence speaks clearly against it."""
+    words, out = text.split(), []
+    for k, old, new, how in rivals:
+        if [_letters(w) for w in old.split()] == _WANT_IT.get(_letters(new or ""), "").split():
+            continue                         # (never the other way round)
+        out.append((k, old, new, how))
+        if new is None and old in _WANT_IT and [_letters(w) for w in words[k + 1:k + 2]] == ["to"]:
+            sound = how(_WANT_IT[old])
+            if sound is not None and sound > _NAME_GAP - 1.0:
+                out.append((k, old, _WANT_IT[old], sound + _WANT_IT_LEAD))
+    return out
+
+
+def _as_the_sentence_needs_it(text: str, look, cfg: dict, on_screen=(), gpu_lock=None) -> str:
+    """`text` with the words the speech model wasn't sure of put right (_rivals), before anything
+    else is done with them: "weight, no, dark green" takes nothing back, "wait, no" does. What
+    was worked out in a pause is not worked out again."""
+    try:
+        with gpu_lock if gpu_lock is not None else contextlib.nullcontext():
+            rep = _get_local_repairer(cfg.get("local_repair_model",
+                                              DEFAULT_CONFIG["local_repair_model"]))
+            if not hasattr(rep, "weigh"):    # (the Windows engine)
+                return text
+            _AHEAD.settled = True            # a few milliseconds: finish it, even if you talk on
+            rivals = _want_it(text, look())
+            if not cfg.get("fuzzy_correct", True):       # names stay as they were heard
+                rivals = [r for r in rivals if r[2] is not None]
+            if any(r[2] is None for r in rivals):
+                rivals = _names_it_may_be(rivals, _your_names(), _names_on_screen(tuple(on_screen)))
+            return _settle_rivals(text, rivals, rep) if rivals else text
+    except Exception as e:  # noqa: BLE001  the words as they were heard are fine
+        print(f"[flow] couldn't weigh what else it may have been ({_what(e)}).", flush=True)
+        return text
+
+
+def _settle_rivals(text: str, rivals, rep) -> str:
+    """`text` with the words the speech model wasn't sure of written the way their sentences
+    need them: "if you have a store idea" sounded a little more likely than "a story idea",
+    but nobody says it. `rivals`: see _rivals_by_word."""
+    known = getattr(rep, "answers", None)
+    known = {} if known is None else known
+    words, best, ask = text.split(), {}, {}  # ask: {(first word, last word + 1): [rival, ...]}
+    for k, old, new, sound in rivals:        # (several ways can lead to the same words)
+        if any(_only_the_ending(_light_core(a), _light_core(b)) for a in old.split() for b in new.split()):
+            sound -= _RIVAL_ENDING           # "return the belt", "returned the belt"
+        best[k, old, new] = max(sound, best.get((k, old, new), -math.inf))
+    for k, old, _new in list(best):          # those that sound the same are as likely, too
+        core = _light_parts(old)[1]
+        for other in _SOUND_ALIKES.get(core.lower(), ()):
+            # ("Green, weight, no, dark green" gains 8 and more by "wait", "lose weight, no excuses" loses.)
+            no = other == "wait" and _plain_words(" ".join(words[k + 1:k + 2])) == ["no"]
+            other = other[0].upper() + other[1:] if core[0].isupper() else other       # ("JSON" stays)
+            best[k, old, other] = 1.5 if no else 0.0
+    question = ("settled", text, tuple(best.items()))
+    if question in known:
+        return known[question]
+    spans = _taught_spans(text) if best else []
+    taught = {i for i, m in enumerate(re.finditer(r"\S+", text)) if _overlaps(*m.span(), spans)}
+    for (k, old, new), sound in best.items():
+        size = len(old.split())
+        if not _letters(old) or _letters("".join(words[k:k + size])) != _letters(old):
+            continue                         # the text was changed since
+        if not taught.isdisjoint(range(k, k + size)):
+            continue                         # it has a spelling of yours
+        ends = [i + 1 for i in range(k) if words[i][-1:] in tuple(".?!")]
+        lead, was, _tail = _light_parts(words[k])
+        new = re.sub(r"^\W+|\W+$", "", new)
+        if k in (0, *ends[-1:]) and was[:1].isupper():       # the sentence begins here
+            new = new[:1].upper() + new[1:]
+        new = lead + new + _light_parts(words[k + size - 1])[2]       # with the same marks
+        lo = max(ends[-4] if len(ends) > 3 else 0, k - 2 * _WEIGH_WORDS)
+        hi = next((i + 1 for i in range(k + size - 1, len(words)) if words[i][-1:] in tuple(".?!")),
+                  len(words))
+        if hi - (ends[-1] if ends else 0) >= 3:      # "Peace." says nothing
+            ask.setdefault((lo, hi), []).append((k, k + size, new, sound))
+    questions = {}                           # {(text, places): [rival, ...]}
+
+    def tidied(some_words) -> str:
+        """Without the "um"s and marks spoken aloud, as the tidying will see them. It takes half
+        a millisecond, for each rival in the whole dictation, and nearly all were asked before."""
+        said = " ".join(some_words)
+        if ("tidied", said) not in known:
+            known["tidied", said] = basic_cleanup(said)
+        return known["tidied", said]
+    for (lo, hi), some in ask.items():
+        base, places, asked = tidied(words[lo:hi]), [], []
+        for a, b, new, sound in sorted(some, key=lambda r: -r[3]):     # (perhaps not all are asked)
+            place = _one_change(base, tidied([*words[lo:a], new, *words[b:hi]]))
+            if (_letters(base[place[0]:place[1]]) == _letters("".join(words[a:b]))
+                    and _letters(place[2]) == _letters(new)):
+                places.append(place)         # (else it is an "um" or a "new line")
+                asked.append((a, b, new, sound))
+        if places:
+            questions[(base, tuple(places))] = asked
+    # What was asked in a pause is known. The rest: the likeliest first, and not too many.
+    fresh, room = [], _RIVAL_ASKS
+    for q in sorted(questions, key=lambda q: -max(r[3] for r in questions[q])):
+        if ("rivals", q) not in known and room > 0:
+            fresh.append(q)
+            room -= len(questions[q])
+    # (What is only noted, or there was no time for, is not known: -inf.)
+    gains = dict(zip(fresh, rep.weigh(fresh))) if fresh else {}
+    known.update((("rivals", q), got) for q, got in gains.items() if -math.inf not in got)
+    better = sorted(((sound + _RIVAL_WEIGHT * gain, a, b, new)
+                     for q, asked in questions.items()
+                     for (a, b, new, sound), gain in zip(
+                         asked, known.get(("rivals", q)) or gains.get(q) or ())
+                     if gain > 1.0 or sound > 2.5), reverse=True)
+    taken: "list[tuple[int, int, str]]" = []
+    for total, a, b, new in better:
+        if total > _RIVAL_GAIN and all(b <= x or a >= y for x, y, _new in taken):
+            taken.append((a, b, new))
+    for a, b, new in sorted(taken, reverse=True):
+        words[a:b] = [new]
+    text = " ".join(words) if taken else text
+    if all(("rivals", q) in known for q in fresh):
+        known[question] = text
+    return text
+
+
+def _only_the_ending(a: str, b: str) -> bool:
+    short, long = sorted((a, b), key=len)
+    return a != b and (b in _light_inflections(a) or a in _light_inflections(b) or len(short) > 2 and bool(
+        re.fullmatch(rf"{re.escape(short)}(?:{re.escape(short[-1])}?(?:e?r|e?st|en|ing|ed)|ly|y|n|s|es|d)", long)))
+
+
+def _one_change(a: str, b: str) -> "tuple[int, int, str]":
+    """(start, end, other): a[start:end] is `other` in `b`. Whole words."""
+    short = min(len(a), len(b))
+    start = next((i for i in range(short) if a[i] != b[i]), short)
+    while start and not a[start - 1].isspace():
+        start -= 1
+    tail = next((i for i in range(short - start) if a[-1 - i] != b[-1 - i]), short - start)
+    while tail and not (a[-tail].isspace() or tail == len(a) - start):
+        tail -= 1
+    return start, len(a) - tail, b[start:len(b) - tail]
+
+
 def _repair_prompt(context: "dict | None", lines: bool = False) -> list[dict]:
     """All the model reads before your words: the rules, your spellings, the examples."""
     return ([{"role": "system", "content": _LOCAL_REPAIR_SYSTEM + _context_blocks(context)}]
@@ -7763,9 +11482,26 @@ def local_repair(text: str, cfg: dict, context: dict | None = None,
     transcriber's lock) so it never overlaps a Parakeet decode on the shared GPU."""
     if not text:
         return text
+    if cfg.get("local_repair_strength", "full") != "light":
+        text = _settle_doubts(text, cfg, gpu_lock)
+    # The key is up, and the judge may still put another word in (so far only such questions are
+    # noted): then that comes first, or the model would tidy one text and then the other.
+    _AHEAD.words_first = bool(getattr(_AHEAD, "noted", None) and getattr(_AHEAD, "seconds", None))
     max_chars = int(cfg.get("local_repair_max_input_chars", 2000))
     if len(text) > max_chars:
         return text   # too long: skip the model, keep worst-case latency bounded
+    lines = text.split("\n\n")
+    if len(lines) > 1 and _is_english(cfg) and not _has_a_list(text):
+        # "Hi Owen," stands on a line of its own. The mail behind it is asked like any other text:
+        # in pieces, not all of it again for every word that is added.
+        return "\n\n".join(_repair_all(line, cfg, context, gpu_lock, n < len(lines))
+                           if len(line.split()) > 4 or line.rstrip()[-1:] in (".", "?", "!") else line
+                           for n, line in enumerate(lines, 1))
+    return _repair_all(text, cfg, context, gpu_lock)
+
+
+def _repair_all(text: str, cfg: dict, context: dict | None, gpu_lock, more: bool = False) -> str:
+    """local_repair for one paragraph, or a text with a list. `more`: others follow."""
     pieces = _in_pieces(text)
     if len(pieces) > 1 and not _is_english(cfg):
         # In one go Full's rewording of a long text was nearly always refused, and Light's
@@ -7774,9 +11510,205 @@ def local_repair(text: str, cfg: dict, context: dict | None = None,
     repaired = []
     for n, piece in enumerate(pieces, 1):
         # More was said behind it, so it is worth finishing even if you talk on by now.
-        _AHEAD.settled = n < len(pieces)
+        _AHEAD.settled = more or n < len(pieces)
         repaired.append(_repair_piece(piece, cfg, context, gpu_lock))
-    return " ".join(repaired)
+        if _AHEAD.settled and getattr(_AHEAD, "wanted", None) is not None:
+            _with_settled_marks(text, " ".join(repaired), cfg, gpu_lock)     # its answers will be needed
+    return _with_settled_marks(text, " ".join(repaired), cfg, gpu_lock)
+
+
+# --- what the speech model writes as something else that exists ---------------------------
+# "Don't refract or anything", "cache it in readies", "the meetings moved to three", "we rather
+# fix it": only the sentence tells what was said. So it is read both ways (_LocalRepairer.weigh)
+# before the model tidies it. About one dictation in twenty is asked about.
+# (Words that everybody mixes up are in _SOUND_ALIKES_TEXT; what is no word at all, or can only
+# be the name, in _HEARD_NAMES.)
+_CODE_ALIKES = {
+    "demon": "daemon", "readies|reddies": "Redis", "mistrial|miss trial|mistrail": "Mistral",
+    "nand|naan|nan": "NaN", "end(?= files?\\b)|emv|nv(?= files?\\b)": "env",
+    "refract or|refractor": "refactor", "the factor(?= (?:it|this|them)\\b)": "refactor",
+    "independent": "idempotent", "memorize": "memoize", "memorized": "memoized",
+    "debunked|denounced|dead[ -]bounced": "debounced", "denounce|devounce": "debounce", "gooey": "GUI",
+    "c sharp": "C#", "test flight": "TestFlight", "(?:11|eleven) labs": "ElevenLabs",
+    "sock (?:too|two|to|2)": "SOC 2", "101": "one-on-one", "one drive": "OneDrive",
+    "(?:cause|cores|course|coarse)(?= (?:errors?|headers?|issues?|policy)\\b)": "CORS",
+    "log(?= files?\\b)": "lock", "post[ -]?modern": "post-mortem", "engine x": "nginx", "no js": "Node.js",
+    "(?-i:Zell)": "Zelle", "(?<!dalai )(?-i:Lama)": "Llama", "(?-i:K\\.?P is|Kp is)": "KPIs", "veet": "Vite",
+    "(?:(?<=\\bin )|(?<=\\bor )|(?<=\\band )|(?<=\\buse )|(?<=\\busing )|(?<=\\bwith ))view": "Vue",
+    "(?<=\\ba )lift|lift(?= drivers?\\b)": "Lyft", "century": "Sentry", "pie test": "pytest",
+    "fortnights": "four nights", "valid,? jason": "valid JSON", "(?-i:Quinn)(?= models?\\b)": "Qwen",
+    "(?<=\\bas )(?-i:Jason)|(?-i:Jason)(?= (?:file|object|response|payload|schema|format|string|"
+    "data)s?\\b)": "JSON", "(?-i:opus)": "Opus",
+}
+_CODE_ALIKES_RE = re.compile(
+    r"(?<![\w@./$#-])(?:" + "|".join(f"(?P<n{i}>{k})" for i, k in enumerate(_CODE_ALIKES))
+    + r")(?P<s>s)?(?![\w@/%-]|\.\w)", re.IGNORECASE)
+_CODE_ALIKES_LIST = list(_CODE_ALIKES.values())
+# What a sentence has to gain by the code word. An everyday sentence that suddenly gets one is
+# worse than a code word missed, so each of these is 1.5 or more away from the most that any of
+# 900 everyday sentences gained.
+_CODE_GAIN = 5.0
+_CODE_GAINS = {"C#": 6.0, "pytest": 5.5, "Vue": 4.5, "idempotent": 4.3, "debounced": 4.0, "four nights": 3.5,
+               "Zelle": 3.5, "Llama": 3.0, "Lyft": 3.0, "Sentry": 3.0, "OneDrive": 2.5, "env": 2.4, "lock": 2.0,
+               "SOC 2": 2.0, "JSON": 7.4, "valid JSON": 2.0, "TestFlight": 1.5, "memoized": 1.5, "Qwen": 1.5,
+               "ElevenLabs": 1.0, "Opus": 1.0}
+
+# "The meetings moved to three", "Printers broken again", "Venues locked in": "venue's" sounds
+# like "venues", and in one of three such sentences the engine writes that. Only asked behind
+# the first noun of a sentence, where no verb follows that "venues" could go with.
+_NOUN_IS_RE = re.compile(
+    r"(?:^|(?<=[.?!;:,\n] )|(?<=\n))(?:(?:and|but|so|because|since|if|when) )?"
+    r"(?:(?:the|my|our|your|his|her|their|this|that) )?(?:(?!(?:the|an?|my|our|your|his|her|their|this|"
+    r"that|these|those|all|some|any|no|both|i|we|you|he|she|it|they)\b)[a-z]+ )?(?P<noun>(?!heads\b)[^\W\d_]{3,}(?<!s)s)"
+    r"(?= (?:in|at|on|about|down|up|out|off|over|here|there|still|almost|already|just|now|due|back|gone|not|"
+    r"an?|my|our|today|tomorrow|tonight|(?:mon|tues|wednes|thurs|fri|satur|sun)day|ready|open|closed|happy|"
+    r"asleep|awake|terrible|broken|late|early|sick|full|empty|fine|great|good|bad|busy|free|wrong|missing|"
+    r"dead|safe|done|sold|stuck|cold|hot|pretty|really|so|too|very|always|never|probably|\w{2,}ed|"
+    r"(?!(?:some|any|every|no)?thing\b|during\b|morning\b|evening\b)\w{2,}ing)\b)", re.IGNORECASE)
+_NOUN_IS_GAIN = 1.5          # wrong in none of 1,095 sentences where the plural was right
+_WE_RATHER_RE = re.compile(r"\b(?:I|we|you|he|she|they)(?= rather\b)", re.IGNORECASE)
+_WE_RATHER_GAIN = 2.0
+# "Commit that and push it to Maine", all day long. "We pushed our trip to Maine back a week" stays.
+_TO_MAIN_RE = re.compile(
+    r"\b(?:push|merg|rebas|commit|branch|deploy|pull|check(?:ed)? out|switch|reset|compare|diff|ahead|behind)\w*\b"
+    r"[^.?!\n]{0,60}?\b(?:to|into|onto|on|from|with|"
+    r"against|in|of) (?P<main>(?-i:Maine?))\b(?! (?:street|st|avenue|ave|road|rd|coon|lobster)\b)(?![\w@/-]|\.\w)",
+    re.IGNORECASE)
+_TO_MAIN_GAIN = 3.6          # "pull up on Main", the street, gains 1.6
+
+
+# "I'm I hate onions", "under the my chair", "some a red one", "then it you win": a start you gave
+# up, of one or two small words. Nobody puts these next to each other, so it is clear what would
+# have to go; whether it may, the sentence without it says. Not asked is what somebody may say like
+# that after all: "when I am I'll call", "give some a try", "the my account page", "the I in team",
+# "he she and I", "but it you know works". In "he's has a dog", "I'm was late" only the "'s" and
+# the "'m" are too much.
+_WHO = r"(?:i|he|she|we|they|you|it)"
+_WHO_IS = r"(?:(?:i|we|they|you|he|she|it|that|there)['’](?:m|re|ve|ll|d|s))"
+_I_THINK = (r"(?:say|says|said|know|think|thought|guess|mean|must|promise|swear|hope|suppose|believe|bet|told|see|admit|"
+            r"imagine|assume)")
+_NO_PAIR_RE = re.compile(
+    r"(?<![\w'’/.@-])(?P<out>"
+    r"(?:the|an?) (?=(?:my|your|our|their|some|any|every|each|another)\b(?! \w+(?: \w+)? (?:pages?|buttons?|links?|"
+    r"sections?|tabs?|screens?|folders?|menus?|texts?|signs?|stickers?|shirts?|mugs?|things?)\b)(?! (?:in|on|is|was|button)\b))|"
+    r"(?:my|your|our|their) (?=(?-i:the|an?)\b)|"               # not "bring your A game"
+    r"some (?=an? (?!(?:few|lot|little|bit|while|second|minute|hour|day|week|month|year|mile|try|chance|extra|la)\b|(?-i:A\b)))|"
+    rf"(?:my|your|our|their) (?=(?:i|he|she|we|they|you|{_WHO_IS}) \w)|"
+    rf"(?!(?-i:A I\b))(?:the|an?) (?=(?:i|he|she|we|they|{_WHO_IS}) (?!(?-i:[A-Z]\b)|"
+    r"(?:in|on|at|of|and|or|is|was|beams?|should|has|looks?|key|word|part|page|sound)\b)\w)|"
+    rf"(?:i['’](?:m|ve|ll|d)|(?:we|they|you)['’](?:re|ve|ll)|(?:he|she)['’]ll) (?=(?:{_WHO}|{_WHO_IS})\b)|"
+    rf"(?P<who>i|he|she|we|they) (?!(?P=who)\b)(?=(?:{_WHO}|{_WHO_IS})\b(?! (?:and|or)\b))|"
+    rf"(?:(?<=and )|(?<=then )|(?<=so )|(?<=but )|(?<=because ))it (?=(?:i|he|she|we|they|you) (?!{_I_THINK}\b)))",
+    re.IGNORECASE)
+# "He always he waits until noon": the second "he" goes, "always" was meant. (Not "she was she
+# sings": in "but it is it just takes time" and "no I did I just forgot" those two are an answer.)
+_ALWAYS_HE_RE = re.compile(
+    r"(?:^|[.?!,;:\n]\s+|\b(?:and|but|so|then|like|well|yeah|okay|no|or) )(?P<one>i|he|she|we|they|it) "
+    r"(?:just|really|also|still|always|never|only|usually|actually|probably) (?P<out>(?P=one) )(?=\w)", re.IGNORECASE)
+_IS_TWICE_RE = re.compile(
+    r"\b(?:i|we|they|you|he|she|it|that|there)(?P<out>['’](?:m|re|ve|ll|s))(?= (?:is|was|are|were|am|has|will|can|should)\b)",
+    re.IGNORECASE)
+# "A bu butterfly", "a green sk scarf": a piece of a word. It is the beginning of one of the next
+# words, or no word can be made of it at all.
+_TWO_LETTERS = frozenset("""
+    am an as at be by do go ha he hi ho if in is it lo ma me my no of oh ok on or ow ox pa so to uh um up us we ye yo
+    id tv pc ai pr hr ui ux db js ts py md vs mr ms dr st ft lb kg km cm mm ml gb mb kb hz pm io os ip er ac ev vp uk eu
+    nj ny ca tx ii iv vi ex re un de co
+""".split())
+_WORD_BEGINS = frozenset("kn qu shr sk spl spr squ th thr wh".split())      # not "cl", "pl", "str": people write those
+_PIECE_RE = re.compile(r"(?<![\w'’/.@:-])(?<!\d )(?-i:[a-z]{2,4}) (?=(?P<next>[^\W\d_][\w'’]*)(?:[ \t]+(?P<then>[^\W\d_][\w'’]*))?)")
+# Of 100 slips 78 gain more, and 17 of 21 in real prompts. What is said like that on purpose and is
+# asked about all the same ("our we deliver sign") can gain as much, but hardly anybody says it.
+_GIVEN_UP_GAIN = 6.0
+_PIECE_GAIN = 9.0
+
+
+def _given_up(text: str) -> "list[tuple[int, int, str, float]]":
+    """The starts and the pieces of words that _doubts puts to the judge, each with the letter
+    behind it, which gets the capital when a sentence opens there."""
+    found = [(*m.span("out"), _GIVEN_UP_GAIN) for rx in (_NO_PAIR_RE, _ALWAYS_HE_RE)
+             for m in rx.finditer(text)]
+    for m in _PIECE_RE.finditer(text):
+        piece = m.group().strip()
+        if piece in _TWO_LETTERS or len(piece) > 2 and _is_plain_word(piece) or piece in _NEWER_WORDS:
+            continue
+        after = [w.lower() for w in m.group("next", "then") if w]
+        if after[0].startswith(piece) and len(after[0]) > len(piece) + 1 or piece in _WORD_BEGINS \
+                or len(piece) > 2 and any(w.startswith(piece) and len(w) > len(piece) + 1 for w in after):
+            found.append((*m.span(), _PIECE_GAIN))
+    out = []
+    for start, end, need in found:
+        first = not re.search(r"\w", re.split(r"[.?!\n]", text[:start])[-1])
+        letter = text[end:end + 1]
+        out.append((start, end + 1, letter.upper() if first else letter, need))
+    return out + [(*m.span("out"), "", _GIVEN_UP_GAIN) for m in _IS_TWICE_RE.finditer(text)]
+
+
+def _doubts(text: str) -> "list[tuple[int, int, str, float]]":
+    """[(start, end, what else it may be, gain it needs)], from left to right."""
+    found = []
+    for m in _CODE_ALIKES_RE.finditer(text):
+        other = _CODE_ALIKES_LIST[next(i for i in range(len(_CODE_ALIKES_LIST)) if m[f"n{i}"])]
+        need = _CODE_GAINS.get(other, _CODE_GAIN)
+        if m.group()[0].isupper() and re.search(r"(?:^|[.?!:]\W*\s|\n\W*)$", text[:m.start()]):
+            other = other[0].upper() + other[1:]
+        found.append((*m.span(), other + (m["s"] or ""), need))
+    for m in _NOUN_IS_RE.finditer(text):
+        if _is_ordinary_english(m["noun"][:-1].lower()):
+            found.append((*m.span("noun"), m["noun"][:-1] + "'s", _NOUN_IS_GAIN))
+    for m in _WE_RATHER_RE.finditer(text):
+        found.append((*m.span(), m.group() + "'d", _WE_RATHER_GAIN))
+    for m in _TO_MAIN_RE.finditer(text):
+        found.append((*m.span("main"), "main", _TO_MAIN_GAIN))
+    found += _given_up(text)
+    found.sort()
+    taught = _taught_spans(text) if found else []
+    return [f for k, f in enumerate(found) if (not k or f[0] >= found[k - 1][1])
+            and not _overlaps(f[0], f[1], taught)]
+
+
+def _as_meant(text: str, weigh) -> str:
+    """`text` with those of its _doubts settled that make their sentence likelier."""
+    asks: "dict[tuple[int, int], list]" = {}
+    for doubt in _doubts(text):
+        start, end = doubt[:2]
+        ends = [m.end() for m in re.finditer(r"[.?!]+[\"'”’)]*\s+|\n+", text[:start])]
+        m = re.compile(r"[.?!]+(?=\s|$)|(?=\n)").search(text, end)
+        hi = m.end() if m else len(text)
+        if len(text[ends[-1] if ends else 0:hi].split()) < 3:
+            continue                                         # "Demons." says nothing
+        lo = ends[-2] if len(ends) > 1 else 0                # with the sentence in front of it
+        front = [lo + m.start() for m in re.finditer(r"\S+", text[lo:start])]
+        asks.setdefault((front[-_WEIGH_WORDS] if len(front) > _WEIGH_WORDS else lo, hi), []).append(doubt)
+    better = []
+    for (lo, hi), doubts in asks.items():                    # one by one: known when you talk on
+        (gains,) = weigh([(text[lo:hi], [(a - lo, b - lo, other) for a, b, other, _need in doubts])])
+        better += [(a, b, other) for (a, b, other, need), gain in zip(doubts, gains) if gain > need]
+    for a, b, other in sorted(better, reverse=True):
+        text = text[:a] + other + text[b:]
+    return text
+
+
+def _settle_doubts(text: str, cfg: dict, gpu_lock) -> str:
+    if (cfg.get("unsure") or not _is_english(cfg) or len(text) > int(cfg.get("local_repair_max_input_chars", 2000))
+            or not _doubts(text)):
+        return text
+    try:
+        with gpu_lock if gpu_lock is not None else contextlib.nullcontext():
+            rep = _get_local_repairer(cfg.get("local_repair_model", DEFAULT_CONFIG["local_repair_model"]))
+            return _as_meant(text, rep.weigh) if hasattr(rep, "weigh") else text     # not on Windows
+    except Exception as e:  # noqa: BLE001  a second opinion only
+        print(f"[flow] couldn't ask what was meant ({_what(e)}).", flush=True)
+        return text
+
+
+def _your_comma(said: str, text: str) -> str:
+    """"On a Saturday morning, and if it goes well": the model wanted a new sentence there, but
+    the capital wasn't its to write, and "morning. and if" was typed. Your comma comes back."""
+    def one(m):
+        yours = rf"(?<!\S){re.escape(m[1])},[ \t]+{re.escape(m[3])}(?!\w)"
+        return f"{m[1]},{m[2]}" if re.search(yours, said, re.IGNORECASE) else m.group()
+    return re.sub(r"(\S*[\w%)’'\"])\.([ \t]+)(?=([a-z][\w'’]*))", one, text)
 
 
 def _is_english(cfg: dict) -> bool:
@@ -7816,28 +11748,50 @@ def _repair_piece(text: str, cfg: dict, context: dict | None, gpu_lock) -> str:
     else:
         out = _run_repair()
 
-    out = (out or "").strip()
-    # The model sometimes wraps its answer in quotes/backticks despite instructions.
-    if len(out) >= 2 and out[0] in "\"'`" and out[-1] == out[0]:
-        out = out[1:-1].strip()
-    # Markdown line-end spaces, and "3:30 p. m." for the "3.30 p.m." it was given.
-    out = re.sub(r"[ \t]+(?=\n)", "", out)
-    out = re.sub(r"\b([ap])\. m\b(?=\.)", r"\1.m", out)
-    out = _preserve_source_terminal_punctuation(text, out)
-    if "\n" not in text:
-        out = re.sub(r"\s*\n\s*", " ", out)
-    light = _in_same_layout(text, _light_merge(text, out, accents=not _is_english(cfg))) or text
-    if not full:
-        return light
-    if _is_english(cfg):
-        out = _light_merge(text, out, words)       # your words, and those that were misheard
-    out = _in_same_layout(text, out)
-    # The lines are the point: a repair that broke them gives only its safe edits.
-    if out is None or not _repair_output_ok(text, out, known):
-        return light             # its commas and sound-alikes are still good
-    # A quote the model glued onto a number you said ("room 4' b") is not yours.
-    return re.sub(r"(?<=\d)['’](?=\s|$)", lambda m: m.group(0)
-                  if re.search(r"\d['’]", text) else "", out)
+    def _judged(new: str) -> str:
+        rep = _LOCAL_REPAIRER
+        if cfg.get("unsure") or not _is_english(cfg) or not hasattr(rep, "weigh"):
+            return new
+        try:
+            with gpu_lock if gpu_lock is not None else contextlib.nullcontext():
+                return _second_look(text, new, rep.weigh)
+        except Exception as e:  # noqa: BLE001  a second opinion only
+            print(f"[flow] couldn't weigh the words again ({_what(e)}).", flush=True)
+            return new
+
+    def _merged(new: str) -> str:
+        """What of the model's answer is safe, in your words."""
+        out = (new or "").strip()
+        # The model sometimes wraps its answer in quotes/backticks despite instructions.
+        if len(out) >= 2 and out[0] in "\"'`" and out[-1] == out[0]:
+            out = out[1:-1].strip()
+        # Markdown line-end spaces, and "3:30 p. m." for the "3.30 p.m." it was given.
+        out = re.sub(r"[ \t]+(?=\n)", "", out)
+        out = re.sub(r"\b([ap])\. m\b(?=\.)", r"\1.m", out)
+        out = _your_comma(text, _preserve_source_terminal_punctuation(text, out))
+        if "\n" not in text:
+            out = re.sub(r"\s*\n\s*", " ", out)
+        light = _in_same_layout(text, _light_merge(text, out, accents=not _is_english(cfg))) or text
+        if not full:
+            return light
+        if _is_english(cfg):
+            out = _light_merge(text, out, words)       # your words, and those that were misheard
+        out = _in_same_layout(text, out)
+        # The lines are the point: a repair that broke them gives only its safe edits.
+        if out is None or not _repair_output_ok(text, out, known):
+            return light    # its commas and sound-alikes are still good
+        # A quote the model glued onto a number you said ("room 4' b") is not yours.
+        return re.sub(r"(?<=\d)['’](?=\s|$)", lambda m: m.group(0)
+                      if re.search(r"\d['’]", text) else "", out)
+
+    # In the finished clip most pieces are the ones that were tidied in the last pause.
+    known_by_now = getattr(_LOCAL_REPAIRER, "answers", None)
+    if known_by_now is None:
+        return _judged(_merged(out))
+    piece = ("merged", text, out, full, words, tuple(known), str(cfg.get("language")))
+    if piece not in known_by_now:
+        known_by_now[piece] = _merged(out)
+    return _judged(known_by_now[piece])
 
 
 # ---------------------------------------------------------------------------
@@ -8045,6 +11999,8 @@ _LETTERS_RE = re.compile(r"[^\W\d_]+")
 
 def _fold(word: str) -> str:
     """Lowercase with accents stripped, so 'también' and 'tambien' compare equal."""
+    if word.isascii():
+        return word.lower()
     import unicodedata
     return "".join(c for c in unicodedata.normalize("NFD", word.lower())
                    if not unicodedata.combining(c))
@@ -8484,6 +12440,12 @@ def needs_local_model(cfg: dict) -> bool:
                for p in (cfg.get("app_profiles") or []) if isinstance(p, dict))
 
 
+def _what(e: BaseException) -> str:
+    """An error for the log. Some quote what they stumbled over ("invalid literal for int(): 'forty'"),
+    and nothing you said belongs there."""
+    return type(e).__name__ if isinstance(e, (LookupError, ValueError)) else str(e) or type(e).__name__
+
+
 class CleanResult(str):
     """The cleaned dictation — a plain str to every existing caller — that also
     remembers how it was made: `.style` is the writing style actually APPLIED
@@ -8505,12 +12467,82 @@ class CleanResult(str):
         return self
 
 
-def clean(text: str, cfg: dict, context: dict | None = None,
-          gpu_lock=None, *, undo: bool = False, record: bool = False) -> "CleanResult":
+_JUDGE_SECONDS = 0.040       # so long the judge may take in all once the key is up: 128 tokens on an M5
+
+
+def clean(text: str, cfg: dict, context: dict | None = None, gpu_lock=None, *,
+          undo: bool = False, record: bool = False, waiting: bool = False) -> "CleanResult":
     """The transcript, tidied as far as `cfg` asks. `undo`: this is a live dictation,
     where "never mind" is a command. `record`: this is a recording's transcript,
-    which keeps every word that was said, taken back or not."""
-    pauses = getattr(text, "pauses", ())
+    which keeps every word that was said, taken back or not. `waiting`: the key is up.
+
+    Four steps of it ask the judge (_LocalRepairer.weigh), and every pass of that takes 20 ms or
+    more. One after the other they made you wait for up to 0.25 s. So while you dictate, and
+    above all once the key is up, they only note what they would ask. All of it is answered in
+    one go, and then the same steps find the answers. Only where one of them changed the
+    text is there something new to ask. What there is no time for stays as it was said."""
+    rep, ahead = _LOCAL_REPAIRER, getattr(_AHEAD, "wanted", None) is not None
+
+    def tidied() -> "CleanResult":
+        return _clean(text, cfg, context, gpu_lock, undo=undo, record=record)
+    if not (ahead or waiting) or not hasattr(rep, "judge"):
+        return tidied()
+
+    def ask(noted: list, all_of_it: bool = True) -> bool:
+        """Have the judge answer: about the finished sentences first. (The last one is another one
+        as soon as you talk on.) Did it answer any?"""
+        whole, learned = _letters(text), False
+        last = [q for q in noted if whole.endswith(_letters(q[0])[-24:])]
+        _AHEAD.judging, was = True, getattr(_AHEAD, "settled", False)
+        try:
+            with gpu_lock if gpu_lock is not None else contextlib.nullcontext():
+                if waiting:                  # one pass, and for a word: a comma isn't worth it
+                    marks = [q for q in noted if _letters(q[0][q[1][0]:q[1][1]]) == _letters(q[1][2])]
+                    return rep.judge([q for q in noted if q not in marks], rep.answers, marks)
+                for finished in (True, False) if all_of_it else (True,):
+                    _AHEAD.settled = finished
+                    some = [q for q in noted if (q not in last) == finished]
+                    learned = rep.judge(some, rep.answers) or learned
+            return learned
+        except Exception as e:  # noqa: BLE001  a second opinion only
+            print(f"[flow] couldn't ask the judge ({_what(e)}).", flush=True)
+            return False
+        finally:
+            _AHEAD.judging, _AHEAD.settled = False, was
+    alone = rep.answers is None              # nothing was worked on while you talked
+    try:
+        if alone:
+            rep.answers = {}
+        _AHEAD.seconds = _JUDGE_SECONDS if waiting else None
+        if str(cfg.get("style", "verbatim") or "verbatim") != "verbatim":
+            return tidied()                  # (a style is written once, and not to be waited for twice)
+        done = None
+        for _ in range(6):                   # (seldom more than two)
+            _AHEAD.noted = noted = []
+            try:
+                done = tidied()
+            except _TalkedOn:
+                _AHEAD.noted = None
+                if not waiting:
+                    ask(noted, all_of_it=False)
+                    raise
+                if not ask(noted):           # (generate_chat: another word may come in first)
+                    _AHEAD.seconds = 0.0
+                continue
+            _AHEAD.noted = None
+            if not noted or not ask(noted):
+                break
+        return tidied() if done is None else done
+    finally:
+        _AHEAD.noted = _AHEAD.seconds = _AHEAD.words_first = None
+        if alone:
+            rep.answers = None
+
+
+def _clean(text: str, cfg: dict, context: "dict | None", gpu_lock, *,
+           undo: bool, record: bool) -> "CleanResult":
+    """clean(), once from the beginning to the end."""
+    pauses, look = getattr(text, "pauses", ()), getattr(text, "look", None)
     if not text:
         return CleanResult(text or "")
     # Silence hallucinations ("Thanks for watching!", "Subtítulos por... Amara")
@@ -8520,34 +12552,56 @@ def clean(text: str, cfg: dict, context: dict | None = None,
         return CleanResult("")
     mode = cfg["cleanup"]
     style = str(cfg.get("style", "verbatim") or "verbatim")
-    lang = str(cfg.get("language", "en") or "en").lower()
+    lang, unsure = str(cfg.get("language", "en") or "en").lower(), False
     if lang in ("", "auto"):
         # Multilingual engines detect the SPEECH language per-utterance; mirror
         # that here so e.g. Spanish text gets Spanish cleanup rules.
         lang = _detect_cleanup_language(text)
+        # "Cereal con leche." has no word that tells the language, and the judge, who knows English
+        # best, made "Serial con leche." of it. So it is only asked about what is English for sure.
+        unsure = lang == "en" and not any(
+            w.lower() in _EN_HINT_WORDS for w in re.findall(r"[^\W\d_]+", text))
+
+    if mode != "none" and lang.startswith("en"):
+        if text.lstrip()[:1] in tuple(",;:") and re.match(r"\s*[,;:]+\s+\w", text):
+            # ", open the door": the first word was no word. (You say "comma", it doesn't.)
+            text = _capitalized(text.lstrip(" \t,;:"))
+        if text.count('"') == 1 and not re.search(r'\d"|[“”„«»]', text):       # (German: „Ja", sagt er)
+            text = text.replace('"', "")     # 'It says "Go and then it stops.': never closed
 
     fuzzy = bool(cfg.get("fuzzy_correct", True))
-    ctx_terms = None
+    ctx_terms = ctx_names = None
     if fuzzy and cfg.get("context_awareness", True):
         ctx_terms = (context or {}).get("terms") or None
+        ctx_names = (context or {}).get("names") if lang.startswith("en") else None
+
+    full = mode == "local" and cfg.get("local_repair_strength", "full") != "light"     # (Light keeps your words)
+    if look and lang.startswith("en") and not unsure and (full or style != "verbatim"):
+        text = _as_the_sentence_needs_it(text, look, cfg, ctx_terms or (), gpu_lock)
 
     def _finish(s: str) -> str:
         # Exact taught corrections first (precise), then phonetic fuzzy repair of
         # any remaining near-miss proper nouns against your learned vocabulary and
         # the names visible on screen. These run AFTER the model, so a taught
         # spelling still wins over it.
-        s = apply_corrections(s)
+        # The app's own name has a small letter everywhere, also where a sentence starts.
+        s = apply_corrections(s.replace("Früt Flow", "früt Flow"))
         if fuzzy:
             s = fuzzy_correct_text(s, distinctive_terms(),
                                    float(cfg.get("fuzzy_threshold", 0.74)),
                                    context_terms=ctx_terms, lang=lang)
+            if ctx_names:                    # last, or your "Meyer" would take the place of their "Meier"
+                yours = {v.lower() for v in load_corrections().values()}
+                if _NAMES_AND_WORDS.intersection(map(str.lower, ctx_names)):
+                    yours |= {t.lower() for t in distinctive_terms()}      # "Mark as read" is not your Marc
+                s = _as_they_spell_it(s, ctx_names, yours)
         return s
 
     smart = mode != "none" and lang.startswith("en") and cfg.get("smart_format", True)
     lines, mail = _where_it_lands(context)
     if smart and lines:
         text = _spoken_dashes(text)
-    spoken = text if mode == "none" else basic_cleanup(text, language=lang)
+    spoken = text if mode == "none" else basic_cleanup(text, lang, smart, fuzzy)
 
     # What you took back goes first, so that no model ever sees it: asked to repair
     # "to marketing, scratch that, to sales", it once swapped the two teams.
@@ -8558,7 +12612,7 @@ def clean(text: str, cfg: dict, context: dict | None = None,
         try:
             plain = _resolve_corrections(spoken)
         except Exception as e:  # noqa: BLE001  a correction too many beats lost words
-            print(f"[flow] spoken corrections failed ({e}).", flush=True)
+            print(f"[flow] spoken corrections failed ({_what(e)}).", flush=True)
         if plain != spoken:
             plain = _tidy_text(plain, lang)
     corrected = plain != spoken
@@ -8572,13 +12626,13 @@ def clean(text: str, cfg: dict, context: dict | None = None,
     laid = plain
     if smart and plain:
         try:
-            plain = tidy_numbers(plain)
+            plain = _but_what_you_taught(plain, tidy_numbers(plain))
             if lines:
                 laid = _lay_out(plain, mail=mail)
             else:
                 laid = plain
         except Exception as e:  # noqa: BLE001  unformatted beats lost
-            print(f"[flow] smart formatting failed ({e}); typing it as it is.", flush=True)
+            print(f"[flow] smart formatting failed ({_what(e)}); typing it as it is.", flush=True)
             laid = plain
 
     def _result(s: str, style: str = "verbatim", verbatim: "str | None" = None):
@@ -8599,11 +12653,11 @@ def clean(text: str, cfg: dict, context: dict | None = None,
         # refused, when the words fall through to the verbatim path below intact.
         styled = None
         try:
-            source = basic_cleanup(text, language=lang) if mode == "none" else plain
+            source = basic_cleanup(text, lang, smart, fuzzy) if mode == "none" else plain
             styled = local_restyle(source, style, cfg, gpu_lock=gpu_lock,
                                    known_terms=distinctive_terms() + list(ctx_terms or ()))
         except Exception as e:  # noqa: BLE001  fall back, never lose the words
-            print(f"[flow] {STYLE_LABELS.get(style, style)} style failed ({e}); "
+            print(f"[flow] {STYLE_LABELS.get(style, style)} style failed ({_what(e)}); "
                   "typing your words verbatim.", flush=True)
         if styled is not None:
             styled = _finish(styled)
@@ -8624,12 +12678,23 @@ def clean(text: str, cfg: dict, context: dict | None = None,
         # model then does exactly ONE job, word repair, and the less there is to
         # change the faster it is.
         try:
-            laid = local_repair(laid, {**cfg, "language": lang}, context, gpu_lock=gpu_lock)
+            own = bool(_SAID_MARK_RE.search(text))
+            laid = local_repair(laid, {**cfg, "language": lang, "own_marks": own, "unsure": unsure}, context, gpu_lock=gpu_lock)
             if smart and lines and "\n" not in laid:
                 # "You need too things. One, ..." is a list once it says "two things".
                 laid = _lay_out(laid, mail=mail)
         except Exception as e:  # noqa: BLE001  fall back, never lose the words
-            print(f"[flow] local repair failed ({e}); using basic cleanup.")
+            print(f"[flow] local repair failed ({_what(e)}); using basic cleanup.")
+    if smart:
+        try:
+            # "Of course, these are these are fine": plainly a slip since the model put the comma in.
+            laid = laid if record else _drop_false_starts(laid)
+            # "march twenty third" is a date only since the model gave it its capital.
+            laid = _but_what_you_taught(laid, tidy_numbers(laid))
+            if not _SAID_MARK_RE.search(text):       # "Can you send it period": your own marks stay
+                laid = _last_period(_ask_marks(laid))
+        except Exception as e:  # noqa: BLE001  only a finishing touch
+            print(f"[flow] question marks failed ({_what(e)}).", flush=True)
     return _result(_finish(laid))
 
 
@@ -9104,6 +13169,12 @@ _UNDO_REGRET_RE = re.compile(r"\b(?:actually|oh|no|wait|hmm|sorry|well|you know 
                              r"perd[oó]n|espera|mejor|oye|eh)\b", re.IGNORECASE)
 
 
+# "One, scratch that. Two, keep it.": what you say to the first point of a list, no command.
+_POINT = rf"(?:(?:the|number|question|option|step|item|point|part) )*(?:\d{{1,2}}|{_SAID_NUMBER}|{_NTH}|[A-H])(?: one)?"
+_ONLY_A_POINT_RE = re.compile(rf"(?:^|[.!?\n]\s*){_POINT}[,:] $", re.IGNORECASE)
+_NEXT_POINT_RE = re.compile(rf"[.;,]\s+{_POINT}[,:]\s", re.IGNORECASE)
+
+
 def apply_undo(text: str, cfg: dict):
     """Apply 'never mind' retractions to ONE dictation, inline.
 
@@ -9140,7 +13211,9 @@ def apply_undo(text: str, cfg: dict):
     opening = re.match(r"\s*¡?" + _UNDO_LEAD_IN, text, re.IGNORECASE)
     softened = bool(opening and re.search(r"\w", opening.group()))
     commands = [m for m in rx.finditer(text)
-                if _UNDO_MID_SENTENCE_RE.search(m["phrase"])
+                if not (_ONLY_A_POINT_RE.search(text[:m.start("phrase")])
+                        and _NEXT_POINT_RE.match(text[m.end():]))
+                and _UNDO_MID_SENTENCE_RE.search(m["phrase"])
                 or m["sep"] not in tuple(",;:—–") and (
                     _UNDO_REGRET_RE.search(m.group())
                     or m["phrase"].lower() not in DEFAULT_CONFIG["undo_phrases"])]
@@ -18249,6 +22322,8 @@ class FlowApp:
                 try:
                     self._warm_idle_models()
                     self._work_ahead()
+                except (Exception, _TalkedOn) as e:  # noqa: BLE001  without this thread nothing is typed
+                    print(f"[flow] getting ahead failed ({_what(e)}).", flush=True)
                 finally:
                     self._work_q.task_done()
                 # While it waited here a clip may have ended, and taken the queue
@@ -18276,8 +22351,8 @@ class FlowApp:
                     self._proc_warned = False
                 self._process(audio, queue_wait=queue_wait,
                               target=target[0] if target else None)
-            except Exception as e:  # noqa: BLE001  never let the worker thread die
-                print(f"[flow] worker error: {e}", flush=True)
+            except (Exception, _TalkedOn) as e:  # noqa: BLE001  never let the worker thread die
+                print(f"[flow] worker error: {_what(e)}", flush=True)
             finally:
                 with self._state_lock:
                     self._processing_started = None
@@ -18386,6 +22461,15 @@ class FlowApp:
                 models = self._pageable_models()
                 done = 0
                 if idle >= self._WARM_AFTER_IDLE_SECONDS:
+                    # The microphone first: what it needs of us comes back from the SSD, too.
+                    blocks, since_when = getattr(self.recorder, "blocks_so_far", None), time.monotonic()
+                    while (callable(blocks) and (so_far := blocks()) is not None and len(so_far) < 3
+                           and time.monotonic() - since_when < 0.1):
+                        time.sleep(0.005)
+                    away = _bring_back(models)   # also if the clip waits already: it needs them
+                    if away:
+                        print(f"[flow] {away} MB of früt Flow's memory were on the SSD: back in "
+                              f"{time.monotonic() - since_when:.2f}s.", flush=True)
                     for model in models:
                         if not self._work_q.empty():
                             break
@@ -18437,8 +22521,8 @@ class FlowApp:
         In a longer dictation it goes on nevertheless, and so does the cleanup of all but
         the last few sentences: those that are finished are kept (_Kept), and when you let go
         of the key only what came after them is left to do. (The key coming up does end what
-        is out of date by then.) Any trouble switches all of this off, and the clip is worked
-        on as if it had never run."""
+        is out of date by then.) The kept ones are heard once more meanwhile (_hear_once_more).
+        Any trouble switches all of this off, and the clip is worked on as if it had never run."""
         if not self._can_work_ahead():
             return
         blocks, pauses, heard = self.recorder.blocks_so_far(), _Pauses(), []
@@ -18489,7 +22573,12 @@ class FlowApp:
                     self._ahead = (pauses, so_far, raw, started, kept)
                     self._kept = (so_far, kept if short() or many_languages
                                   else kept.further(raw, len(so_far), pauses))
-                    _AHEAD.wanted = lambda: listen() or getattr(_AHEAD, "settled", False)
+                    # (The judge's questions come last. They end as soon as there is something
+                    # better to do: the finished clip, which has a little time for them itself.)
+                    _AHEAD.wanted = lambda: (
+                        (listen() or getattr(_AHEAD, "settled", False))
+                        and not (getattr(_AHEAD, "judging", False)
+                                 and (self._work_q.queue or pauses.begins())))
                     if self._work_q.empty():
                         self._clean_ahead(kept.join(raw))
                 except _TalkedOn:
@@ -18499,10 +22588,11 @@ class FlowApp:
                     if self._work_q.empty():
                         with self._transcribe_lock:
                             _clear_mlx_cache()
+                self._hear_once_more(listen, pauses)
         except Exception as e:  # noqa: BLE001  the clip itself is still to come
             self._ahead = self._kept = None
             self._ahead_failed = True
-            print(f"[flow] working in pauses failed ({e}); from now on everything "
+            print(f"[flow] working in pauses failed ({_what(e)}); from now on everything "
                   "waits for the key to come up.", flush=True)
         finally:
             _cap_mlx_cache(cap)
@@ -18518,6 +22608,66 @@ class FlowApp:
                 return kept, heard
             kept, back = back._replace(tried=max(kept.at, kept.tried)), _Kept()
             self._kept = (audio, kept)           # at once: the next pass may be given up
+
+    # Settled sentences are heard once more when so many seconds came behind them, in a pass over
+    # so many seconds in all, if there are that many. (With 32 s in all it put right only a little
+    # more than half as many words.)
+    _ONCE_MORE_BEHIND, _ONCE_MORE_SECONDS = 5.0, 60.0
+    # Not in the first second of a pause: it can be the last one, and then the key comes up.
+    _ONCE_MORE_WAITS = 1.0
+
+    def _hear_once_more(self, listen, pauses: _Pauses) -> None:
+        """A sentence is settled as soon as 1.5 s were heard behind it, often by a pass over a few
+        seconds, and of those the model hears worse than of many: above all whispers. So while
+        you talk on, listen to the last minute again, until the next pause begins or the key
+        comes up. Nobody waits for that: what it heard now counts only when it is tidied up
+        as well. `listen`: takes in what came since; is it still the same pause?"""
+        (so_far, kept), ahead = self._kept, self._ahead
+        behind, seconds = (int(s * SAMPLE_RATE) for s in (
+            self._ONCE_MORE_BEHIND, self._ONCE_MORE_SECONDS))
+        cuts = kept.cuts()
+        new = [n for n, k in enumerate(cuts) if n and not k.sure and k.at + behind <= len(so_far)]
+        if not new:
+            return
+        for _ in range(int(self._ONCE_MORE_WAITS / 0.02)):
+            if self._work_q.queue or not listen():
+                break
+            self._wait_for_clip(0.02)
+        start = min(len(so_far) - seconds, cuts[new[0] - 1].at - behind)
+        start = _quiet_spot(so_far, start - SAMPLE_RATE, start) if start > SAMPLE_RATE else 0
+        low = next(k for k in cuts if not start or k.at > start + 2 * SAMPLE_RATE)
+        _AHEAD.settled = True                        # (all but the changes is tidied up already)
+        _AHEAD.wanted = lambda: ((listen() or _AHEAD.settled)
+                                 and not (pauses.begins() or self._work_q.queue))
+        try:
+            with self._transcribe_lock:
+                _stop_if_unwanted()
+                heard = self.transcriber.transcribe(so_far[start:])
+            kept = kept.heard_better([(w, at + start / SAMPLE_RATE) for w, at in
+                                      getattr(heard, "words", ())], low, cuts[new[-1]],
+                                     getattr(heard, "look", None))
+            # What the last pass went on from, and what it heard behind that.
+            raw, before = (ahead[2], ahead[4]) if ahead else ("", kept)
+            before = next((k for k in kept.cuts() if k.at == before.at), before)
+            try:
+                self._clean_ahead(before.join(raw))
+            except _TalkedOn:
+                # (You talk on, and only the last piece is missing: it changes with every word.)
+                if _AHEAD.settled or self._work_q.queue:
+                    raise
+            self._kept = (so_far, kept)
+            self._ahead = ahead and (*ahead[:4], before)
+        except _TalkedOn:
+            pass
+        except Exception as e:  # noqa: BLE001  what was heard before is all there
+            self._ONCE_MORE_BEHIND = 10 ** 6
+            print(f"[flow] hearing sentences once more failed ({_what(e)}); from now on they stay "
+                  "as they were heard first.", flush=True)
+        finally:
+            _AHEAD.wanted = None
+            if self._work_q.empty():
+                with self._transcribe_lock:
+                    _clear_mlx_cache()
 
     def _hear_rest(self, audio) -> "str | None":
         """The transcript of a long clip, listening only behind the sentences that were kept
@@ -18535,6 +22685,8 @@ class FlowApp:
         them are the same in every pause and in the finished clip."""
         if _LOCAL_REPAIRER is not None:
             _LOCAL_REPAIRER.answers = {} if keep else None
+        if not keep:                         # what stood on your screen was for this dictation only
+            _names_on_screen.cache_clear()
 
     def _wait_for_clip(self, seconds: float) -> None:
         """Sleep, but not a moment longer than until something is queued."""
@@ -18552,8 +22704,11 @@ class FlowApp:
         app_name, bundle_id, _pid = _focused_app_info()
         cfg = self._in_engine_language(effective_config(self.cfg, app_name, bundle_id)[0])
         if cfg.get("cleanup") == "local" and cfg.get("style", "verbatim") == "verbatim":
-            clean(raw, cfg, {"app": app_name, "bundle_id": bundle_id},
-                  gpu_lock=self._transcribe_lock, undo=cfg.get("undo_enabled", True))
+            try:
+                clean(raw, cfg, {"app": app_name, "bundle_id": bundle_id},
+                      gpu_lock=self._transcribe_lock, undo=cfg.get("undo_enabled", True))
+            except Exception as e:  # noqa: BLE001  one odd sentence: no reason to stop doing this
+                print(f"[flow] tidying up in a pause failed ({_what(e)}).", flush=True)
 
     def _heard_ahead(self, audio) -> "tuple | None":
         """(transcript, when its pass started) if a pass during a pause heard this very
@@ -18583,9 +22738,15 @@ class FlowApp:
                                 len(heard) - 5 * SAMPLE_RATE)
         end = self.transcriber.transcribe(audio[start:])
         before, now = _plain_words(raw), _plain_words(end)
-        same = (now[-2:] == before[-2:] != [] and len(now) <= len(before)
-                and abs((start - kept.at) / SAMPLE_RATE + getattr(end, "last_at", math.inf)
-                        - getattr(raw, "last_at", -math.inf)) < 0.3)
+        later = ((start - kept.at) / SAMPLE_RATE + getattr(end, "last_at", math.inf)
+                 - getattr(raw, "last_at", -math.inf))      # when the last word began, now and then
+        same = (now[-2:] == before[-2:] != [] and len(now) <= len(before) and abs(later) < 0.3)
+        if not same and later < 0 and _lost_its_end(before, now, start == kept.at):
+            # "...and some milk. Yes." A soft word behind a pause is mostly heard while there
+            # is little quiet behind it, and no longer when half a second has followed.
+            print("[flow] the finished clip lost its last words: typing what was heard in "
+                  "the pause.", flush=True)
+            same = True
         if not same and start != kept.at:
             return None
         if not same and len(now) < len(before) - 2:
@@ -18625,6 +22786,7 @@ class FlowApp:
         t0 = time.monotonic()
         try:
             with self._transcribe_lock:
+                _bring_back(self._pageable_models())
                 warm = getattr(self.transcriber, "warm_up", None)
                 if callable(warm):
                     warm()
@@ -18722,7 +22884,7 @@ class FlowApp:
                         raw = self.transcriber.transcribe(audio, prompt=prompt,
                                                           hotwords=hotwords)
                 except Exception as e:  # noqa: BLE001  these words exist nowhere else
-                    print(f"[flow] transcription failed ({e}); trying once more.",
+                    print(f"[flow] transcription failed ({_what(e)}); trying once more.",
                           flush=True)
                     _clear_mlx_cache()
                     raw = self.transcriber.transcribe(audio, prompt=prompt,
@@ -18733,8 +22895,12 @@ class FlowApp:
             if ctx_thread is not None:
                 ctx_thread.join(timeout=_CONTEXT_JOIN_TIMEOUT)
                 seen = dict(ctx_box)
-                context["terms"] = context_terms(seen.get("field", ""),
-                                                 seen.get("title", ""))
+                try:
+                    context["terms"] = context_terms(seen.get("field", ""),
+                                                     seen.get("title", ""))
+                    context["names"] = names_in_sight(seen.get("field", ""), seen.get("title", ""))
+                except Exception as e:  # noqa: BLE001  a help with names only
+                    print(f"[flow] couldn't read the names on the screen ({_what(e)}).", flush=True)
             # gpu_lock serializes any on-device model pass (cleanup=="local", or a
             # writing style) against a concurrent file-transcribe on the shared
             # GPU; ignored otherwise.
@@ -18748,8 +22914,13 @@ class FlowApp:
             # retracts the PREVIOUS pasted dictation (backspacing it away).
             # clean() judges it on the words you SAID, before any model sees them, and
             # a dictation that retracts something is typed as spoken.
-            result = clean(raw, cfg, context, gpu_lock=self._transcribe_lock,
-                           undo=cfg.get("undo_enabled", True))
+            try:
+                result = clean(raw, cfg, context, gpu_lock=self._transcribe_lock,
+                               undo=cfg.get("undo_enabled", True), waiting=True)
+            except (Exception, _TalkedOn) as e:  # noqa: BLE001  one of its many rules stumbled: never your words
+                print(f"[flow] tidying up failed ({_what(e)}); typing your words as they were heard.",
+                      flush=True)
+                result = CleanResult(str(raw or ""))
             text = str(result)
             applied_style = getattr(result, "style", "verbatim")
             verbatim = str(getattr(result, "verbatim", text))
@@ -18829,7 +23000,7 @@ class FlowApp:
                 except Exception:  # noqa: BLE001
                     pass
         except Exception as e:  # noqa: BLE001  never silently eat a recording
-            print(f"[flow] ERROR while processing: {e}")
+            print(f"[flow] ERROR while processing: {_what(e)}")
             if not text:
                 play("Basso", self.cfg)
                 self.show_notice("failed")
@@ -19126,8 +23297,9 @@ class FlowApp:
         if begin:
             # Quietly, with no Basso: the pill already says "Transcribing", and
             # a capture queued behind a stuck stop was only ever rejected.
-            with self._state_lock:
+            with self._state_lock:           # (both under it: the stop may begin in between)
                 waits = self._mic_stopping and self.cfg["mode"] == "hold"
+                why = None if waits else self._mic_unavailable()
                 if waits:
                     self._press_during_stop = True
             if waits:
@@ -19135,7 +23307,6 @@ class FlowApp:
                       "(recording starts when it has, if the key is still down).",
                       flush=True)
                 return
-            why = self._mic_unavailable()
             if why:
                 print(f"[flow] hotkey ignored: {why}.", flush=True)
                 return
@@ -22081,7 +26252,7 @@ def main() -> int:
         context = None
         if args.try_context:
             terms = context_terms(args.try_context)
-            context = {"terms": terms}
+            context = {"terms": terms, "names": names_in_sight(args.try_context)}
             print("context terms: " + (", ".join(terms) or "(none)"))
         result = clean(args.try_text, cfg, context)
         print("in : " + args.try_text)

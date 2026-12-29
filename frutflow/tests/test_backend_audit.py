@@ -1023,43 +1023,195 @@ class _EngineCase(unittest.TestCase):
         def decode(audio):
             self.decoded.append(len(audio) / flow.SAMPLE_RATE)
             words = queue_.pop(0)
-            tokens = [types.SimpleNamespace(start=a, end=b) for _w, a, b in words]
-            return types.SimpleNamespace(text=" ".join(w for w, _a, _b in words),
-                                         sentences=[types.SimpleNamespace(tokens=tokens)])
-        engine._decode = decode
+            tokens = [types.SimpleNamespace(text=" " + w, start=a, end=b, duration=b - a)
+                      for w, a, b in words]
+            return result([types.SimpleNamespace(tokens=tokens)])
+
+        def result(sentences):
+            text = "".join(t.text for s in sentences for t in s.tokens).strip()
+            return types.SimpleNamespace(text=text, sentences=sentences)
+        engine._decode, engine._sents_to_result = decode, result
+        engine._toks_to_sents = lambda tokens: [types.SimpleNamespace(tokens=tokens)]
         return engine
 
 
 class LostSpeechTests(_EngineCase):
-    """Parakeet can go blank over clear speech: look for it, then decode again."""
+    """Parakeet can go blank over clear speech, up to the end of the clip: hear that place again,
+    with a second of what is known on both sides, and put the words where they belong."""
 
     @staticmethod
-    def _spoken(start, end, step=0.5):
-        return [("word", t, t + step) for t in np.arange(start, end, step)]
+    def _spoken(start, end, step=0.5, word="word", at=0.0):
+        """A word every `step` seconds, called after its place in the clip ("wordbc" is number
+        12); every fourth ends a sentence. `at`: where in the clip the piece begins that they
+        are heard in."""
+        def name(n):
+            return word + "".join(chr(97 + int(d)) for d in str(n)) + "." * (n % 4 == 3)
+        return [(name(round(t / step)), t - at, t - at + step) for t in np.arange(start, end, step)]
+
+    def _hears(self, *blank, only_first=True, other=None):
+        """An engine that hears the words of self.speech in whatever piece it gets, except (in
+        its first pass) those that begin in one of the `blank` stretches. `other`: what it says
+        about a later pass instead, given its words."""
+        engine = self._engine()
+        result = engine._sents_to_result
+        clip = self.speech
+        engine.normalize = False
+
+        def decode(audio):
+            first = not self.decoded
+            self.decoded.append(len(audio) / flow.SAMPLE_RATE)
+            k = int(np.flatnonzero(audio)[0])
+            at = next(int(i) for i in np.flatnonzero(clip == audio[k])
+                      if np.array_equal(clip[i:i + 9], audio[k:k + 9])) - k
+            self.pieces.append((at / flow.SAMPLE_RATE, (at + len(audio)) / flow.SAMPLE_RATE))
+            words = [w for w in self._spoken(self.begins, len(clip) / flow.SAMPLE_RATE)
+                     if at <= (w[1] + 0.1) * flow.SAMPLE_RATE and (w[2] - 0.1) * flow.SAMPLE_RATE
+                     <= at + len(audio)
+                     and not ((first or not only_first) and any(a <= w[1] < b for a, b in blank))]
+            words = [(w, max(0.0, s - at / flow.SAMPLE_RATE), e - at / flow.SAMPLE_RATE) for w, s, e in words]
+            if other and not first:
+                words = other(words)
+            return result([types.SimpleNamespace(tokens=[types.SimpleNamespace(
+                text=" " + w, start=s, end=e, duration=e - s) for w, s, e in words])])
+        engine._decode, self.pieces = decode, []
+        return engine
 
     def _transcribe(self, engine, clip):
         with _quiet():
             return len(engine.transcribe(clip).split())
 
     def setUp(self):
-        self.speech = self._clip((1.0, self.QUIET), (19.0, self.HOT))
+        self.speech, self.begins = self._clip((1.0, self.QUIET), (19.0, self.HOT)), 1.0
+        self.all = " ".join(w for w, _a, _b in self._spoken(1, 20))
 
-    def test_a_silent_stretch_of_speech_is_decoded_again_without_the_lead_in(self):
-        holed = self._spoken(1, 8) + self._spoken(14, 20)
-        engine = self._engine(holed, self._spoken(0.15, 19.15))
-        self.assertEqual(self._transcribe(engine, self.speech), 38)
-        self.assertAlmostEqual(self.decoded[1], 19.15, delta=0.05)     # 150 ms of silence kept
+    def test_the_words_of_a_blank_stretch_come_back_where_they_belong(self):
+        for blank in ((8.0, 14.0), (4.0, 6.0), (16.0, 18.0)):
+            with _quiet():
+                heard = self._hears(blank).transcribe(self.speech)
+            self.assertEqual(heard, self.all)
+            self.assertEqual(len(self.decoded), 2)             # that stretch, no more
+            self.assertAlmostEqual(self.decoded[1], blank[1] - blank[0] + 2.4, delta=0.7)
+            self.assertFalse(heard.hole)
+            self.assertAlmostEqual(heard.mended, blank[0], delta=0.01)
+            for (word, at), (same, true, _end) in zip(heard.words, self._spoken(1, 20)):
+                self.assertEqual(word, same)
+                self.assertAlmostEqual(at, true, delta=0.02)   # in the time of the clip
+
+    def test_a_stumble_in_a_sentence_that_goes_on_stays_out(self):
+        # "Advice from people who, ac, actually, who have not done it": the model had passed
+        # over it. Few words in the middle of a sentence are left out, and so is a restart.
+        with _quiet():
+            heard = self._hears((5.0, 7.0)).transcribe(self.speech)
+        self.assertEqual(len(heard.split()), 34)
+        self.assertFalse(heard.hole)                       # nothing to wait or to try again for
+        self.assertEqual(len(self.decoded), 2)
+
+        def restart(words):          # what was missing begins like what comes behind it
+            at = self.pieces[-1][0]
+            n = next(n for n, w in enumerate(words) if w[1] + at > 4.9)
+            return words[:n] + [(again[0], *w[1:]) for again, w in zip(words[n + 6:], words[n:n + 2])] \
+                + words[n + 2:]
+        with _quiet():
+            heard = self._hears((5.0, 8.0), other=restart).transcribe(self.speech)
+        self.assertEqual(len(heard.split()), 32)
+
+    def test_many_words_in_the_middle_of_a_sentence_are_no_stumble(self):
+        with _quiet():
+            self.assertEqual(self._hears((5.0, 8.0)).transcribe(self.speech), self.all)
 
     def test_the_start_and_the_end_count_too(self):
-        for heard in (self._spoken(6, 20), self._spoken(1, 15), []):
-            engine = self._engine(heard, self._spoken(0, 19))
-            self.assertEqual(self._transcribe(engine, self.speech), 38)
+        for blank in ((1.0, 6.0), (15.0, 20.0)):
+            with _quiet():
+                self.assertEqual(self._hears(blank).transcribe(self.speech), self.all)
+            self.assertAlmostEqual(self.decoded[1], 6.3, delta=0.7)
+
+    def test_several_places_each_get_their_words(self):
+        with _quiet():
+            self.assertEqual(self._hears((4.0, 8.0), (11.0, 16.0)).transcribe(self.speech), self.all)
+        self.assertEqual(len(self.decoded), 3)
+
+    def test_blank_once_more_further_on_is_heard_once_more(self):
+        # 23 s came out empty. Heard again there were 8 words, and then nothing for 12 s.
+        def blank_again(words):
+            return [w for w in words if len(self.decoded) > 2 or not 8.0 <= w[1] + self.pieces[-1][0] < 14.0]
+        with _quiet():
+            heard = self._hears((1.0, 16.0), other=blank_again).transcribe(self.speech)
+        self.assertEqual(heard, self.all)
+        self.assertEqual(len(self.decoded), 3)
+        self.assertLess(self.decoded[2], self.decoded[1] - 5.0)      # only what was still missing
+        self.assertAlmostEqual(heard.mended, 0.0, delta=1.01)        # nothing behind that is settled
+
+    def test_often_the_silence_in_front_was_to_blame(self):
+        # Heard on its own the place gave nothing; the whole clip without its lead-in does.
+        engine = self._engine(self._spoken(1, 8) + self._spoken(14, 20), [],
+                              self._spoken(1, 20, at=0.85))
+        with _quiet():
+            heard = engine.transcribe(self.speech)
+        self.assertEqual(heard, self.all)
+        self.assertEqual(len(self.decoded), 3)
+        self.assertAlmostEqual(self.decoded[2], 19.15, delta=0.05)    # 150 ms of silence kept
+        self.assertAlmostEqual(heard.words[0][1], 1.0, delta=0.02)
+
+    def test_the_last_words_are_missed_sooner(self):
+        # "See you there.", 1.2 s long, was gone. In the middle a stretch like that is a
+        # breath or a cough more often than words.
+        self.speech, self.begins = self._clip((0.2, self.QUIET), (10.0, self.HOT)), 0.2
+        with _quiet():
+            heard = self._hears((8.6, 10.2)).transcribe(self.speech)
+        self.assertEqual(len(heard.split()), 20)
+        self.assertEqual(self._transcribe(self._hears((5.0, 6.1)), self.speech), 18)
+        self.assertEqual(len(self.decoded), 1)
+
+    def test_a_softer_voice_behind_you_is_not_listened_to(self):
+        # The radio went on while you were thinking: 20 dB softer, but plainly words.
+        for softer, passes in ((0.1, 1), (0.7, 2)):
+            self.speech = self._clip((1.0, self.QUIET), (7.0, self.HOT), (5.0, self.HOT * softer),
+                                     (7.0, self.HOT))
+            self._transcribe(self._hears((8.0, 13.0)), self.speech)
+            self.assertEqual(len(self.decoded), passes)
+
+    def test_a_missing_sentence_is_no_softer_for_its_pauses(self):
+        # Whispered, with a breath after every word or two: its loud moments are as loud as the
+        # others, but they are few, and over all of the gap it seemed to be somebody else.
+        sentence = [(0.2, self.HOT * 0.8), (0.4, self.HOT * 0.2), (0.65, self.QUIET)] * 4
+        self.speech = self._clip((1.0, self.QUIET), (7.0, self.HOT), *sentence, (7.0, self.HOT))
+        self._transcribe(self._hears((8.0, 13.0)), self.speech)
+        self.assertEqual(len(self.decoded), 2)
+
+    def test_words_are_never_glued_together_at_a_seam(self):
+        # "at most four timeswait 2 seconds": behind the gap the model went on as if it
+        # were in the middle of a word.
+        engine = self._hears((8.0, 14.0))
+        decode = engine._decode
+
+        def without_a_space(audio):
+            out = decode(audio)
+            if len(self.decoded) == 1:
+                out.sentences[0].tokens[14].text = out.sentences[0].tokens[14].text.strip()
+            return out
+        engine._decode = without_a_space
+        with _quiet():
+            self.assertEqual(engine.transcribe(self.speech), self.all)
+
+    def test_laughter_and_noise_are_not_written_down(self):
+        for said in (lambda _w: [("ha", x, x + 0.5) for x in np.arange(0.1, 6, 0.5)],
+                     lambda _w: [("hm", 2.0, 2.4), ("hm.", 3.0, 3.4)], lambda _w: []):
+            engine = self._hears((8.0, 14.0), other=said)
+            self.assertEqual(self._transcribe(engine, self.speech), 26)
+            self.assertEqual(len(self.decoded), 3)
+
+    def test_a_number_said_alone_is_no_noise(self):
+        engine = self._hears((8.0, 14.0), other=lambda words: [
+            w for w in words if w[1] < 1.4] + [("555-213-8807.", 3.0, 5.0)])
+        with _quiet():
+            self.assertIn("555-213-8807.", engine.transcribe(self.speech))
 
     def test_a_second_decode_without_clearly_more_words_is_not_used(self):
         holed = self._spoken(1, 8) + self._spoken(14, 20)
         for again in (holed[2:], holed + holed[:2]):
-            self.assertEqual(self._transcribe(self._engine(holed, again), self.speech), len(holed))
-            self.assertEqual(len(self.decoded), 2)
+            engine = self._engine(holed, [], again)
+            self.assertEqual(self._transcribe(engine, self.speech), len(holed))
+            self.assertEqual(len(self.decoded), 3)
 
     def test_complete_transcripts_pauses_and_short_clips_are_decoded_once(self):
         pause = self._clip((1.0, self.QUIET), (8.0, self.HOT), (5.0, self.QUIET), (6.0, self.HOT))
@@ -1071,16 +1223,13 @@ class LostSpeechTests(_EngineCase):
             self.assertEqual(len(self.decoded), 1)
 
     def test_a_clip_of_a_few_seconds_that_comes_back_empty_is_decoded_again(self):
-        # Two recordings of strangers, 6 and 11 s of clear speech, gave no word at all.
+        # Two recordings of strangers, 6 and 11 s of clear speech, gave no word at all. The
+        # silence in front was to blame, so the second try is without it.
         for seconds in (5.0, 10.0):
             clip = self._clip((1.0, self.QUIET), (seconds, self.HOT))
-            engine = self._engine([], self._spoken(0.15, seconds + 0.15))
+            engine = self._engine([], self._spoken(1, seconds + 1, at=0.75))
             self.assertEqual(self._transcribe(engine, clip), 2 * seconds)
-
-    def test_without_a_lead_in_there_is_nothing_to_retry(self):
-        clip = self._clip((0.1, self.QUIET), (19.9, self.HOT))
-        self.assertEqual(self._transcribe(self._engine(self._spoken(5, 20)), clip), 30)
-        self.assertEqual(len(self.decoded), 1)
+            self.assertAlmostEqual(self.decoded[1], seconds + 0.45, delta=0.05)
 
     def test_the_zeros_a_recording_starts_with_are_not_the_room(self):
         # As one tenth of the clip they would drag "quiet" down to -180 dBFS, and
@@ -1093,6 +1242,92 @@ class LostSpeechTests(_EngineCase):
     def test_a_failing_second_decode_keeps_the_first(self):
         holed = self._spoken(1, 8) + self._spoken(14, 20)
         self.assertEqual(self._transcribe(self._engine(holed), self.speech), len(holed))
+
+
+class _TokenCase(unittest.TestCase):
+    @staticmethod
+    def _tokens(text, at=0.0, step=0.4):
+        """A token for each word and each mark; a word every 0.4 s."""
+        out = []
+        for piece in re.findall(r" ?[^\s.,?!]+|[.,?!]", text and " " + text):
+            word = piece.startswith(" ")
+            start = at if word else (out[-1].end if out else at)
+            out.append(types.SimpleNamespace(text=piece, start=start, end=start + (0.24 if word else 0.0)))
+            at += step * word
+        return out
+
+
+class SeamTests(_TokenCase):
+    """What was heard on its own has to fit into its sentence."""
+
+    def _joined(self, left, new, right, **kw) -> str:
+        left, new, right = map(self._tokens, (left, new, right))
+        return "".join(t.text for t in [*left, *flow._seam(left, new, right, **kw), *right]).strip()
+
+    def test_a_sentence_goes_on_with_a_small_letter(self):
+        self.assertEqual(self._joined("we call the ledger API", "And write a test.", ""),
+                         "we call the ledger API and write a test.")
+        self.assertEqual(self._joined("we call", "The bank first.", "and then the office"),
+                         "we call the bank first and then the office")
+
+    def test_a_new_sentence_and_a_name_keep_their_capital(self):
+        self.assertEqual(self._joined("It starts this week.", "Her new manager is Jordan.", ""),
+                         "It starts this week. Her new manager is Jordan.")
+        self.assertEqual(self._joined("and then", "Austin called us", ""), "and then Austin called us")
+        self.assertEqual(self._joined("and then", "I'm leaving", ""), "and then I'm leaving")
+        self.assertEqual(self._joined("", "The first words were gone.", "Then it went on."),
+                         "The first words were gone. Then it went on.")
+        self.assertEqual(self._joined("I am Dana.", "looking forward to it.", ""),
+                         "I am Dana. Looking forward to it.")
+
+    def test_a_word_heard_on_both_sides_is_written_once(self):
+        self.assertEqual(self._joined("in the shop", "Shop we saw the", "the new one"),
+                         "in the shop we saw the new one")
+        self.assertEqual(self._joined("yes", "Yes.", "no"), "yes no")
+
+    def test_german_nouns_keep_their_capital(self):
+        self.assertEqual(self._joined("Er gab mir die", "Hand und ging.", "", english=False),
+                         "Er gab mir die Hand und ging.")
+
+
+class MendTests(_TokenCase):
+    """The place is heard with the words around it: only what lies between them is new."""
+
+    def _mended(self, left, again, right, gap, begins) -> str:
+        """`gap`: how many words are missing. `begins`: the word of `left` that `again` starts at."""
+        known, n = self._tokens(left), len(left.split())
+        behind = self._tokens(right, at=(n + gap) * 0.4)
+        end, start = known[-1].end if known else 0.0, behind[0].start if behind else 99.0
+        out = flow._mend(known, self._tokens(again, at=begins * 0.4 + 0.07), behind, end, start)
+        return "".join(t.text for part in out for t in part).strip()
+
+    def test_only_what_lies_between_the_known_words_is_added(self):
+        self.assertEqual(self._mended("so we are over by seven", "over by seven thousand wait no the budget",
+                                      "the budget was higher", 3, 3),
+                         "so we are over by seven thousand wait no the budget was higher")
+
+    def test_a_word_truly_said_twice_stays(self):
+        self.assertEqual(self._mended("the code is five", "is five five one two and then", "and then nine", 3, 2),
+                         "the code is five five one two and then nine")
+
+    def test_the_marks_and_capitals_around_it_are_heard_again(self):
+        # The first pass had closed the sentence there, or gone on in the middle of one.
+        self.assertEqual(self._mended("Yeah I don't know.", "I don't know, let us see. What kind", "what kind of snack", 3, 1),
+                         "Yeah I don't know, let us see. What kind of snack")
+        self.assertEqual(self._mended("Try it at most", "at most four times. Wait two", "wait two seconds", 2, 2),
+                         "Try it at most four times. Wait two seconds")
+
+    def test_a_known_word_heard_differently_is_cut_by_the_clock(self):
+        self.assertEqual(self._mended("we changed the role", "the roll of the new hire is", "is open", 4, 2),
+                         "we changed the role of the new hire is open")
+
+    def test_at_the_end_nothing_follows(self):
+        self.assertEqual(self._mended("call the ledger API", "ledger API. And write a test.", "", 0, 2),
+                         "call the ledger API. And write a test.")
+
+    def test_nothing_new_changes_nothing(self):
+        self.assertEqual(self._mended("one two three", "two three. Four five", "four five", 0, 1),
+                         "one two three four five")
 
 
 class SilentPressTests(_EngineCase):
@@ -1740,10 +1975,11 @@ class SmallReviewPointsTests(_EngineCase, ProcessCase):
 
     def test_no_second_decode_for_a_lead_in_too_short_to_matter(self):
         clip = self._clip((0.2, self.QUIET), (19.8, self.HOT))
-        engine = self._engine([("word", t, t + 0.5) for t in np.arange(5, 20, 0.5)])
+        engine = self._engine([("word", t, t + 0.5) for t in np.arange(5, 20, 0.5)], [])
         with _quiet():
             engine.transcribe(clip)
-        self.assertEqual(len(self.decoded), 1)
+        self.assertEqual(len(self.decoded), 2)           # the first seconds on their own
+        self.assertLess(self.decoded[1], 7.0)
 
 
 @unittest.skipIf(_mx is None, "needs parakeet-mlx")

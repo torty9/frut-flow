@@ -241,24 +241,23 @@ class FillerTests(unittest.TestCase):
 
 
 class StrayLetterTests(unittest.TestCase):
-    """A cut-off word start ("c" in "I wanna c work") goes; a letter you meant stays."""
+    """A cut-off word start ("p" in "I wanna p clean") goes; a letter you meant stays."""
 
-    def test_real_dictation(self):
+    def test_a_cut_off_start_goes(self):
         self.assertEqual(
-            en("Okay, I wanna c work on the page's SEO and get it high on Google "
-               "searches. So s deploy agents to accomplish that task."),
-            "Okay, I wanna work on the page's SEO and get it high on Google "
-            "searches. So deploy agents to accomplish that task.")
+            en("Okay, I wanna p clean the neighbor's garage and get it ready for winter "
+               "storage. So s borrow boxes to carry all that stuff."),
+            "Okay, I wanna clean the neighbor's garage and get it ready for winter "
+            "storage. So borrow boxes to carry all that stuff.")
 
-    def test_dictations_that_slipped_through(self):
-        # Three from one afternoon after the first version shipped.
+    def test_three_that_the_first_version_let_through(self):
         for said, want in (
-            ("Like the one s slash two second mark, it focuses in.",
-             "Like the one slash two second mark, it focuses in."),
-            ("It's a r at like the six-second mark.",
-             "It's a at like the six-second mark."),     # your "a" stays
-            ("so we need to n dial the voice in.",
-             "So we need to dial the voice in."),
+            ("Near the one s slash two minute sign, it slows down.",
+             "Near the one slash two minute sign, it slows down."),
+            ("It's a r near like the ten-minute break.",
+             "It's a near like the ten-minute break."),     # your "a" stays
+            ("so we have to n pull the curtain up.",
+             "So we have to pull the curtain up."),
         ):
             with self.subTest(said=said):
                 self.assertEqual(en(said), want)

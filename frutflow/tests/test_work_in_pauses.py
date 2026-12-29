@@ -499,6 +499,40 @@ class WorkAheadTests(_WorkerCase):
         self.assertIs(kept[0], kept[1])
         self.assertIsNone(flow._LOCAL_REPAIRER.answers)         # ... until the text is typed
 
+    def test_the_finished_clip_is_one_that_somebody_waits_for(self):
+        app = self._app(Engine())                               # (else the judge takes its time)
+        with mock.patch.object(flow, "clean", side_effect=flow.clean) as clean:
+            self._dictate(app, clip(0.6, voice(1.0), 0.5), room(0.3, seed=9))
+        self.assertEqual([call.kwargs.get("waiting") for call in clean.call_args_list], [True])
+
+    def test_the_judge_gives_way_to_the_key(self):
+        # Its questions come last in a pause. With the key up the finished clip has a little time
+        # for them itself, so it does not wait until all of them are answered.
+        passes, rep = [], flow._LocalRepairer.__new__(flow._LocalRepairer)
+
+        def gains(part, _read):
+            passes.append("ahead" if getattr(flow._AHEAD, "wanted", None) is not None else "clip")
+            time.sleep(0.02)
+            return [-9.0] * len(part)
+        words = {}
+        rep.answers, rep._gains = None, gains
+        rep.generate_chat = lambda messages, **_kw: messages[-1]["content"]
+        rep.tokenizer = types.SimpleNamespace(encode=lambda text, add_special_tokens: [
+            words.setdefault(w, len(words)) for w in text.split()])
+        long = [(" ".join(f"{n}-{i}" for i in range(100)), [(0, 3, "x")]) for n in range(40)]
+        for name, value in (("_LOCAL_REPAIRER", rep), ("_get_local_repairer", lambda _repo: rep),
+                            ("load_correction_examples", dict), ("distinctive_terms", lambda *_a, **_k: []),
+                            ("_second_look", lambda _said, text, weigh: weigh(long) and text)):
+            patch = mock.patch.object(flow, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        app = self._app(Engine(), cleanup="local")
+        self._dictate(app, clip(0.6, voice(1.0), 0.5), room(0.3, seed=9),
+                      before_release=lambda: self.assertTrue(_wait(lambda: len(passes) > 2)))
+        self.assertLess(passes.count("ahead"), 30)              # of 40 (0.16 s and the key was up)
+        self.assertIn(passes.count("clip"), (1, 2))             # as many as there is time for
+        self.assertEqual(self.typed, ["Tone140"])
+
     def test_memory_goes_back_bit_by_bit_while_the_mic_is_on(self):
         caps = [99]
         fake = types.SimpleNamespace(set_cache_limit=lambda n: (caps.append(n), caps[-2])[1])
@@ -624,8 +658,8 @@ class KeptSentencesTests(_WorkerCase):
         app = self._app(Sentences())
         log = self._dictate(app, *self._parts(*self.TALK), room(0.2, seed=9))
         self.assertEqual(self.typed, [said(*self.TALK)])
-        lengths = [n / RATE for _kind, n in app.transcriber.calls]
-        self.assertTrue(max(lengths) < 15 and lengths[-1] < 7, lengths)    # of 23 s
+        lengths = [n / RATE for kind, n in app.transcriber.calls if kind == "clip"]
+        self.assertTrue(lengths and max(lengths) < 7, lengths)             # of 23 s
         self.assertRegex(log, r" ahead=0\.\d+s kept=\d+\.\ds")
 
     def test_the_model_for_many_languages_hears_everything_from_the_beginning(self):
@@ -909,6 +943,13 @@ class KeptTests(unittest.TestCase):
         self.assertEqual(whole, "We went home. And slept. Well. So.")
         self.assertEqual(whole.pauses, (*kept.pauses, (["slept"], ["well", "so"])))
         self.assertAlmostEqual(whole.last_at, kept.at / RATE + 3.2)
+
+    def test_a_place_that_was_heard_again_is_not_settled(self):
+        # The model may not go blank there next time. What is in front of it is fine.
+        heard = self._heard(*self.WORDS)
+        for mended, text in ((3.0, ""), (7.5, "We went home.")):
+            heard.mended = mended
+            self.assertEqual(self._further(flow._Kept(), heard, self._audio()).text, text)
 
     def test_a_cut_behind_a_cut_goes_by_its_own_seconds(self):
         first = flow._Kept(100 * RATE, "Before.", (), ("we", "went"), flow._Kept())

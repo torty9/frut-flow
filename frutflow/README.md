@@ -28,6 +28,11 @@ Four layers stack so you rarely have to fix anything — all **on-device, automa
    punctuation and capitalization built in. It renders names as near-misses
    (e.g. *Vercel* → "Versal") rather than unrelated words, which the next layer
    repairs. (`faster-whisper distil-large-v3` is still available as a CPU fallback.)
+   Now and then such a model goes blank and leaves out half a sentence. früt Flow
+   notices sound without words, listens to that spot once more, and puts in what was
+   missing. A softer voice behind you, a radio for example, is not picked up that way.
+   It can also stop writing periods in the middle of a long dictation. Then it writes that
+   stretch once more, and a pause counts as the end of a sentence. The words stay the same.
 2. **Phonetic proper-noun repair.** After transcription, near-miss words are
    snapped to your known vocabulary using sound-alike + edit-distance matching
    ("Versal" → "Vercel", "Frut" → "früt"), with guards so real words are never
@@ -42,7 +47,9 @@ Four layers stack so you rarely have to fix anything — all **on-device, automa
    "Versal" becomes "Vercel" without anyone teaching it. It's deliberately
    stricter than your own vocabulary: a higher match score, and it only replaces
    a token that isn't an ordinary word ("Austin" is never rewritten to the
-   "Austen" on screen). No model involved, so it works in every cleanup mode. The
+   "Austen" on screen). A name that sounds exactly like another is spelled the way it
+   stands there: "Hi John" becomes "Hi Jon" in the chat with Jon Smith (English only).
+   No model involved, so it works in every cleanup mode. The
    text is read through the permission paste already needs, used in memory, and
    never stored or logged (`"context_awareness": false` turns it off; so does
    Settings ▸ Writing ▸ **Match names on screen**).
@@ -232,10 +239,33 @@ needs `cleanup` to be anything but `"none"`.
 | "Step one, open the app. Step two, …" · "First, … second, … third, …" · "Number one, …" | the same numbered list |
 | "Shopping list, bullet point milk, bullet point eggs" | `Shopping list:` then `- Milk` · `- Eggs` |
 | "Here's the list: apples, oranges, bread." | bullets, because you called it a list; "I need apples, oranges and bread" stays a sentence |
+| "Goals for this week. Finish the draft, clean the garage, and call Grandma." (you paused behind the title) | `Goals for this week:` then `- Finish the draft` · `- Clean the garage` · `- Call Grandma`. The same behind "Agenda for Monday", "Supplies", "Action items", "Things I need to do today" and other titles, from three points up. "The plan is to wash, dry, and fold everything" stays a sentence |
+| "Steps to reproduce. Open the app. Click on Settings. Toggle dark mode." · "Questions for the landlord. Is the heating included? When can we move in? Who pays for repairs?" | the title, then a numbered list · the title, then a bullet for each question |
 | a long dictation | paragraphs, split where the topic changes ("Anyway, …", "Also, …") or where you paused |
-| "Hi Sarah, thanks for … Thanks, Tom." | greeting, body and sign-off on their own lines |
-| "Let's meet at two, actually three." · "Tuesday, no wait, Friday" | `Let's meet at 3.` · `Friday` |
-| "at nine fifteen AM" · "twenty-five dollars" | `at 9:15 a.m.` · `$25` |
+| "Hi Sarah, thanks for … Thanks, Tom." | greeting, body and sign-off on their own lines. In a mail app a plain "Hi, …" is enough, and a closing "Thanks, and sorry for the delay." gets its own line, too. In other apps a text of 60 words and more that begins with "Hey Marcus, …" is laid out the same way |
+| "Hey, Marcus. I've sent you the file." | `Hey Marcus, I've sent you the file.` |
+| "Let's meet at two, actually three." · "Tuesday, no wait, Friday" | `Let's meet at three.` · `Friday`. "Yes for one, no for two" is an answer and stays |
+| "I just, I just want to know" | `I just want to know`. "A long, long day" stays |
+| "at nine fifteen AM" · "how about four fifteen?" · "push the call to two fifteen" | `at 9:15 AM` · `How about 4:15?` · `Push the call to 2:15`. "See you at five" stays |
+| "twenty-five dollars" · "two hundred and fifty euros" · "two and a half million dollars" · "under a hundred words" | `$25` · `€250` · `$2.5 million` · `under 100 words`. "I told you a hundred times" stays |
+| "due on the twelfth" · "the twenty third of June" · "December twenty fourth and twenty fifth" | `due on the 12th` · `the 23rd of June` · `December 24 and 25` |
+| "a sixteen week plan" · "a ten year old" · "minus four degrees" · "on a scale of one to ten" | `a 16-week plan` · `a 10-year-old` · `-4 degrees` · `on a scale of 1 to 10` |
+| "room three twelve" · "seat twenty two A" · "twelve forty Birchwood Lane" · "in Q four" · "port eight thousand" | `room 312` · `seat 22A` · `1240 Birchwood Lane` · `in Q4` · `port 8000` |
+| "Can you send me the file", with your voice falling at the end | `Can you send me the file?` |
+| "laura dot jensen at gmail dot com" · "example dot com slash pricing" · "source slash header dot tsx" · "localhost colon three thousand" | `laura.jensen@gmail.com` · `example.com/pricing` · `source/header.tsx` · `localhost:3000`. "I work at example.com" and "I wrote to Mike at Cars.com" stay |
+| "Q and A" · "a B plus" · "watching T V" · "a three D printer" | `Q&A` · `a B+` · `watching TV` · `a 3D printer` |
+| "a web hook" · "clawed code" · "an eleven labs voice" · "post gres" | `a webhook` · `Claude Code` · `an ElevenLabs voice` · `Postgres`: names of tools and technical words that the speech model writes by ear (`fuzzy_correct` has to be on for these, as it is by default) |
+| "What should we get for mom's birthday?" | `… for Mom's birthday?` "My mom" stays small |
+| "I went to the store. Because we needed milk." (you paused in the middle of the sentence) | `I went to the store because we needed milk.` (with `cleanup: "local"`) |
+| "The dishwasher is broken again, can you call the repair guy tomorrow?" (two sentences in one breath) | `The dishwasher is broken again. Can you call the repair guy tomorrow?` (with `cleanup: "local"`) |
+
+For the last two the cleanup model reads the sentence both ways, and the mark changes only
+if one of them is clearly better. No word changes. It does this in your pauses. A mark in the
+words right before you let go of the key mostly stays as it was heard, because nobody should
+have to wait for a comma. If you say marks yourself ("period", "comma", "dash"), none is changed.
+
+Numbers from ten up are written in digits. Smaller ones stay the way they were heard ("two
+kids"), and so does a number under a hundred that opens a sentence ("Twenty people came").
 
 When in doubt it leaves the text alone: "Press one for sales, two for support"
 is a sentence and stays one. In a spreadsheet or a search field everything stays
@@ -258,7 +288,7 @@ dictation apps do:
 | "question mark" · "exclamation point" | `?` `!` |
 | "new line" · "new paragraph" | line / paragraph break |
 | "dot dot dot" / "ellipsis" · "dash" · "hyphen" | `…` ` - ` `-` |
-| "john at sign gmail dot com" | `john@gmail.com` |
+| "john at gmail dot com" (or "at sign") | `john@gmail.com` |
 | "open paren … close paren" · "underscore" · "hashtag" | `(…)` `_` `#` |
 
 | Dices (español) | Sale |
@@ -292,10 +322,10 @@ Edit `~/.flowdictate/config.json` (see `config.example.json`, or use the in-app
 | `language` | `"en"` | `"en"` · `"es"` · any ISO code · `"auto"` (detect per dictation). Non-English auto-selects a multilingual model. |
 | `parakeet_model` | `"mlx-community/parakeet-tdt-0.6b-v2"` | v2 = English (best English accuracy) · `...-v3` = 25 languages incl. Spanish (auto-detects) |
 | `parakeet_8bit` | `true` | Keep v2 in memory in 8 bits: faster, ~0.5 GB less memory, as accurate. `false` = the weights as published. The downloaded file is the same either way. |
-| `work_in_pauses` | `true` | Transcribe and clean up in every pause while you are still recording, so the text is (nearly) there when you let go of the key. In a dictation of more than 8 seconds, the English speech model settles the sentences you have finished on the way, and only what came after them is left for the end. Parakeet on a Mac only. `false` = start when the key comes up. |
+| `work_in_pauses` | `true` | Transcribe and clean up in every pause while you are still recording, so the text is (nearly) there when you let go of the key. In a dictation of more than 8 seconds, the English speech model settles the sentences you have finished on the way, and only what came after them is left for the end. While you talk on, it hears the settled ones once more, with everything around them, and corrects what it had misheard. Parakeet on a Mac only. `false` = start when the key comes up. |
 | `model` | `"distil-large-v3"` | faster-whisper model, used when `transcribe_backend: "local"`. English-only; swapped for `large-v3-turbo` automatically when `language` isn't `"en"`. |
 | `normalize_method` | `"rms"` | `"rms"` = average-loudness normalize + soft-limit (best for quiet/whispered) · `"peak"` = old peak-normalize |
-| `fuzzy_correct` | `true` | Phonetic proper-noun repair against your learned vocab (engine-agnostic) |
+| `fuzzy_correct` | `true` | Phonetic proper-noun repair against your learned vocab (engine-agnostic), and the names of tools früt Flow knows ("clawed code" → `Claude Code`; for these `smart_format` has to be on, too) |
 | `context_awareness` | `true` | Let that repair also use the names visible in the focused text field and window title (see layer 3 above). Read for one dictation; never stored or logged. |
 | `learn_from_edits` | `true` | Auto-learn corrections by watching the field you paste into |
 | `cleanup` | `"basic"` | `"none"` (raw) · `"basic"` (fillers, spacing, caps + spoken punctuation like "quote … end quote") · `"local"` (on-device misheard-word repair — no cloud, no key) |
@@ -382,12 +412,24 @@ optional extra is a **fully on-device** cleanup step:
   it back on your own words everywhere else.
   *Light* (`"local_repair_strength": "light"`): punctuation and capitals,
   apostrophes (*dont* → *don't*), sound-alikes (*their/there*, *should of* →
-  *should have*), grammar agreement (*the results was* → *were*, *he don't* →
+  *should have*), grammar agreement (*they was* → *were*, *he don't* →
   *doesn't*) and stutters (*the the*).
   *Full* (`"full"`, the default): these, and a word that was misheard becomes the
   one it sounds like (*along the levy* → *levee*).
   The word rules are made for English: in another language *Full* types the model's
   repair as long as it stays close to what you said.
+- **A second look at whole sentences** (English, Light and Full). Going word by word, a
+  small model can't know how a sentence goes on. So wherever a word sounds like another,
+  früt Flow shows it the sentence both ways and asks which one is more likely: "the new
+  *higher* orientation" or "the new *hire* orientation", "review my *dock*" or "my *doc*",
+  "my last *get* commit" or "*git* commit". The other word is written only if the sentence
+  clearly wants it. An ending you said stays ("a *looser* one" doesn't become "a loose
+  one"). Most dictations have no such word, and then this costs no time.
+  With *Full*, two more things are settled the same way. Technical words that sound like everyday ones:
+  "restart the *demon*" or "the *daemon*", "cache it in *readies*" or "in *Redis*". And words
+  the speech model itself wasn't sure of: it also says what else it may have heard, so "if
+  you have a *store* idea" becomes "a *story* idea". There, numbers and negations are never
+  touched.
 
 ## Writing styles and app profiles
 
